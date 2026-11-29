@@ -2,6 +2,12 @@ import SwiftUI
 import CoreLocation
 
 /// Shared context so the METAR, Map and Airports tabs know what you last searched for.
+struct MapPlate: Identifiable {
+    let id = UUID()
+    let title: String
+    let data: Data
+}
+
 @MainActor
 final class AppState: ObservableObject {
     static let shared = AppState()
@@ -13,6 +19,13 @@ final class AppState: ObservableObject {
     @Published var route: [NASRIndexEntry] = []
     @Published var mapFocusToken = 0
     @Published var airportsQuery = ""
+    @Published var mapPlate: MapPlate?
+    @Published var plateOpacity: Double = 0.85
+
+    func overlayOnMap(_ plate: MapPlate) {
+        mapPlate = plate
+        tab = .map
+    }
 
     /// Remember an airport as the current context (prefills the Airports search).
     func setFocus(_ entry: NASRIndexEntry) {

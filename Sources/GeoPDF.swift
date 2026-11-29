@@ -23,6 +23,23 @@ struct GeoViewport {
         self.ay = ay
     }
 
+    /// Page point → coordinate (inverse of the fitted transform).
+    func coordinate(for p: CGPoint) -> CLLocationCoordinate2D {
+        let a = ax[0], b = ax[1], d = ay[0], e = ay[1]
+        let det = a * e - b * d
+        let x = Double(p.x) - ax[2], y = Double(p.y) - ay[2]
+        let lon = (e * x - b * y) / det
+        let lat = (a * y - d * x) / det
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    /// Direction of true north on the page, radians counter-clockwise from +x (page y up).
+    func northAngle(at c: CLLocationCoordinate2D) -> CGFloat {
+        let p0 = point(for: c)
+        let p1 = point(for: CLLocationCoordinate2D(latitude: c.latitude + 0.01, longitude: c.longitude))
+        return atan2(p1.y - p0.y, p1.x - p0.x)
+    }
+
     func point(for c: CLLocationCoordinate2D) -> CGPoint {
         CGPoint(x: ax[0] * c.longitude + ax[1] * c.latitude + ax[2],
                 y: ay[0] * c.longitude + ay[1] * c.latitude + ay[2])
@@ -99,6 +116,8 @@ enum GeoPDF {
 final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = LocationTracker()
     @Published var location: CLLocation?
+    /// Phone compass heading, degrees true (falls back to magnetic).
+    @Published var heading: CLLocationDirection?
     @Published var denied = false
     private let manager = CLLocationManager()
     private var users = 0
@@ -107,22 +126,33 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.headingFilter = 2
+        manager.headingOrientation = .portrait
     }
 
     func start() {
         users += 1
         manager.requestWhenInUseAuthorization()
         manager.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
     }
 
     func stop() {
         users = max(0, users - 1)
-        if users == 0 { manager.stopUpdatingLocation() }
+        if users == 0 {
+            manager.stopUpdatingLocation()
+            manager.stopUpdatingHeading()
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let last = locations.last
         Task { @MainActor in self.location = last }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        Task { @MainActor in self.heading = h }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

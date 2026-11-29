@@ -224,11 +224,17 @@ struct PDFChartView: View {
     @State private var showPosition = false
     @ObservedObject private var tracker = LocationTracker.shared
 
-    private var marker: CGPoint? {
+    @ObservedObject private var app = AppState.shared
+
+    private var marker: (point: CGPoint, angle: CGFloat)? {
         guard showPosition, let loc = tracker.location?.coordinate else { return nil }
         for vp in viewports {
             let p = vp.point(for: loc)
-            if vp.controlRect.insetBy(dx: -2, dy: -2).contains(p) { return p }
+            if vp.controlRect.insetBy(dx: -2, dy: -2).contains(p) {
+                let north = vp.northAngle(at: loc)
+                let heading = CGFloat((tracker.heading ?? 0) * .pi / 180)
+                return (p, north - heading - .pi / 2)
+            }
         }
         return nil
     }
@@ -286,6 +292,11 @@ struct PDFChartView: View {
                         if showPosition { tracker.start() } else { tracker.stop() }
                     } label: {
                         Image(systemName: showPosition ? "location.fill" : "location")
+                    }
+                }
+                if let pdfData, !viewports.isEmpty {
+                    Button { app.overlayOnMap(MapPlate(title: title, data: pdfData)) } label: {
+                        Image(systemName: "square.2.layers.3d")
                     }
                 }
                 if pdfData != nil {
@@ -373,7 +384,7 @@ struct PDFChartView: View {
 
 struct PDFKitView: UIViewRepresentable {
     let document: PDFDocument
-    var marker: CGPoint? = nil
+    var marker: (point: CGPoint, angle: CGFloat)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -393,17 +404,10 @@ struct PDFKitView: UIViewRepresentable {
             page.removeAnnotation(old)
             context.coordinator.annotation = nil
         }
-        if let p = marker {
-            let r: CGFloat = 6
-            let dot = PDFAnnotation(bounds: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r),
-                                    forType: .circle, withProperties: nil)
-            dot.color = .white
-            dot.interiorColor = .systemBlue
-            let border = PDFBorder()
-            border.lineWidth = 2
-            dot.border = border
-            page.addAnnotation(dot)
-            context.coordinator.annotation = dot
+        if let m = marker {
+            let plane = PlaneAnnotation(center: m.point, size: 22, angle: m.angle)
+            page.addAnnotation(plane)
+            context.coordinator.annotation = plane
         }
     }
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import PDFKit
 
 // MARK: - Chart layers (official FAA tile services, USGS topo, Apple base maps)
 
@@ -110,6 +111,71 @@ final class ChartTileOverlay: MKTileOverlay {
 
 final class RadarOverlay: MKTileOverlay {}
 
+/// A georeferenced approach-chart plan view placed on the map.
+final class PlateOverlay: NSObject, MKOverlay {
+    let page: CGPDFPage
+    let rect: CGRect                 // plan view in PDF page space
+    let pagePts: [CGPoint]           // three corners (page space)
+    let mapPts: [MKMapPoint]         // same corners on the map
+    let boundingMapRect: MKMapRect
+    let coordinate: CLLocationCoordinate2D
+    let lock = NSLock()
+
+    init?(document: PDFDocument) {
+        guard let pdfPage = document.page(at: 0), let cg = pdfPage.pageRef,
+              let vp = GeoPDF.viewports(for: pdfPage).first else { return nil }
+        page = cg
+        rect = vp.controlRect
+        let corners = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                       CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
+        let mps = corners.map { MKMapPoint(vp.coordinate(for: $0)) }
+        pagePts = Array(corners.prefix(3))
+        mapPts = Array(mps.prefix(3))
+        let xs = mps.map(\.x), ys = mps.map(\.y)
+        boundingMapRect = MKMapRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        coordinate = vp.coordinate(for: CGPoint(x: rect.midX, y: rect.midY))
+    }
+}
+
+final class PlateRenderer: MKOverlayRenderer {
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in ctx: CGContext) {
+        guard let o = overlay as? PlateOverlay else { return }
+        let q = o.mapPts.map { point(for: $0) }
+        guard let t = Self.affine(from: o.pagePts, to: q) else { return }
+        ctx.saveGState()
+        ctx.concatenate(t)
+        ctx.clip(to: o.rect)
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fill(o.rect)
+        o.lock.lock()
+        ctx.drawPDFPage(o.page)
+        o.lock.unlock()
+        ctx.restoreGState()
+    }
+
+    /// Affine transform mapping three points p[i] → q[i].
+    static func affine(from p: [CGPoint], to q: [CGPoint]) -> CGAffineTransform? {
+        func det3(_ m: [[Double]]) -> Double {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        }
+        let m = p.map { [Double($0.x), Double($0.y), 1.0] }
+        let d = det3(m)
+        guard abs(d) > 1e-9 else { return nil }
+        func solve(_ v: [Double]) -> [Double] {
+            (0..<3).map { col in
+                var mc = m
+                for r in 0..<3 { mc[r][col] = v[r] }
+                return det3(mc) / d
+            }
+        }
+        let xs = solve(q.map { Double($0.x) })   // x' = a*x + c*y + tx
+        let ys = solve(q.map { Double($0.y) })   // y' = b*x + d*y + ty
+        return CGAffineTransform(a: xs[0], b: ys[0], c: xs[1], d: ys[1], tx: xs[2], ty: ys[2])
+    }
+}
+
 final class AirportAnnotation: MKPointAnnotation {
     let entry: NASRIndexEntry
     let role: String
@@ -133,6 +199,9 @@ struct AviationMapView: UIViewRepresentable {
     var route: [NASRIndexEntry]
     var focusToken: Int
     var userToken: Int
+    var heading: Double?
+    var plate: MapPlate?
+    var plateOpacity: Double
     var onSelect: (NASRIndexEntry) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
@@ -174,6 +243,23 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         if map.showsUserLocation != showUser { map.showsUserLocation = showUser }
+        c.heading = heading
+        c.applyHeading(map)
+
+        if c.plateID != plate?.id {
+            c.plateID = plate?.id
+            map.removeOverlays(map.overlays.filter { $0 is PlateOverlay })
+            c.plateRenderer = nil
+            if let plate, let doc = PDFDocument(data: plate.data), let overlay = PlateOverlay(document: doc) {
+                map.addOverlay(overlay, level: .aboveLabels)
+                map.setVisibleMapRect(overlay.boundingMapRect,
+                                      edgePadding: UIEdgeInsets(top: 60, left: 30, bottom: 60, right: 190), animated: true)
+            }
+        }
+        if let r = c.plateRenderer, abs(Double(r.alpha) - plateOpacity) > 0.01 {
+            r.alpha = CGFloat(plateOpacity)
+            r.setNeedsDisplay()
+        }
 
         // Airports and route
         let ids = ([focus].compactMap { $0 } + route).map(\.id)
@@ -222,10 +308,29 @@ struct AviationMapView: UIViewRepresentable {
         var annotationIDs: [String] = []
         var focusToken = -1
         var userToken = 0
+        var heading: Double?
+        var plateID: UUID?
+        weak var plateRenderer: PlateRenderer?
+        var plateOpacity: Double = 0.85
+        private let planeImage = PlaneIcon.image(size: 34)
+
+        func applyHeading(_ map: MKMapView) {
+            guard let v = map.view(for: map.userLocation) else { return }
+            let deg = (heading ?? map.camera.heading) - map.camera.heading
+            v.transform = CGAffineTransform(rotationAngle: CGFloat(deg * .pi / 180))
+        }
+
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) { applyHeading(mapView) }
 
         init(onSelect: @escaping (NASRIndexEntry) -> Void) { self.onSelect = onSelect }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let plate = overlay as? PlateOverlay {
+                let r = PlateRenderer(overlay: plate)
+                r.alpha = CGFloat(AppState.shared.plateOpacity)
+                plateRenderer = r
+                return r
+            }
             if let tiles = overlay as? MKTileOverlay {
                 let r = MKTileOverlayRenderer(tileOverlay: tiles)
                 r.alpha = overlay is RadarOverlay ? 0.6 : 1
@@ -241,6 +346,17 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is MKUserLocation {
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: "me")
+                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "me")
+                v.annotation = annotation
+                v.image = planeImage
+                v.canShowCallout = false
+                v.displayPriority = .required
+                v.zPriority = .max
+                DispatchQueue.main.async { self.applyHeading(mapView) }
+                return v
+            }
             guard let a = annotation as? AirportAnnotation else { return nil }
             let v = mapView.dequeueReusableAnnotationView(withIdentifier: "apt") as? MKMarkerAnnotationView
                 ?? MKMarkerAnnotationView(annotation: a, reuseIdentifier: "apt")
@@ -275,6 +391,7 @@ struct MapScreen: View {
     @State private var userToken = 0
     @State private var selected: NASRIndexEntry?
     @State private var showWeb = false
+    @State private var plateLoading = false
 
     private var layer: ChartLayer { ChartLayer(rawValue: layerRaw) ?? .vfr }
 
@@ -283,6 +400,7 @@ struct MapScreen: View {
             AviationMapView(layer: layer, radar: radar, showUser: showUser,
                             focus: app.focus, route: app.route,
                             focusToken: app.mapFocusToken, userToken: userToken,
+                            heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
                             onSelect: { selected = $0 })
                 .ignoresSafeArea(edges: .top)
 
@@ -387,6 +505,8 @@ struct MapScreen: View {
                         .font(.subheadline)
                     }
 
+                    plateControls
+
                     Divider()
                     Button { showWeb = true } label: { Label("1800wxBrief", systemImage: "safari") }
                         .font(.subheadline)
@@ -397,6 +517,61 @@ struct MapScreen: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+    }
+
+    private var focusApproaches: [TPPChart] {
+        guard let f = app.focus else { return [] }
+        let t = tpp.airports.first { $0.ident == f.id && $0.state == f.state }
+            ?? tpp.airports.first { $0.ident == f.id }
+            ?? OfflineStore.shared.packages[f.id]?.tpp
+        return (t?.charts ?? []).filter { $0.code == "IAP" }
+    }
+
+    @ViewBuilder private var plateControls: some View {
+        if app.mapPlate != nil || !focusApproaches.isEmpty {
+            Divider()
+            Text("APPROACH").font(.caption2.bold()).foregroundStyle(.secondary)
+        }
+        if let plate = app.mapPlate {
+            Text(plate.title).font(.caption).lineLimit(2)
+            Slider(value: $app.plateOpacity, in: 0.3...1)
+            Button("Remove plate", role: .destructive) { app.mapPlate = nil }
+                .font(.subheadline)
+        }
+        if let f = app.focus, !focusApproaches.isEmpty {
+            Menu {
+                ForEach(focusApproaches) { chart in
+                    Button(chart.name.capitalized) { Task { await overlay(chart, airport: f) } }
+                }
+            } label: {
+                Label(plateLoading ? "Loading…" : "\(f.id) approaches", systemImage: "square.2.layers.3d")
+                    .font(.subheadline)
+            }
+            .disabled(plateLoading)
+        }
+    }
+
+    private func overlay(_ chart: TPPChart, airport: NASRIndexEntry) async {
+        plateLoading = true
+        defer { plateLoading = false }
+        let cycle = tpp.cycle ?? OfflineStore.shared.packages[airport.id]?.cycle ?? TPPCycle.current()
+        var data: Data?
+        if let ref = OfflineStore.shared.ref(airport.id, pdf: chart.pdf), !ref.isExpired {
+            data = try? Data(contentsOf: ref.file)
+        }
+        if data == nil {
+            data = try? await PDFFetcher.fetch(TPPCycle.chartURL(cycle: cycle, pdf: chart.pdf), aopa: false)
+        }
+        if data == nil, let ref = OfflineStore.shared.ref(airport.id, pdf: chart.pdf) {
+            data = try? Data(contentsOf: ref.file)
+        }
+        guard let data, let doc = PDFDocument(data: data), let page = doc.page(at: 0),
+              !GeoPDF.viewports(for: page).isEmpty else {
+            message = "That chart couldn't be loaded or isn't georeferenced."
+            return
+        }
+        message = nil
+        app.mapPlate = MapPlate(title: "\(airport.id) \(chart.name.capitalized)", data: data)
     }
 
     private func goToAirport() {
