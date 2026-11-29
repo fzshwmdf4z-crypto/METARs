@@ -170,6 +170,20 @@ def main():
         open(path, "wb").write(blob)
         return len(raw), len(blob)
     sizes = {"index": write("out/index.zlib", index)}
+
+    # Airports with Digital ATIS (per NASR ATC/frequency records), for the app's D-ATIS buttons.
+    icao_by_id = {b["ARPT_ID"]: b.get("ICAO_ID", "") for b in apt["APT_BASE"]}
+    datis = set()
+    for r in atc["ATC_ATIS"]:
+        if "D-ATIS" in r.get("DESCRIPTION", "").upper():
+            datis.add(r["FACILITY_ID"])
+    for f in frq:
+        if f.get("FREQ_USE", "").upper().startswith("D-ATIS") and f.get("SERVICED_FACILITY") in icao_by_id:
+            datis.add(f["SERVICED_FACILITY"])
+    json.dump({"effective": eff.isoformat(),
+               "airports": sorted([{"id": d, "icao": icao_by_id.get(d, "")} for d in datis], key=lambda x: x["id"])},
+              open("out/datis.json", "w"))
+    print("D-ATIS airports:", len(datis))
     for st, d in states.items():
         sizes[st] = write(f"out/state-{st}.zlib", d)
     json.dump({"effective": eff.isoformat(), "count": len(index), "states": sorted(states)},

@@ -30,6 +30,13 @@ struct AirportInfoView: View {
             }
             offlineSection
             chartsSection
+            if DATISStore.shared.has(entry.icao.isEmpty ? entry.id : entry.icao) || DATISStore.shared.has(entry.id) {
+                Section {
+                    NavigationLink {
+                        DATISView(station: entry.icao.isEmpty ? entry.id : entry.icao)
+                    } label: { Label("D-ATIS", systemImage: "text.bubble") }
+                }
+            }
             NOTAMSection(location: entry.id)
             if let a = shownAirport {
                 AirportDetailSections(a: a, effective: airport != nil ? nasr.effective : package?.nasrEffective)

@@ -30,5 +30,6 @@ jobs:
           if [ "$CUR" = "$EFF" ] && [ "${{ github.event_name }}" = "schedule" ]; then echo "Already published $EFF"; exit 0; fi
           for old in airports.zlib schema.txt; do gh release delete-asset nasr-latest "$old" -y 2>/dev/null || true; done
           gh release upload nasr-latest out/*.zlib --clobber
+          gh release upload nasr-latest out/datis.json --clobber
           gh release upload nasr-latest out/meta.json --clobber
           gh release edit nasr-latest --notes "FAA NASR data effective $EFF, repackaged for the METARs app."

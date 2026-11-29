@@ -5,6 +5,8 @@ struct AboutView: View {
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var offline = OfflineStore.shared
     @ObservedObject private var gdl = GDL39Manager.shared
+    @ObservedObject private var aircraft = AircraftStore.shared
+    @ObservedObject private var datis = DATISStore.shared
     @State private var refreshTick = 0
     @State private var confirmClearAll = false
 
@@ -35,6 +37,20 @@ struct AboutView: View {
                     Link("Releases on GitHub", destination: URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases")!)
                 }
 
+                Section {
+                    NavigationLink {
+                        AircraftEditor()
+                    } label: {
+                        HStack {
+                            Label("My aircraft", systemImage: "airplane")
+                            Spacer()
+                            Text(aircraft.profile.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                } footer: {
+                    Text("Cruise, climb, descent and fuel numbers used for Route time, fuel and altitude planning.")
+                }
+
                 NOTAMKeysSection()
 
                 Section {
@@ -56,6 +72,7 @@ struct AboutView: View {
                 }
 
                 nasrSection
+                datisSection
                 tppSection
                 offlineSection
 
@@ -106,6 +123,31 @@ struct AboutView: View {
             Text("Airport data (FAA NASR)")
         } footer: {
             Text("Frequencies, runways, services and remarks. A new 28-day cycle is published automatically; Re-pull fetches the latest.")
+        }
+    }
+
+    private var datisSection: some View {
+        Section {
+            if let eff = datis.effective {
+                row("List cycle", eff)
+                row("Airports with D-ATIS", "\(datis.airports.filter { $0.count == 4 }.count)")
+                if let f = datis.fetched {
+                    statusRow("Next check", f.addingTimeInterval(DATISStore.refreshInterval))
+                }
+            } else {
+                row("Status", "Not downloaded")
+            }
+            if let st = datis.status { Text(st).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button("Re-pull") { Task { await datis.refreshIfNeeded(force: true); refreshTick += 1 } }
+                Spacer()
+                Button("Delete cache", role: .destructive) { datis.clear(); refreshTick += 1 }
+            }
+            .buttonStyle(.borderless)
+        } header: {
+            Text("D-ATIS airport list")
+        } footer: {
+            Text("Which airports publish Digital ATIS, from FAA NASR. Checked weekly or when a new cycle is published; the ATIS text itself loads live from atis.info.")
         }
     }
 

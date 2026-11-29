@@ -13,7 +13,7 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $app.tab) {
             ContentView()
-                .tabItem { Label("METARs", systemImage: "airplane") }
+                .tabItem { Label("Route", systemImage: "point.topleft.down.curvedto.point.bottomright.up") }
                 .tag(AppState.Tab.metars)
             ChartsView()
                 .tabItem { Label("Charts", systemImage: "chart.xyaxis.line") }
@@ -30,6 +30,7 @@ struct RootView: View {
         }
         .task {
             await NASRStore.shared.loadIndex()
+            await DATISStore.shared.refreshIfNeeded()
             await TPPStore.shared.load()
         }
     }

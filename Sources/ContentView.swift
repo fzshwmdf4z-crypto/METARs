@@ -5,6 +5,8 @@ struct ContentView: View {
     @ObservedObject private var app = AppState.shared
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
+    @ObservedObject private var datis = DATISStore.shared
+    @State private var datisStation: StationID?
     @State private var metars: [Metar] = []
     @State private var errorMessage: String?
     @State private var loading = false
@@ -30,22 +32,11 @@ struct ContentView: View {
                             .disabled(search.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 } footer: {
-                    Text("Enter one station, or two or more to plan a route.")
+                    Text("Enter one station, or two or more to plan a route (e.g. 5B2 BED).")
                 }
 
                 if app.route.count >= 2 {
-                    Section("Route") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(app.route.map(\.id).joined(separator: " → ")).font(.headline.monospaced())
-                            Text(RouteMath.summary(app.route)).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button { app.showRouteOnMap() } label: { Label("Show on map", systemImage: "map") }
-                            Spacer()
-                            Button("Clear", role: .destructive) { app.route = [] }
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                    RoutePlanSection()
                 }
 
                 if let errorMessage {
@@ -67,7 +58,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("METARs")
+            .navigationTitle("Route")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { Task { await load() } } label: {
@@ -78,6 +69,15 @@ struct ContentView: View {
             }
             .refreshable { await load() }
             .task { await load() }
+            .sheet(item: $datisStation) { s in
+                NavigationStack {
+                    DATISView(station: s.id)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("Done") { datisStation = nil } }
+                        }
+                }
+                .presentationDetents([.medium, .large])
+            }
         }
     }
 
@@ -94,12 +94,24 @@ struct ContentView: View {
                 }
             }
         }
-        if let e = entry(for: id) {
-            NavigationLink {
-                AirportInfoView(entry: e, nasr: nasr, tpp: tpp)
-            } label: { content }
-        } else {
-            content
+        HStack(alignment: .top) {
+            if let e = entry(for: id) {
+                NavigationLink {
+                    AirportInfoView(entry: e, nasr: nasr, tpp: tpp)
+                } label: { content }
+            } else {
+                content
+            }
+            if datis.has(id) {
+                Button { datisStation = StationID(id: id) } label: {
+                    Text("D-ATIS")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+                .padding(.top, 2)
+            }
         }
     }
 
