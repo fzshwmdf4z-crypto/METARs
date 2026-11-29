@@ -6,6 +6,7 @@ struct AirportInfoView: View {
     @ObservedObject var nasr: NASRStore
     @ObservedObject var tpp: TPPStore
     @ObservedObject private var offline = OfflineStore.shared
+    @ObservedObject private var app = AppState.shared
 
     @State private var airport: NASRAirport?
     @State private var errorMessage: String?
@@ -45,6 +46,12 @@ struct AirportInfoView: View {
         }
         .navigationTitle(entry.icao.isEmpty ? entry.id : entry.icao)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { app.showOnMap(entry) } label: { Image(systemName: "map") }
+            }
+        }
+        .onAppear { app.setFocus(entry) }
         .task { await load() }
         .refreshable { await load() }
     }

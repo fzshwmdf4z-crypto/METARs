@@ -8,21 +8,29 @@ struct METARsApp: App {
 }
 
 struct RootView: View {
+    @ObservedObject private var app = AppState.shared
+
     var body: some View {
-        TabView {
+        TabView(selection: $app.tab) {
             ContentView()
                 .tabItem { Label("METARs", systemImage: "airplane") }
+                .tag(AppState.Tab.metars)
             ChartsView()
                 .tabItem { Label("Charts", systemImage: "chart.xyaxis.line") }
-            NavigationStack {
-                WebChartView(title: "1800wxBrief Map",
-                             url: URL(string: "https://www.1800wxbrief.com/Website/interactiveMap")!)
-            }
-            .tabItem { Label("Map", systemImage: "globe.americas") }
+                .tag(AppState.Tab.charts)
+            NavigationStack { MapScreen().toolbar(.hidden, for: .navigationBar) }
+                .tabItem { Label("Map", systemImage: "globe.americas") }
+                .tag(AppState.Tab.map)
             AirportsView()
                 .tabItem { Label("Airports", systemImage: "doc.text.magnifyingglass") }
+                .tag(AppState.Tab.airports)
             AboutView()
                 .tabItem { Label("About", systemImage: "info.circle") }
+                .tag(AppState.Tab.about)
+        }
+        .task {
+            await NASRStore.shared.loadIndex()
+            await TPPStore.shared.load()
         }
     }
 }

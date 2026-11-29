@@ -6,7 +6,8 @@ struct AirportsView: View {
     @ObservedObject private var store = TPPStore.shared
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var offline = OfflineStore.shared
-    @State private var query = ""
+    @ObservedObject private var app = AppState.shared
+    private var query: String { app.airportsQuery }
 
     var body: some View {
         NavigationStack {
@@ -61,7 +62,7 @@ struct AirportsView: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+            .searchable(text: $app.airportsQuery, placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "BED, 5B2, Saratoga…")
             .autocorrectionDisabled()
             .textInputAutocapitalization(.characters)
@@ -78,8 +79,8 @@ struct AirportsView: View {
                 }
             }
             .task {
-                if nasr.index.isEmpty { await nasr.loadIndex() }
-                if store.airports.isEmpty { await store.load() }
+                if nasr.index.isEmpty && !nasr.loading { await nasr.loadIndex() }
+                if store.airports.isEmpty && !store.loading { await store.load() }
             }
         }
     }

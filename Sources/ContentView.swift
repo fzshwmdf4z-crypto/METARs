@@ -2,27 +2,49 @@ import SwiftUI
 
 struct ContentView: View {
     @AppStorage("stations") private var stationsRaw = "KGFL,K5B2,KALB"
+    @ObservedObject private var app = AppState.shared
+    @ObservedObject private var nasr = NASRStore.shared
+    @ObservedObject private var tpp = TPPStore.shared
     @State private var metars: [Metar] = []
     @State private var errorMessage: String?
     @State private var loading = false
-    @State private var newStation = ""
+    @State private var search = ""
     @State private var lastUpdated: Date?
 
     private var stations: [String] {
         stationsRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty }
     }
 
+    private func entry(for station: String) -> NASRIndexEntry? { nasr.resolve(station) }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     HStack {
-                        TextField("Add station (e.g. KJFK)", text: $newStation)
+                        TextField("Stations or route, e.g. 5B2 BED", text: $search)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
-                            .onSubmit(addStation)
-                        Button("Add", action: addStation)
-                            .disabled(newStation.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .onSubmit(submit)
+                        Button("Go", action: submit)
+                            .disabled(search.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                } footer: {
+                    Text("Enter one station, or two or more to plan a route.")
+                }
+
+                if app.route.count >= 2 {
+                    Section("Route") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.route.map(\.id).joined(separator: " → ")).font(.headline.monospaced())
+                            Text(RouteMath.summary(app.route)).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button { app.showRouteOnMap() } label: { Label("Show on map", systemImage: "map") }
+                            Spacer()
+                            Button("Clear", role: .destructive) { app.route = [] }
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
 
@@ -32,15 +54,7 @@ struct ContentView: View {
 
                 Section {
                     ForEach(stations, id: \.self) { id in
-                        if let m = metars.first(where: { $0.icaoId == id }) {
-                            MetarRow(metar: m)
-                        } else {
-                            VStack(alignment: .leading) {
-                                Text(id).font(.headline.monospaced())
-                                Text(loading ? "Loading…" : "No recent METAR")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
+                        stationRow(id)
                     }
                     .onDelete { offsets in
                         var s = stations
@@ -49,7 +63,7 @@ struct ContentView: View {
                     }
                 } footer: {
                     if let lastUpdated {
-                        Text("Updated \(lastUpdated.formatted(date: .omitted, time: .shortened)) · Pull to refresh · Swipe to delete")
+                        Text("Updated \(lastUpdated.formatted(date: .omitted, time: .shortened)) · Pull to refresh · Swipe to delete · Tap for airport info")
                     }
                 }
             }
@@ -67,16 +81,50 @@ struct ContentView: View {
         }
     }
 
-    private func addStation() {
-        let id = newStation.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        newStation = ""
-        guard (3...4).contains(id.count), id.allSatisfy({ $0.isLetter || $0.isNumber }) else {
-            errorMessage = "Enter a 3–4 character station ID like KGFL."
+    @ViewBuilder private func stationRow(_ id: String) -> some View {
+        let m = metars.first(where: { $0.icaoId == id })
+        let content = Group {
+            if let m {
+                MetarRow(metar: m)
+            } else {
+                VStack(alignment: .leading) {
+                    Text(id).font(.headline.monospaced())
+                    Text(loading ? "Loading…" : "No recent METAR")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        if let e = entry(for: id) {
+            NavigationLink {
+                AirportInfoView(entry: e, nasr: nasr, tpp: tpp)
+            } label: { content }
+        } else {
+            content
+        }
+    }
+
+    private func submit() {
+        let tokens = search.uppercased()
+            .split(whereSeparator: { $0 == " " || $0 == "," || $0 == "-" || $0 == ">" })
+            .map(String.init)
+            .filter { (2...5).contains($0.count) && $0.allSatisfy { $0.isLetter || $0.isNumber } }
+        search = ""
+        guard !tokens.isEmpty else {
+            errorMessage = "Enter station IDs like KGFL, 5B2 or BED."
             return
         }
-        if !stations.contains(id) {
-            stationsRaw = (stations + [id]).joined(separator: ",")
-        }
+        let entries = tokens.compactMap { nasr.resolve($0) }
+        let ids = tokens.map { t in nasr.resolve(t).map(NASRStore.metarID) ?? NASRStore.guessMetarID(t) }
+
+        var list = stations
+        for id in ids where !list.contains(id) { list.insert(id, at: 0) }
+        // Searched stations go to the top, in the order typed.
+        list = ids + list.filter { !ids.contains($0) }
+        stationsRaw = list.joined(separator: ",")
+
+        if let first = entries.first { app.setFocus(first) }
+        app.route = entries.count >= 2 && entries.count == tokens.count ? entries : []
+        errorMessage = nil
         Task { await load() }
     }
 
