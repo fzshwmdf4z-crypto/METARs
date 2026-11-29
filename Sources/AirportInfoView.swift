@@ -22,6 +22,7 @@ struct AirportInfoView: View {
                 Section("Current weather") { MetarRow(metar: metar) }
             }
             chartsSection
+            NOTAMSection(location: entry.id)
             if let a = airport {
                 AirportDetailSections(a: a)
                 Section {

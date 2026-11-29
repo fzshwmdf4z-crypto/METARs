@@ -5,6 +5,7 @@ struct AirportsView: View {
     @StateObject private var store = TPPStore()
     @StateObject private var nasr = NASRStore()
     @State private var query = ""
+    @State private var showNOTAMSettings = false
 
     var body: some View {
         NavigationStack {
@@ -47,7 +48,11 @@ struct AirportsView: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.characters)
             .navigationTitle("Airports")
+            .sheet(isPresented: $showNOTAMSettings) { NOTAMSettingsView() }
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { showNOTAMSettings = true } label: { Image(systemName: "key") }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         Task {
