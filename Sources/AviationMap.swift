@@ -203,10 +203,13 @@ struct AviationMapView: UIViewRepresentable {
     var plate: MapPlate?
     var plateOpacity: Double
     var tfrs: [TFR]
+    var wxVersion: Int
     var onSelect: (NASRIndexEntry) -> Void
     var onTFR: (TFR) -> Void
+    var onWx: (WxItem) -> Void
+    var onRegion: (MKCoordinateRegion) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR) }
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -227,6 +230,44 @@ struct AviationMapView: UIViewRepresentable {
         let c = context.coordinator
         c.onSelect = onSelect
         c.onTFR = onTFR
+        c.onWx = onWx
+        c.onRegion = onRegion
+
+        if c.wxVersion != wxVersion {
+            c.wxVersion = wxVersion
+            let wx = WxStore.shared
+            map.removeAnnotations(map.annotations.filter { $0 is WxAnnotation })
+            map.removeOverlays(map.overlays.filter { $0 is WxPolygon || $0 is WxPolyline })
+            for (_, shapes) in wx.shapes {
+                for (coords, isPolygon, item) in shapes {
+                    if isPolygon {
+                        let poly = WxPolygon(coordinates: coords, count: coords.count)
+                        poly.item = item
+                        map.addOverlay(poly, level: .aboveLabels)
+                    } else {
+                        let line = WxPolyline(coordinates: coords, count: coords.count)
+                        line.item = item
+                        map.addOverlay(line, level: .aboveLabels)
+                    }
+                }
+            }
+            // Keep TFRs drawn above weather areas
+            let tfrOverlays = map.overlays.filter { $0 is TFRPolygon }
+            map.removeOverlays(tfrOverlays)
+            map.addOverlays(tfrOverlays, level: .aboveLabels)
+            var anns: [WxAnnotation] = []
+            for (_, pts) in wx.points {
+                for (coord, item) in pts {
+                    let a = WxAnnotation()
+                    a.coordinate = coord
+                    a.item = item
+                    a.title = item.title
+                    a.subtitle = item.subtitle
+                    anns.append(a)
+                }
+            }
+            map.addAnnotations(anns)
+        }
 
         let tfrKey = tfrs.map { "\($0.id)@\($0.modified)" }
         if c.tfrKey != tfrKey {
@@ -323,6 +364,9 @@ struct AviationMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var onSelect: (NASRIndexEntry) -> Void
         var onTFR: (TFR) -> Void
+        var onWx: (WxItem) -> Void
+        var onRegion: (MKCoordinateRegion) -> Void
+        var wxVersion = -1
         var tfrKey: [String] = []
         var layer: ChartLayer?
         var radar = false
@@ -341,11 +385,24 @@ struct AviationMapView: UIViewRepresentable {
             v.transform = CGAffineTransform(rotationAngle: CGFloat(deg * .pi / 180))
         }
 
-        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) { applyHeading(mapView) }
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            applyHeading(mapView)
+            onRegion(mapView.region)
+        }
 
-        init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void) {
+        init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void,
+             onWx: @escaping (WxItem) -> Void, onRegion: @escaping (MKCoordinateRegion) -> Void) {
             self.onSelect = onSelect
             self.onTFR = onTFR
+            self.onWx = onWx
+            self.onRegion = onRegion
+        }
+
+        func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            if let a = view.annotation as? WxAnnotation {
+                mapView.deselectAnnotation(a, animated: false)
+                onWx(a.item)
+            }
         }
 
         func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
@@ -364,6 +421,20 @@ struct AviationMapView: UIViewRepresentable {
                     return
                 }
             }
+            for o in map.overlays.reversed() {
+                if let poly = o as? WxPolygon, poly.boundingMapRect.contains(mp),
+                   let r = map.renderer(for: poly) as? MKPolygonRenderer,
+                   r.path?.contains(r.point(for: mp)) == true {
+                    onWx(poly.item)
+                    return
+                }
+                if let line = o as? WxPolyline, let r = map.renderer(for: line) as? MKPolylineRenderer, let path = r.path {
+                    // ~22 screen points of tap tolerance, expressed in map points
+                    let tolerance = 22 * map.visibleMapRect.width / Double(max(map.bounds.width, 1))
+                    let hit = path.copy(strokingWithWidth: CGFloat(tolerance), lineCap: .round, lineJoin: .round, miterLimit: 1)
+                    if hit.contains(r.point(for: mp)) { onWx(line.item); return }
+                }
+            }
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -376,6 +447,20 @@ struct AviationMapView: UIViewRepresentable {
             if let tiles = overlay as? MKTileOverlay {
                 let r = MKTileOverlayRenderer(tileOverlay: tiles)
                 r.alpha = overlay is RadarOverlay ? 0.6 : 1
+                return r
+            }
+            if let poly = overlay as? WxPolygon {
+                let r = MKPolygonRenderer(polygon: poly)
+                r.strokeColor = poly.item.color
+                r.fillColor = poly.item.color.withAlphaComponent(0.12)
+                r.lineWidth = 1.5
+                return r
+            }
+            if let line = overlay as? WxPolyline {
+                let r = MKPolylineRenderer(polyline: line)
+                r.strokeColor = line.item.color
+                r.lineWidth = 2
+                r.lineDashPattern = [2, 4]
                 return r
             }
             if let poly = overlay as? TFRPolygon {
@@ -407,6 +492,27 @@ struct AviationMapView: UIViewRepresentable {
                 DispatchQueue.main.async { self.applyHeading(mapView) }
                 return v
             }
+            if let w = annotation as? WxAnnotation {
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: "wx") as? MKMarkerAnnotationView
+                    ?? MKMarkerAnnotationView(annotation: w, reuseIdentifier: "wx")
+                v.annotation = w
+                v.markerTintColor = w.item.color
+                v.glyphText = w.item.glyph
+                v.titleVisibility = .hidden
+                v.subtitleVisibility = .hidden
+                v.canShowCallout = false
+                v.displayPriority = w.item.kind == .pirep ? .defaultHigh : .defaultLow
+                v.clusteringIdentifier = w.item.kind.rawValue
+                return v
+            }
+            if let cluster = annotation as? MKClusterAnnotation {
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: "cluster") as? MKMarkerAnnotationView
+                    ?? MKMarkerAnnotationView(annotation: cluster, reuseIdentifier: "cluster")
+                v.annotation = cluster
+                v.markerTintColor = (cluster.memberAnnotations.first as? WxAnnotation)?.item.color ?? .systemGray
+                v.glyphText = "\(cluster.memberAnnotations.count)"
+                return v
+            }
             guard let a = annotation as? AirportAnnotation else { return nil }
             let v = mapView.dequeueReusableAnnotationView(withIdentifier: "apt") as? MKMarkerAnnotationView
                 ?? MKMarkerAnnotationView(annotation: a, reuseIdentifier: "apt")
@@ -433,6 +539,12 @@ struct MapScreen: View {
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var tracker = LocationTracker.shared
     @ObservedObject private var tfrStore = TFRStore.shared
+    @ObservedObject private var wx = WxStore.shared
+    @AppStorage("mapWxLayers") private var wxRaw = "metar"
+    @AppStorage("panelWxOpen") private var wxOpen = false
+    @State private var selectedWx: WxItem?
+    @State private var region: MKCoordinateRegion?
+    @State private var wxTask: Task<Void, Never>?
     @AppStorage("mapTFRs") private var showTFRs = true
     @State private var selectedTFR: TFR?
     @AppStorage("mapLayer") private var layerRaw = ChartLayer.vfr.rawValue
@@ -455,7 +567,10 @@ struct MapScreen: View {
                             focusToken: app.mapFocusToken, userToken: userToken,
                             heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
                             tfrs: showTFRs ? tfrStore.tfrs : [],
-                            onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 })
+                            wxVersion: wx.version,
+                            onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
+                            onWx: { selectedWx = $0 },
+                            onRegion: { r in region = r; scheduleWx() })
                 .ignoresSafeArea(edges: .top)
 
             GeometryReader { geo in
@@ -487,6 +602,22 @@ struct MapScreen: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Done") { showWeb = false } }
                     }
+            }
+        }
+        .sheet(item: $selectedWx) { item in
+            NavigationStack {
+                WxDetailView(item: item)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Done") { selectedWx = nil } }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .task {
+            // National products (SIGMET / G-AIRMET) refresh every 5 minutes
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 300 * 1_000_000_000)
+                if let region { await wx.update(enabled: wxEnabled, region: region, force: true) }
             }
         }
         .sheet(item: $selectedTFR) { t in
@@ -635,6 +766,36 @@ struct MapScreen: View {
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
+    }
+
+    private var wxEnabled: Set<WxKind> {
+        Set(wxRaw.split(separator: ",").compactMap { WxKind(rawValue: String($0)) })
+    }
+
+    private func wxBinding(_ k: WxKind) -> Binding<Bool> {
+        Binding(get: { wxEnabled.contains(k) }, set: { on in
+            var s = wxEnabled
+            if on { s.insert(k) } else { s.remove(k) }
+            wxRaw = WxKind.allCases.filter { s.contains($0) }.map(\.rawValue).joined(separator: ",")
+            if !on { wx.clear(k) }
+            scheduleWx(delay: 0)
+        })
+    }
+
+    private var wxSummary: String {
+        let n = wxEnabled.count
+        return n == 0 ? "Off" : "\(n) on"
+    }
+
+    /// Debounced fetch after the map stops moving.
+    private func scheduleWx(delay: Double = 1.2) {
+        wxTask?.cancel()
+        let enabled = wxEnabled
+        wxTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let region else { return }
+            await wx.update(enabled: enabled, region: region)
+        }
     }
 
     private var tfrStatus: String {
