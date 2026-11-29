@@ -202,9 +202,11 @@ struct AviationMapView: UIViewRepresentable {
     var heading: Double?
     var plate: MapPlate?
     var plateOpacity: Double
+    var tfrs: [TFR]
     var onSelect: (NASRIndexEntry) -> Void
+    var onTFR: (TFR) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR) }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -212,6 +214,9 @@ struct AviationMapView: UIViewRepresentable {
         map.showsCompass = true
         map.showsScale = true
         map.pointOfInterestFilter = .excludingAll
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        tap.delegate = context.coordinator
+        map.addGestureRecognizer(tap)
         map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 42.9, longitude: -73.9),
                                          span: MKCoordinateSpan(latitudeDelta: 2.5, longitudeDelta: 2.5)),
                       animated: false)
@@ -221,6 +226,20 @@ struct AviationMapView: UIViewRepresentable {
     func updateUIView(_ map: MKMapView, context: Context) {
         let c = context.coordinator
         c.onSelect = onSelect
+        c.onTFR = onTFR
+
+        let tfrKey = tfrs.map { "\($0.id)@\($0.modified)" }
+        if c.tfrKey != tfrKey {
+            c.tfrKey = tfrKey
+            map.removeOverlays(map.overlays.filter { $0 is TFRPolygon })
+            for t in tfrs {
+                for ring in t.polygons {
+                    let poly = TFRPolygon(coordinates: ring, count: ring.count)
+                    poly.tfr = t
+                    map.addOverlay(poly, level: .aboveLabels)
+                }
+            }
+        }
 
         if c.layer != layer {
             c.layer = layer
@@ -301,8 +320,10 @@ struct AviationMapView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var onSelect: (NASRIndexEntry) -> Void
+        var onTFR: (TFR) -> Void
+        var tfrKey: [String] = []
         var layer: ChartLayer?
         var radar = false
         var annotationIDs: [String] = []
@@ -322,7 +343,28 @@ struct AviationMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) { applyHeading(mapView) }
 
-        init(onSelect: @escaping (NASRIndexEntry) -> Void) { self.onSelect = onSelect }
+        init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void) {
+            self.onSelect = onSelect
+            self.onTFR = onTFR
+        }
+
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+
+        @objc func tapped(_ g: UITapGestureRecognizer) {
+            guard let map = g.view as? MKMapView else { return }
+            let pt = g.location(in: map)
+            // Let airport pins handle their own taps.
+            if let hit = map.hitTest(pt, with: nil), hit is MKAnnotationView || hit.superview is MKAnnotationView { return }
+            let mp = MKMapPoint(map.convert(pt, toCoordinateFrom: map))
+            for o in map.overlays.reversed() {
+                guard let poly = o as? TFRPolygon, poly.boundingMapRect.contains(mp),
+                      let r = map.renderer(for: poly) as? MKPolygonRenderer else { continue }
+                if r.path?.contains(r.point(for: mp)) == true {
+                    onTFR(poly.tfr)
+                    return
+                }
+            }
+        }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let plate = overlay as? PlateOverlay {
@@ -334,6 +376,14 @@ struct AviationMapView: UIViewRepresentable {
             if let tiles = overlay as? MKTileOverlay {
                 let r = MKTileOverlayRenderer(tileOverlay: tiles)
                 r.alpha = overlay is RadarOverlay ? 0.6 : 1
+                return r
+            }
+            if let poly = overlay as? TFRPolygon {
+                let r = MKPolygonRenderer(polygon: poly)
+                r.strokeColor = poly.tfr.color
+                r.fillColor = poly.tfr.color.withAlphaComponent(0.15)
+                r.lineWidth = 2
+                r.lineDashPattern = [6, 3]
                 return r
             }
             if let line = overlay as? MKPolyline {
@@ -382,6 +432,9 @@ struct MapScreen: View {
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var tracker = LocationTracker.shared
+    @ObservedObject private var tfrStore = TFRStore.shared
+    @AppStorage("mapTFRs") private var showTFRs = true
+    @State private var selectedTFR: TFR?
     @AppStorage("mapLayer") private var layerRaw = ChartLayer.vfr.rawValue
     @AppStorage("mapRadar") private var radar = false
     @AppStorage("mapShowUser") private var showUser = false
@@ -401,7 +454,8 @@ struct MapScreen: View {
                             focus: app.focus, route: app.route,
                             focusToken: app.mapFocusToken, userToken: userToken,
                             heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
-                            onSelect: { selected = $0 })
+                            tfrs: showTFRs ? tfrStore.tfrs : [],
+                            onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 })
                 .ignoresSafeArea(edges: .top)
 
             GeometryReader { geo in
@@ -433,6 +487,22 @@ struct MapScreen: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Done") { showWeb = false } }
                     }
+            }
+        }
+        .sheet(item: $selectedTFR) { t in
+            NavigationStack {
+                TFRDetailView(tfr: t)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Done") { selectedTFR = nil } }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .task(id: showTFRs) {
+            guard showTFRs else { return }
+            while !Task.isCancelled {
+                await tfrStore.refreshIfStale()
+                try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
             }
         }
         .onAppear { if showUser { tracker.start() } }
@@ -567,8 +637,14 @@ struct MapScreen: View {
             .padding(.bottom, 10)
     }
 
+    private var tfrStatus: String {
+        if let e = tfrStore.error { return e }
+        guard let t = tfrStore.lastUpdated else { return "Loading TFRs…" }
+        return "\(tfrStore.tfrs.count) active · \(t.formatted(date: .omitted, time: .shortened))"
+    }
+
     private var showSummary: String {
-        let parts = [radar ? "Radar" : nil, showUser ? "Me" : nil].compactMap { $0 }
+        let parts = [showTFRs ? "TFR" : nil, radar ? "Radar" : nil, showUser ? "Me" : nil].compactMap { $0 }
         return parts.isEmpty ? "Off" : parts.joined(separator: "·")
     }
 
