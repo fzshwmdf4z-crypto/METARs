@@ -18,6 +18,7 @@ struct NetAircraft: Identifiable, Equatable {
     let squawk: String
     let source: String          // adsb_icao, tisb_icao, mlat, ...
     let seen: Double?
+    let category: String
 }
 
 @MainActor
@@ -73,7 +74,8 @@ final class LiveTrafficStore: ObservableObject {
                            verticalRate: num(a["baro_rate"]) ?? num(a["geom_rate"]),
                            squawk: a["squawk"] as? String ?? "",
                            source: a["type"] as? String ?? "",
-                           seen: num(a["seen_pos"]) ?? num(a["seen"]))
+                           seen: num(a["seen_pos"]) ?? num(a["seen"]),
+                           category: a["category"] as? String ?? "")
     }
 
     private static func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
@@ -128,6 +130,7 @@ struct NetAircraftView: View {
             Section {
                 row("Callsign", a.callsign)
                 row("Type", a.type)
+                row("Category", a.category)
                 row("Altitude", a.onGround ? "On ground" : a.altBaro.map { "\($0.formatted()) ft" } ?? "—")
                 row("Groundspeed", a.gs.map { "\(Int($0)) kt" } ?? "—")
                 row("Track", a.track.map { String(format: "%03.0f°", $0) } ?? "—")

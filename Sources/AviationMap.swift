@@ -194,7 +194,7 @@ final class TrafficView: MKAnnotationView {
 
     override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
-        frame = CGRect(x: 0, y: 0, width: 26, height: 26)
+        frame = CGRect(x: 0, y: 0, width: 28, height: 28)
         arrow.frame = bounds
         addSubview(arrow)
         label.font = .monospacedSystemFont(ofSize: 10, weight: .bold)
@@ -204,7 +204,7 @@ final class TrafficView: MKAnnotationView {
         label.layer.shadowRadius = 1.5
         label.layer.shadowOpacity = 0.9
         label.layer.shadowOffset = .zero
-        label.frame = CGRect(x: -27, y: 26, width: 80, height: 26)
+        label.frame = CGRect(x: -26, y: 27, width: 80, height: 26)
         addSubview(label)
         canShowCallout = false
         displayPriority = .required
@@ -212,45 +212,36 @@ final class TrafficView: MKAnnotationView {
     required init?(coder: NSCoder) { fatalError() }
 
     func configure(_ t: GDL39.Target, cameraHeading: Double) {
-        let color: UIColor = t.alert > 0 ? .systemYellow : (t.isTISB ? .systemPurple : .systemCyan)
+        let onGround = !t.airborne
+        let color = TrafficIcon.color(altitude: Double(t.pressureAlt), onGround: onGround, groundSpeed: Double(t.groundSpeed))
         let hundreds = Int((t.relativeAlt / 100).rounded())
         let trend = t.verticalSpeed > 500 ? "↑" : (t.verticalSpeed < -500 ? "↓" : "")
-        configure(color: color, track: Double(t.track), cameraHeading: cameraHeading,
-                  text: String(format: "%@%02d%@", hundreds >= 0 ? "+" : "-", abs(hundreds), trend)
-                      + (t.callsign.isEmpty ? "" : "\n\(t.callsign)"))
+        let text = onGround ? "GND" : String(format: "%@%02d%@", hundreds >= 0 ? "+" : "-", abs(hundreds), trend)
+        configure(kind: t.emitterCategory == 7 ? .helicopter : .airplane, color: color,
+                  alert: t.alert > 0, track: Double(t.track), cameraHeading: cameraHeading,
+                  text: text + (t.callsign.isEmpty ? "" : "\n\(t.callsign)"))
     }
 
     func configure(_ a: NetAircraft, cameraHeading: Double) {
+        let color = TrafficIcon.color(altitude: a.altBaro.map(Double.init), onGround: a.onGround, groundSpeed: a.gs)
         let trend = (a.verticalRate ?? 0) > 500 ? "↑" : ((a.verticalRate ?? 0) < -500 ? "↓" : "")
         let alt = a.onGround ? "GND" : a.altBaro.map { String(format: "%03d", max($0, 0) / 100) } ?? "---"
         let name = a.callsign.isEmpty ? a.registration : a.callsign
-        configure(color: a.source.hasPrefix("tisb") ? .systemPurple : .systemOrange, track: a.track ?? 0,
-                  cameraHeading: cameraHeading, text: alt + trend + (name.isEmpty ? "" : "\n\(name)"))
+        configure(kind: TrafficIcon.kind(category: a.category, type: a.type, desc: a.desc), color: color, alert: false,
+                  track: a.track ?? 0, cameraHeading: cameraHeading, text: alt + trend + (name.isEmpty ? "" : "\n\(name)"))
     }
 
-    func configure(color: UIColor, track: Double, cameraHeading: Double, text: String) {
-        arrow.image = Self.arrowImage(color)
+    func configure(kind: TrafficIcon.Kind, color: UIColor, alert: Bool, track: Double, cameraHeading: Double, text: String) {
+        arrow.image = TrafficIcon.image(kind, color: color, size: 28)
         arrow.transform = CGAffineTransform(rotationAngle: CGFloat((track - cameraHeading) * .pi / 180))
+        arrow.layer.shadowColor = UIColor.systemYellow.cgColor
+        arrow.layer.shadowRadius = alert ? 5 : 0
+        arrow.layer.shadowOpacity = alert ? 1 : 0
+        arrow.layer.shadowOffset = .zero
         label.textColor = color
         label.text = text
     }
 
-    private static var cache: [UIColor: UIImage] = [:]
-    static func arrowImage(_ color: UIColor) -> UIImage {
-        if let i = cache[color] { return i }
-        let img = UIGraphicsImageRenderer(size: CGSize(width: 26, height: 26)).image { ctx in
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: 13, y: 2))
-            p.addLine(to: CGPoint(x: 22, y: 23))
-            p.addLine(to: CGPoint(x: 13, y: 18))
-            p.addLine(to: CGPoint(x: 4, y: 23))
-            p.close()
-            color.setFill(); p.fill()
-            UIColor.black.setStroke(); p.lineWidth = 1.5; p.stroke()
-        }
-        cache[color] = img
-        return img
-    }
 }
 
 final class AirportAnnotation: MKPointAnnotation {
@@ -507,7 +498,7 @@ struct AviationMapView: UIViewRepresentable {
         var plateID: UUID?
         weak var plateRenderer: PlateRenderer?
         var plateOpacity: Double = 0.85
-        private let planeImage = PlaneIcon.image(size: 34)
+        private let planeImage = PlaneIcon.image(size: 38)
 
         var ownAnn: OwnshipAnnotation?
         var onNet: (NetAircraft) -> Void = { _ in }
@@ -936,6 +927,9 @@ struct MapScreen: View {
                         Text(live.status ?? "\(live.aircraft.count) aircraft · \(live.updated?.formatted(date: .omitted, time: .standard) ?? "loading")")
                             .font(.caption2).foregroundStyle(live.status == nil ? Color.secondary : Color.orange)
                     }
+                    if live.enabled || (gdl.status.isConnected && showTraffic) {
+                        TrafficLegend()
+                    }
                     if gdl.status.isConnected {
                         Toggle(isOn: $showTraffic) { Label("ADS-B traffic", systemImage: "airplane.circle") }
                             .font(.subheadline)
@@ -1135,5 +1129,38 @@ struct PanelSection<Content: View>: View {
             }
             Divider()
         }
+    }
+}
+
+/// Altitude colour key for traffic symbols.
+struct TrafficLegend: View {
+    private let rows: [(String, UIColor)] = [("GND", TrafficIcon.groundColor)]
+        + [0.0, 5_000, 10_000, 15_000, 20_000, 25_000, 30_000, 35_000, 40_000, 45_000].map { a in
+            (a == 0 ? "0" : "\(Int(a / 1000))k", TrafficIcon.color(altitude: a, onGround: false, groundSpeed: nil))
+        }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("ALTITUDE").font(.caption2.bold()).foregroundStyle(.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 4)], alignment: .leading, spacing: 3) {
+                ForEach(rows, id: \.0) { label, color in
+                    HStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color(color))
+                            .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.black.opacity(0.4), lineWidth: 0.5))
+                            .frame(width: 10, height: 10)
+                        Text(label).font(.caption2.monospacedDigit())
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Image(uiImage: TrafficIcon.image(.airplane, color: .label, size: 14))
+                Text("plane").font(.caption2)
+                Image(uiImage: TrafficIcon.image(.helicopter, color: .label, size: 14))
+                Text("helo").font(.caption2)
+            }
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 }
