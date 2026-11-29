@@ -6,7 +6,7 @@ import Security
 enum NOTAMCredentials {
     private static let service = "metars.faa.notamapi"
 
-    static func get(_ key: String) -> String? {
+    static func value(_ key: String) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: service,
                                 kSecAttrAccount as String: key,
@@ -18,7 +18,7 @@ enum NOTAMCredentials {
         return String(data: data, encoding: .utf8)
     }
 
-    static func set(_ key: String, _ value: String) {
+    static func store(_ key: String, _ value: String) {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: service,
                                    kSecAttrAccount as String: key]
@@ -30,8 +30,8 @@ enum NOTAMCredentials {
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    static var clientID: String? { get("client_id") }
-    static var clientSecret: String? { get("client_secret") }
+    static var clientID: String? { value("client_id") }
+    static var clientSecret: String? { value("client_secret") }
     static var isConfigured: Bool { !(clientID ?? "").isEmpty && !(clientSecret ?? "").isEmpty }
 }
 
@@ -349,8 +349,8 @@ struct NOTAMSettingsView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        NOTAMCredentials.set("client_id", clientID.trimmingCharacters(in: .whitespacesAndNewlines))
-                        NOTAMCredentials.set("client_secret", clientSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+                        NOTAMCredentials.store("client_id", clientID.trimmingCharacters(in: .whitespacesAndNewlines))
+                        NOTAMCredentials.store("client_secret", clientSecret.trimmingCharacters(in: .whitespacesAndNewlines))
                         dismiss()
                     }
                 }
