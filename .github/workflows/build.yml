@@ -1,0 +1,60 @@
+name: Build unsigned IPA
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project METARs.xcodeproj -scheme METARs \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/METARs.app Payload/
+          zip -qr METARs.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: METARs-ipa
+          path: METARs.ipa
+      - name: Publish release
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" METARs.ipa --title "METARs $TAG" \
+            --notes "Unsigned build from ${{ github.sha }}. Install with Sideloadly."
+      - name: Report failure as an issue
+        if: failure()
+        run: |
+          {
+            echo "Build failed on commit ${{ github.sha }}."
+            echo
+            echo '```'
+            if [ -f build.log ]; then
+              grep -E "error:|warning: .*deprecated|BUILD FAILED" build.log | head -60
+              echo "----- last 80 lines -----"
+              tail -80 build.log
+            else
+              echo "Failed before compiling; see the Actions log."
+            fi
+            echo '```'
+          } > report.md
+          gh issue create --title "Build failed (run ${{ github.run_number }})" --body-file report.md
