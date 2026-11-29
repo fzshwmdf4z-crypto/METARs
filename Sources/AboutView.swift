@@ -87,6 +87,7 @@ struct AboutView: View {
 
                 nasrSection
                 datisSection
+                TerrainObstacleSettingsSections()
                 tppSection
                 offlineSection
 

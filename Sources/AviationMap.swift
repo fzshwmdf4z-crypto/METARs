@@ -276,6 +276,10 @@ struct AviationMapView: UIViewRepresentable {
     var traffic: [GDL39.Target]
     var netTraffic: [NetAircraft] = []
     var onNet: (NetAircraft) -> Void = { _ in }
+    var terrain: TerrainSettings? = nil
+    var obstacles: ObstacleData? = nil
+    var obstacleSettings: TerrainSettings = TerrainSettings(relative: false, referenceFt: 3500)
+    var onObstacle: (ObstacleInfo) -> Void = { _ in }
     var onSelect: (NASRIndexEntry) -> Void
     var onTFR: (TFR) -> Void
     var onWx: (WxItem) -> Void
@@ -409,6 +413,42 @@ struct AviationMapView: UIViewRepresentable {
         let stale = existing.filter { !keep.contains($0.key) }.map(\.value)
         if !stale.isEmpty { map.removeAnnotations(stale) }
 
+        // Terrain
+        c.onObstacle = onObstacle
+        let terrainOverlay = map.overlays.first { $0 is TerrainOverlay } as? TerrainOverlay
+        if let t = terrain {
+            if let ov = terrainOverlay {
+                if ov.settings != t {
+                    ov.settings = t
+                    (map.renderer(for: ov) as? MKTileOverlayRenderer)?.reloadData()
+                }
+            } else {
+                let ov = TerrainOverlay(settings: t)
+                // above the chart tiles, below weather/TFR shapes
+                let chartIndex = map.overlays.firstIndex { $0 is ChartTileOverlay }
+                if let ci = chartIndex { map.insertOverlay(ov, at: ci + 1, level: .aboveLabels) }
+                else { map.insertOverlay(ov, at: 0, level: .aboveLabels) }
+            }
+        } else if let ov = terrainOverlay {
+            map.removeOverlay(ov)
+        }
+        // Obstacles
+        let obstacleOverlay = map.overlays.first { $0 is ObstacleOverlay } as? ObstacleOverlay
+        if let d = obstacles {
+            if let ov = obstacleOverlay, ov.data === d {
+                if ov.settings != obstacleSettings || ov.colorRelative != obstacleSettings.relative {
+                    ov.settings = obstacleSettings
+                    ov.colorRelative = obstacleSettings.relative
+                    map.renderer(for: ov)?.setNeedsDisplay()
+                }
+            } else {
+                if let ov = obstacleOverlay { map.removeOverlay(ov) }
+                map.addOverlay(ObstacleOverlay(data: d, settings: obstacleSettings, colorRelative: obstacleSettings.relative), level: .aboveLabels)
+            }
+        } else if let ov = obstacleOverlay {
+            map.removeOverlay(ov)
+        }
+
         // Internet traffic (adsb.fi)
         c.onNet = onNet
         var netExisting: [String: NetTrafficAnnotation] = [:]
@@ -502,6 +542,7 @@ struct AviationMapView: UIViewRepresentable {
 
         var ownAnn: OwnshipAnnotation?
         var onNet: (NetAircraft) -> Void = { _ in }
+        var onObstacle: (ObstacleInfo) -> Void = { _ in }
 
         func applyHeading(_ map: MKMapView) {
             for case let a as TrafficAnnotation in map.annotations {
@@ -548,6 +589,26 @@ struct AviationMapView: UIViewRepresentable {
             // Let airport pins handle their own taps.
             if let hit = map.hitTest(pt, with: nil), hit is MKAnnotationView || hit.superview is MKAnnotationView { return }
             let mp = MKMapPoint(map.convert(pt, toCoordinateFrom: map))
+            if let ov = map.overlays.first(where: { $0 is ObstacleOverlay }) as? ObstacleOverlay {
+                let zoom = log2(MKMapSize.world.width / map.visibleMapRect.width * Double(map.bounds.width) / 256)
+                let minAGL = ObstacleOverlay.minAGL(zoom: zoom)
+                let c = map.convert(pt, toCoordinateFrom: map)
+                let d = ov.data
+                var best: (Int, CGFloat)?
+                for i32 in d.indices(minLat: c.latitude - 0.2, maxLat: c.latitude + 0.2, minLon: c.longitude - 0.2, maxLon: c.longitude + 0.2) {
+                    let i = Int(i32)
+                    guard d.agl[i] >= minAGL, zoom >= 7 else { continue }
+                    let sp = map.convert(CLLocationCoordinate2D(latitude: Double(d.lat[i]), longitude: Double(d.lon[i])), toPointTo: map)
+                    let dist = hypot(sp.x - pt.x, sp.y - pt.y + 6)
+                    if dist < 22, dist < (best?.1 ?? .infinity) { best = (i, dist) }
+                }
+                if let (i, _) = best {
+                    onObstacle(ObstacleInfo(id: i, type: d.typeName(i), agl: Int(d.agl[i]), amsl: Int(d.amsl[i]),
+                                            lit: d.flags[i] & 1 != 0, verified: d.flags[i] & 2 != 0, marked: d.flags[i] & 4 != 0,
+                                            lat: Double(d.lat[i]), lon: Double(d.lon[i])))
+                    return
+                }
+            }
             for o in map.overlays.reversed() {
                 guard let poly = o as? TFRPolygon, poly.boundingMapRect.contains(mp),
                       let r = map.renderer(for: poly) as? MKPolygonRenderer else { continue }
@@ -573,6 +634,8 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if overlay is ObstacleOverlay { return ObstacleRenderer(overlay: overlay) }
+            if let terrain = overlay as? TerrainOverlay { return MKTileOverlayRenderer(tileOverlay: terrain) }
             if let plate = overlay as? PlateOverlay {
                 let r = PlateRenderer(overlay: plate)
                 r.alpha = CGFloat(AppState.shared.plateOpacity)
@@ -694,6 +757,23 @@ struct MapScreen: View {
     @AppStorage("mapTraffic") private var showTraffic = true
     @ObservedObject private var live = LiveTrafficStore.shared
     @State private var selectedNet: NetAircraft?
+    @ObservedObject private var obstacleStore = ObstacleStore.shared
+    @ObservedObject private var terrainStore = TerrainStore.shared
+    @AppStorage("mapTerrain") private var showTerrain = false
+    @AppStorage("mapObstacles") private var showObstacles = false
+    @AppStorage("terrainRelative") private var terrainRelative = true
+    @AppStorage("terrainRefAlt") private var terrainRefAlt = 3500.0
+    @AppStorage("terrainUseGPS") private var terrainUseGPS = false
+    @AppStorage("panelTerrainOpen") private var terrainOpen = false
+    @State private var selectedObstacle: ObstacleInfo?
+
+    private var referenceFt: Double {
+        if terrainUseGPS, let loc = tracker.location, loc.verticalAccuracy >= 0 {
+            return (loc.altitude * 3.28084 / 100).rounded() * 100
+        }
+        return terrainRefAlt
+    }
+    private var terrainSettings: TerrainSettings { TerrainSettings(relative: terrainRelative, referenceFt: referenceFt) }
     @AppStorage("mapWxLayers") private var wxRaw = "metar"
     @AppStorage("panelWxOpen") private var wxOpen = false
     @State private var selectedWx: WxItem?
@@ -726,6 +806,10 @@ struct MapScreen: View {
                             traffic: (showTraffic && gdl.status.isConnected) ? gdl.targets : [],
                             netTraffic: live.enabled ? live.aircraft : [],
                             onNet: { selectedNet = $0 },
+                            terrain: showTerrain ? terrainSettings : nil,
+                            obstacles: showObstacles ? obstacleStore.data : nil,
+                            obstacleSettings: terrainSettings,
+                            onObstacle: { selectedObstacle = $0 },
                             onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
                             onWx: { selectedWx = $0 },
                             onRegion: { r in region = r; scheduleWx() })
@@ -778,6 +862,14 @@ struct MapScreen: View {
                 if let region { await wx.update(enabled: wxEnabled, region: region, force: true) }
             }
         }
+        .sheet(item: $selectedObstacle) { o in
+            NavigationStack {
+                ObstacleDetailView(o: o)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { selectedObstacle = nil } } }
+            }
+            .presentationDetents([.medium])
+        }
+        .task(id: showObstacles) { if showObstacles { await obstacleStore.loadIfNeeded() } }
         .sheet(item: $selectedNet) { a in
             NavigationStack {
                 NetAircraftView(a: a)
@@ -897,6 +989,42 @@ struct MapScreen: View {
                     }
                 }
 
+                PanelSection(title: "Terrain", summary: terrainSummary, expanded: $terrainOpen) {
+                    Toggle(isOn: $showTerrain) { Label("Terrain", systemImage: "mountain.2.fill") }.font(.subheadline)
+                    Toggle(isOn: $showObstacles) { Label("Obstacles", systemImage: "antenna.radiowaves.left.and.right") }.font(.subheadline)
+                    if showTerrain && terrainStore.downloaded.isEmpty {
+                        Text("Download terrain in About first.").font(.caption2).foregroundStyle(.orange)
+                    }
+                    if showObstacles && obstacleStore.meta == nil {
+                        Text("Download obstacles in About first.").font(.caption2).foregroundStyle(.orange)
+                    } else if showObstacles && obstacleStore.isExpired {
+                        Text("Obstacle data expired; re-pull in About.").font(.caption2).foregroundStyle(.red)
+                    }
+                    Picker("Colors", selection: $terrainRelative) {
+                        Text("Relief").tag(false)
+                        Text("Clearance").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    if terrainRelative {
+                        Toggle("Use GPS altitude", isOn: $terrainUseGPS).font(.caption)
+                        if !terrainUseGPS {
+                            Stepper(value: $terrainRefAlt, in: 500...17_500, step: 500) {
+                                Text("\(Int(terrainRefAlt).formatted()) ft").font(.caption.monospacedDigit())
+                            }
+                        } else {
+                            Text("GPS: \(Int(referenceFt).formatted()) ft").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2).fill(Color.red.opacity(0.7)).frame(width: 10, height: 10)
+                            Text("< 100 ft below").font(.caption2)
+                        }
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2).fill(Color.yellow.opacity(0.7)).frame(width: 10, height: 10)
+                            Text("< 1,000 ft below").font(.caption2)
+                        }
+                    }
+                }
+
                 PanelSection(title: "Weather", summary: wxSummary, expanded: $wxOpen) {
                     ForEach(WxKind.allCases) { k in
                         VStack(alignment: .leading, spacing: 1) {
@@ -989,6 +1117,11 @@ struct MapScreen: View {
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
+    }
+
+    private var terrainSummary: String {
+        let parts = [showTerrain ? "Terrain" : nil, showObstacles ? "Obst" : nil].compactMap { $0 }
+        return parts.isEmpty ? "Off" : parts.joined(separator: "·")
     }
 
     private var wxEnabled: Set<WxKind> {
