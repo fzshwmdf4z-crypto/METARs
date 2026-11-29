@@ -1,0 +1,23 @@
+name: Build terrain tiles (SRTM)
+on:
+  push:
+    paths: [tools/terrain_build.py, .github/workflows/terrain.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  terrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install numpy tifffile imagecodecs
+      - run: python3 tools/terrain_build.py
+      - name: Publish
+        run: |
+          if ! gh release view terrain-ne >/dev/null 2>&1; then
+            gh release create terrain-ne --title "Terrain: Northeast US (SRTM)" --notes "SRTM GL1 terrain tiles for the METARs app." --latest=false
+          fi
+          gh release upload terrain-ne out/*.ter out/terrain-index.json --clobber

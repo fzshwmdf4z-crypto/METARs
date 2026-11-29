@@ -1,0 +1,23 @@
+name: Publish FAA obstacle data (DOF)
+on:
+  schedule:
+    - cron: "41 12 * * 3"     # weekly; DOF is released every 56 days on Tuesdays
+  push:
+    paths: [tools/dof_build.py, .github/workflows/dof.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  dof:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/dof_build.py
+      - name: Publish
+        run: |
+          if ! gh release view dof-latest >/dev/null 2>&1; then
+            gh release create dof-latest --title "FAA obstacles (DOF)" --notes "FAA Digital Obstacle File repackaged for the METARs app." --latest=false
+          fi
+          gh release upload dof-latest out/dof.bin.z out/dof-meta.json --clobber
