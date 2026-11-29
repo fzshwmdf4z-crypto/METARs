@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var datis = DATISStore.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
     @State private var datisStation: StationID?
     @State private var metars: [Metar] = []
     @State private var errorMessage: String?
@@ -37,6 +38,23 @@ struct ContentView: View {
 
                 if app.route.count >= 2 {
                     RoutePlanSection()
+                }
+
+                if !favorites.routes.isEmpty {
+                    Section("Favorite routes") {
+                        ForEach(favorites.routes) { f in
+                            Button { openFavorite(f) } label: {
+                                HStack {
+                                    Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                    VStack(alignment: .leading) {
+                                        Text(f.name).foregroundStyle(.primary)
+                                        Text(f.ids.joined(separator: " → ")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        .onDelete { favorites.routes.remove(atOffsets: $0) }
+                    }
                 }
 
                 if let errorMessage {
@@ -113,6 +131,11 @@ struct ContentView: View {
                 .padding(.top, 2)
             }
         }
+    }
+
+    private func openFavorite(_ f: FavoriteRoute) {
+        search = f.ids.joined(separator: " ")
+        submit()
     }
 
     private func submit() {

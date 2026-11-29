@@ -213,13 +213,26 @@ final class TrafficView: MKAnnotationView {
 
     func configure(_ t: GDL39.Target, cameraHeading: Double) {
         let color: UIColor = t.alert > 0 ? .systemYellow : (t.isTISB ? .systemPurple : .systemCyan)
-        arrow.image = Self.arrowImage(color)
-        arrow.transform = CGAffineTransform(rotationAngle: CGFloat((Double(t.track) - cameraHeading) * .pi / 180))
         let hundreds = Int((t.relativeAlt / 100).rounded())
         let trend = t.verticalSpeed > 500 ? "↑" : (t.verticalSpeed < -500 ? "↓" : "")
+        configure(color: color, track: Double(t.track), cameraHeading: cameraHeading,
+                  text: String(format: "%@%02d%@", hundreds >= 0 ? "+" : "-", abs(hundreds), trend)
+                      + (t.callsign.isEmpty ? "" : "\n\(t.callsign)"))
+    }
+
+    func configure(_ a: NetAircraft, cameraHeading: Double) {
+        let trend = (a.verticalRate ?? 0) > 500 ? "↑" : ((a.verticalRate ?? 0) < -500 ? "↓" : "")
+        let alt = a.onGround ? "GND" : a.altBaro.map { String(format: "%03d", max($0, 0) / 100) } ?? "---"
+        let name = a.callsign.isEmpty ? a.registration : a.callsign
+        configure(color: a.source.hasPrefix("tisb") ? .systemPurple : .systemOrange, track: a.track ?? 0,
+                  cameraHeading: cameraHeading, text: alt + trend + (name.isEmpty ? "" : "\n\(name)"))
+    }
+
+    func configure(color: UIColor, track: Double, cameraHeading: Double, text: String) {
+        arrow.image = Self.arrowImage(color)
+        arrow.transform = CGAffineTransform(rotationAngle: CGFloat((track - cameraHeading) * .pi / 180))
         label.textColor = color
-        label.text = String(format: "%@%02d%@", hundreds >= 0 ? "+" : "-", abs(hundreds), trend)
-            + (t.callsign.isEmpty ? "" : "\n\(t.callsign)")
+        label.text = text
     }
 
     private static var cache: [UIColor: UIImage] = [:]
@@ -270,6 +283,8 @@ struct AviationMapView: UIViewRepresentable {
     var wxVersion: Int
     var ownship: CLLocationCoordinate2D?
     var traffic: [GDL39.Target]
+    var netTraffic: [NetAircraft] = []
+    var onNet: (NetAircraft) -> Void = { _ in }
     var onSelect: (NASRIndexEntry) -> Void
     var onTFR: (TFR) -> Void
     var onWx: (WxItem) -> Void
@@ -403,6 +418,24 @@ struct AviationMapView: UIViewRepresentable {
         let stale = existing.filter { !keep.contains($0.key) }.map(\.value)
         if !stale.isEmpty { map.removeAnnotations(stale) }
 
+        // Internet traffic (adsb.fi)
+        c.onNet = onNet
+        var netExisting: [String: NetTrafficAnnotation] = [:]
+        for case let a as NetTrafficAnnotation in map.annotations { netExisting[a.aircraft.id] = a }
+        var netKeep = Set<String>()
+        for t in netTraffic {
+            netKeep.insert(t.id)
+            if let a = netExisting[t.id] {
+                a.aircraft = t
+                UIView.animate(withDuration: 0.8) { a.coordinate = CLLocationCoordinate2D(latitude: t.lat, longitude: t.lon) }
+                (map.view(for: a) as? TrafficView)?.configure(t, cameraHeading: map.camera.heading)
+            } else {
+                map.addAnnotation(NetTrafficAnnotation(t))
+            }
+        }
+        let netStale = netExisting.filter { !netKeep.contains($0.key) }.map(\.value)
+        if !netStale.isEmpty { map.removeAnnotations(netStale) }
+
         if c.plateID != plate?.id {
             c.plateID = plate?.id
             map.removeOverlays(map.overlays.filter { $0 is PlateOverlay })
@@ -477,10 +510,14 @@ struct AviationMapView: UIViewRepresentable {
         private let planeImage = PlaneIcon.image(size: 34)
 
         var ownAnn: OwnshipAnnotation?
+        var onNet: (NetAircraft) -> Void = { _ in }
 
         func applyHeading(_ map: MKMapView) {
             for case let a as TrafficAnnotation in map.annotations {
                 (map.view(for: a) as? TrafficView)?.configure(a.target, cameraHeading: map.camera.heading)
+            }
+            for case let a as NetTrafficAnnotation in map.annotations {
+                (map.view(for: a) as? TrafficView)?.configure(a.aircraft, cameraHeading: map.camera.heading)
             }
             guard let own = ownAnn, let v = map.view(for: own) else { return }
             let deg = (heading ?? map.camera.heading) - map.camera.heading
@@ -501,6 +538,11 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            if let n = view.annotation as? NetTrafficAnnotation {
+                mapView.deselectAnnotation(n, animated: false)
+                onNet(n.aircraft)
+                return
+            }
             if let a = view.annotation as? WxAnnotation {
                 mapView.deselectAnnotation(a, animated: false)
                 onWx(a.item)
@@ -583,6 +625,14 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if let n = annotation as? NetTrafficAnnotation {
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: "net") as? TrafficView
+                    ?? TrafficView(annotation: n, reuseIdentifier: "net")
+                v.annotation = n
+                v.displayPriority = .defaultHigh
+                v.configure(n.aircraft, cameraHeading: mapView.camera.heading)
+                return v
+            }
             if let t = annotation as? TrafficAnnotation {
                 let v = mapView.dequeueReusableAnnotationView(withIdentifier: "tfc") as? TrafficView
                     ?? TrafficView(annotation: t, reuseIdentifier: "tfc")
@@ -651,6 +701,8 @@ struct MapScreen: View {
     @ObservedObject private var wx = WxStore.shared
     @ObservedObject private var gdl = GDL39Manager.shared
     @AppStorage("mapTraffic") private var showTraffic = true
+    @ObservedObject private var live = LiveTrafficStore.shared
+    @State private var selectedNet: NetAircraft?
     @AppStorage("mapWxLayers") private var wxRaw = "metar"
     @AppStorage("panelWxOpen") private var wxOpen = false
     @State private var selectedWx: WxItem?
@@ -681,6 +733,8 @@ struct MapScreen: View {
                             wxVersion: wx.version,
                             ownship: tracker.location?.coordinate,
                             traffic: (showTraffic && gdl.status.isConnected) ? gdl.targets : [],
+                            netTraffic: live.enabled ? live.aircraft : [],
+                            onNet: { selectedNet = $0 },
                             onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
                             onWx: { selectedWx = $0 },
                             onRegion: { r in region = r; scheduleWx() })
@@ -731,6 +785,25 @@ struct MapScreen: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300 * 1_000_000_000)
                 if let region { await wx.update(enabled: wxEnabled, region: region, force: true) }
+            }
+        }
+        .sheet(item: $selectedNet) { a in
+            NavigationStack {
+                NetAircraftView(a: a)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { selectedNet = nil } } }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .task(id: live.enabled) {
+            guard live.enabled else { return }
+            while !Task.isCancelled && live.enabled {
+                if let r = region {
+                    let halfDiag = CLLocation(latitude: r.center.latitude, longitude: r.center.longitude)
+                        .distance(from: CLLocation(latitude: r.center.latitude + r.span.latitudeDelta / 2,
+                                                   longitude: r.center.longitude + r.span.longitudeDelta / 2)) / 1852
+                    await live.fetch(center: r.center, radius: min(halfDiag, live.radiusNM))
+                }
+                try? await Task.sleep(nanoseconds: UInt64(max(live.interval, 5) * 1_000_000_000))
             }
         }
         .sheet(item: $selectedTFR) { t in
@@ -857,6 +930,12 @@ struct MapScreen: View {
                         .font(.subheadline)
                     Toggle(isOn: $showTFRs) { Label("TFRs", systemImage: "exclamationmark.octagon") }
                         .font(.subheadline)
+                    Toggle(isOn: $live.enabled) { Label("Live traffic (adsb.fi)", systemImage: "airplane.departure") }
+                        .font(.subheadline)
+                    if live.enabled {
+                        Text(live.status ?? "\(live.aircraft.count) aircraft · \(live.updated?.formatted(date: .omitted, time: .standard) ?? "loading")")
+                            .font(.caption2).foregroundStyle(live.status == nil ? Color.secondary : Color.orange)
+                    }
                     if gdl.status.isConnected {
                         Toggle(isOn: $showTraffic) { Label("ADS-B traffic", systemImage: "airplane.circle") }
                             .font(.subheadline)

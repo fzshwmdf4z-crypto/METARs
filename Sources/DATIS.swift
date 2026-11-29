@@ -124,7 +124,7 @@ struct DATISView: View {
                         }
                         Text(label(e.type)).font(.caption)
                         Spacer()
-                        if let t = e.time { Text("\(t)Z").font(.caption.monospaced()) }
+                        if let t = e.time { Text(Self.timeText(t)).font(.caption.monospaced()) }
                     }
                 }
             }
@@ -138,6 +138,23 @@ struct DATISView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
         .task { await load() }
+    }
+
+    /// "1851" → "1851Z · 1:51 PM EST · 23m ago"
+    static func timeText(_ hhmm: String) -> String {
+        guard hhmm.count == 4, let h = Int(hhmm.prefix(2)), let m = Int(hhmm.suffix(2)) else { return "\(hhmm)Z" }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let now = Date()
+        var comps = utc.dateComponents([.year, .month, .day], from: now)
+        comps.hour = h; comps.minute = m
+        guard var date = utc.date(from: comps) else { return "\(hhmm)Z" }
+        if date > now.addingTimeInterval(600) { date = date.addingTimeInterval(-86_400) }
+        let local = DateFormatter()
+        local.dateFormat = "h:mm a zzz"
+        let mins = Int(now.timeIntervalSince(date) / 60)
+        let ago = mins < 60 ? "\(mins)m ago" : "\(mins / 60)h \(mins % 60)m ago"
+        return "\(hhmm)Z · \(local.string(from: date)) · \(ago)"
     }
 
     private func label(_ t: String?) -> String {

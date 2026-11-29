@@ -7,6 +7,7 @@ struct AboutView: View {
     @ObservedObject private var gdl = GDL39Manager.shared
     @ObservedObject private var aircraft = AircraftStore.shared
     @ObservedObject private var datis = DATISStore.shared
+    @ObservedObject private var pilot = PilotStore.shared
     @State private var refreshTick = 0
     @State private var confirmClearAll = false
 
@@ -39,19 +40,32 @@ struct AboutView: View {
 
                 Section {
                     NavigationLink {
-                        AircraftEditor()
+                        AircraftListView()
                     } label: {
                         HStack {
                             Label("My aircraft", systemImage: "airplane")
                             Spacer()
-                            Text(aircraft.profile.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text("\(aircraft.profile.name)\(aircraft.aircraft.count > 1 ? " +\(aircraft.aircraft.count - 1)" : "")")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    NavigationLink {
+                        PilotEditor()
+                    } label: {
+                        HStack {
+                            Label("My pilot", systemImage: "person.crop.circle")
+                            Spacer()
+                            Text(pilot.pilot.fullName.isEmpty ? "Not set" : pilot.pilot.fullName)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
                 } footer: {
-                    Text("Cruise, climb, descent and fuel numbers used for Route time, fuel and altitude planning.")
+                    Text("Aircraft performance drives Route time, fuel and altitude planning; aircraft and pilot details fill the flight plan summary.")
                 }
 
                 NOTAMKeysSection()
+
+                LiveTrafficSettingsSection()
 
                 Section {
                     NavigationLink {
