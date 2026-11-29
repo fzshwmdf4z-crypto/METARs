@@ -465,86 +465,12 @@ struct MapScreen: View {
                 .padding(.top, 10)
                 .padding(.bottom, 6)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                            TextField("Airport", text: $query)
-                                .textInputAutocapitalization(.characters)
-                                .autocorrectionDisabled()
-                                .submitLabel(.go)
-                                .onSubmit(goToAirport)
-                        }
-                        .padding(8)
-                        .background(Color(.systemBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
-                        if let message { Text(message).font(.caption2).foregroundStyle(.red) }
-
-                        PanelSection(title: "Chart", summary: layer.title, expanded: $chartOpen) {
-                            ForEach(ChartLayer.allCases) { l in
-                                Button {
-                                    layerRaw = l.rawValue
-                                    withAnimation { chartOpen = false }
-                                } label: {
-                                    Label(l.title, systemImage: l.icon)
-                                        .font(.subheadline)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.vertical, 5).padding(.horizontal, 8)
-                                        .background(layer == l ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                                        .foregroundStyle(layer == l ? .white : .primary)
-                                }
-                            }
-                        }
-
-                        PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
-                            Toggle(isOn: $radar) { Label("Radar", systemImage: "cloud.rain") }
-                                .font(.subheadline)
-                            Toggle(isOn: Binding(get: { showUser }, set: { v in
-                                showUser = v
-                                if v { tracker.start(); userToken += 1 } else { tracker.stop() }
-                            })) { Label("My position", systemImage: "location") }
-                                .font(.subheadline)
-                            if showUser {
-                                Button { userToken += 1 } label: { Label("Center on me", systemImage: "location.viewfinder") }
-                                    .font(.subheadline)
-                            }
-                        }
-
-                        if app.route.count >= 2 {
-                            PanelSection(title: "Route", summary: app.route.map(\.id).joined(separator: "→"), expanded: $routeOpen) {
-                                Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced())
-                                Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
-                                HStack {
-                                    Button("Fit") { app.mapFocusToken += 1 }
-                                    Spacer()
-                                    Button("Clear", role: .destructive) { app.route = [] }
-                                }
-                                .font(.subheadline)
-                            }
-                        }
-
-                        if app.mapPlate != nil || !focusApproaches.isEmpty {
-                            PanelSection(title: "Approach",
-                                         summary: app.mapPlate == nil ? "\(focusApproaches.count)" : "On",
-                                         expanded: $approachOpen) {
-                                plateControls
-                            }
-                        }
-
-                        PanelSection(title: "More", summary: nil, expanded: $moreOpen) {
-                            if let f = app.focus {
-                                Button { selected = f } label: { Label("\(f.id) info", systemImage: "info.circle") }
-                                    .font(.subheadline)
-                            }
-                            Button { showWeb = true } label: { Label("1800wxBrief", systemImage: "safari") }
-                                .font(.subheadline)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 10)
+                ViewThatFits(in: .vertical) {
+                    menuContent
+                    ScrollView { menuContent }
                 }
             }
             .frame(width: 180)
-            .fixedSize(horizontal: false, vertical: true)
             .frame(maxHeight: maxHeight, alignment: .top)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -561,6 +487,84 @@ struct MapScreen: View {
             }
             .accessibilityLabel("Show map menu")
         }
+    }
+
+    @ViewBuilder private var menuContent: some View {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Airport", text: $query)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit(goToAirport)
+                }
+                .padding(8)
+                .background(Color(.systemBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+                if let message { Text(message).font(.caption2).foregroundStyle(.red) }
+
+                PanelSection(title: "Chart", summary: layer.title, expanded: $chartOpen) {
+                    ForEach(ChartLayer.allCases) { l in
+                        Button {
+                            layerRaw = l.rawValue
+                            withAnimation { chartOpen = false }
+                        } label: {
+                            Label(l.title, systemImage: l.icon)
+                                .font(.subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 5).padding(.horizontal, 8)
+                                .background(layer == l ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                .foregroundStyle(layer == l ? .white : .primary)
+                        }
+                    }
+                }
+
+                PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
+                    Toggle(isOn: $radar) { Label("Radar", systemImage: "cloud.rain") }
+                        .font(.subheadline)
+                    Toggle(isOn: Binding(get: { showUser }, set: { v in
+                        showUser = v
+                        if v { tracker.start(); userToken += 1 } else { tracker.stop() }
+                    })) { Label("My position", systemImage: "location") }
+                        .font(.subheadline)
+                    if showUser {
+                        Button { userToken += 1 } label: { Label("Center on me", systemImage: "location.viewfinder") }
+                            .font(.subheadline)
+                    }
+                }
+
+                if app.route.count >= 2 {
+                    PanelSection(title: "Route", summary: app.route.map(\.id).joined(separator: "→"), expanded: $routeOpen) {
+                        Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced())
+                        Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
+                        HStack {
+                            Button("Fit") { app.mapFocusToken += 1 }
+                            Spacer()
+                            Button("Clear", role: .destructive) { app.route = [] }
+                        }
+                        .font(.subheadline)
+                    }
+                }
+
+                if app.mapPlate != nil || !focusApproaches.isEmpty {
+                    PanelSection(title: "Approach",
+                                 summary: app.mapPlate == nil ? "\(focusApproaches.count)" : "On",
+                                 expanded: $approachOpen) {
+                        plateControls
+                    }
+                }
+
+                PanelSection(title: "More", summary: nil, expanded: $moreOpen) {
+                    if let f = app.focus {
+                        Button { selected = f } label: { Label("\(f.id) info", systemImage: "info.circle") }
+                            .font(.subheadline)
+                    }
+                    Button { showWeb = true } label: { Label("1800wxBrief", systemImage: "safari") }
+                        .font(.subheadline)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
     }
 
     private var showSummary: String {
