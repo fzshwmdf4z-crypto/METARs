@@ -47,7 +47,7 @@ enum PlaneIcon {
         UIGraphicsImageRenderer(size: CGSize(width: size, height: size)).image { _ in
             let path = unit.copy() as! UIBezierPath
             path.apply(CGAffineTransform(scaleX: size, y: size))
-            path.lineJoin = .round
+            path.lineJoinStyle = .round
             path.lineWidth = max(1.5, size / 14)
             UIColor.black.withAlphaComponent(0.75).setStroke()
             path.stroke()
