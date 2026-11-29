@@ -146,6 +146,7 @@ final class TPPParser: NSObject, XMLParserDelegate {
 
 @MainActor
 final class TPPStore: ObservableObject {
+    static let shared = TPPStore()
     @Published var airports: [TPPAirport] = []
     @Published var cycle: String?
     @Published var validity: String?
@@ -218,6 +219,28 @@ final class TPPStore: ObservableObject {
             }
         }
         return Array((exact + prefix + other).prefix(100))
+    }
+
+    func cacheInfo() -> (files: Int, bytes: Int) {
+        let fm = FileManager.default
+        let dir = Self.cacheURL("x").deletingLastPathComponent()
+        var count = 0, bytes = 0
+        for f in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasPrefix("tpp-") {
+            count += 1
+            bytes += ((try? fm.attributesOfItem(atPath: dir.appendingPathComponent(f).path))?[.size] as? Int) ?? 0
+        }
+        return (count, bytes)
+    }
+
+    func clearCache() {
+        let fm = FileManager.default
+        let dir = Self.cacheURL("x").deletingLastPathComponent()
+        for f in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasPrefix("tpp-") {
+            try? fm.removeItem(at: dir.appendingPathComponent(f))
+        }
+        airports = []
+        cycle = nil
+        validity = nil
     }
 
     // Cache helpers

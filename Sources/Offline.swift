@@ -181,6 +181,31 @@ final class OfflineStore: ObservableObject {
         }
     }
 
+    /// Re-fetch airport data and charts for an existing package.
+    func redownload(_ pkg: OfflinePackage) async {
+        let nasr = NASRStore.shared
+        let tpp = TPPStore.shared
+        if nasr.index.isEmpty { await nasr.loadIndex() }
+        if tpp.airports.isEmpty { await tpp.load() }
+        let airport = try? await nasr.airport(pkg.entry.id, state: pkg.entry.state)
+        let t = tpp.airports.first { $0.ident == pkg.entry.id && $0.state == pkg.entry.state }
+            ?? tpp.airports.first { $0.ident == pkg.entry.id }
+        await download(entry: pkg.entry, airport: airport ?? pkg.airport, tpp: t ?? pkg.tpp,
+                       cycle: tpp.cycle ?? pkg.cycle, nasrEffective: nasr.effective ?? pkg.nasrEffective)
+    }
+
+    func removeAll() {
+        for id in Array(packages.keys) { remove(id) }
+    }
+
+    func size(_ id: String) -> Int {
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent(id)
+        return ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).reduce(0) {
+            $0 + (((try? fm.attributesOfItem(atPath: dir.appendingPathComponent($1).path))?[.size] as? Int) ?? 0)
+        }
+    }
+
     func remove(_ id: String) {
         try? FileManager.default.removeItem(at: root.appendingPathComponent(id))
         packages[id] = nil

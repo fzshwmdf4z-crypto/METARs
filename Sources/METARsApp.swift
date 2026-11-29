@@ -21,6 +21,8 @@ struct RootView: View {
             .tabItem { Label("Map", systemImage: "globe.americas") }
             AirportsView()
                 .tabItem { Label("Airports", systemImage: "doc.text.magnifyingglass") }
+            AboutView()
+                .tabItem { Label("About", systemImage: "info.circle") }
         }
     }
 }

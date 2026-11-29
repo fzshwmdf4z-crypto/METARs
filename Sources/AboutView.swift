@@ -1,0 +1,196 @@
+import SwiftUI
+
+struct AboutView: View {
+    @ObservedObject private var nasr = NASRStore.shared
+    @ObservedObject private var tpp = TPPStore.shared
+    @ObservedObject private var offline = OfflineStore.shared
+    @State private var refreshTick = 0
+    @State private var confirmClearAll = false
+
+    private let info = Bundle.main.infoDictionary ?? [:]
+    private var buildNumber: String { info["CFBundleVersion"] as? String ?? "?" }
+    private var version: String { info["CFBundleShortVersionString"] as? String ?? "?" }
+    private var commit: String { info["BuildCommit"] as? String ?? "?" }
+    private var buildDate: String {
+        guard let raw = info["BuildTimestamp"] as? String,
+              let d = ISO8601DateFormatter().date(from: raw) else { return info["BuildTimestamp"] as? String ?? "?" }
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        let z = DateFormatter()
+        z.dateFormat = "HH:mm'Z'"
+        z.timeZone = TimeZone(identifier: "UTC")
+        return "\(f.string(from: d)) (\(z.string(from: d)))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("App") {
+                    row("Build", "build-\(buildNumber)")
+                    row("Built", buildDate)
+                    row("Version", version)
+                    row("Commit", commit)
+                    Link("Releases on GitHub", destination: URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases")!)
+                }
+
+                NOTAMKeysSection()
+
+                nasrSection
+                tppSection
+                offlineSection
+
+                Section {
+                    Button("Clear all cached data", role: .destructive) { confirmClearAll = true }
+                } footer: {
+                    Text("Removes the airport database, chart index and all offline airports. They download again when needed.")
+                }
+            }
+            .id(refreshTick)
+            .navigationTitle("About")
+            .confirmationDialog("Delete all cached and offline data?", isPresented: $confirmClearAll, titleVisibility: .visible) {
+                Button("Delete everything", role: .destructive) {
+                    nasr.clearCache()
+                    tpp.clearCache()
+                    offline.removeAll()
+                    refreshTick += 1
+                }
+            }
+        }
+    }
+
+    // MARK: Sections
+
+    private var nasrSection: some View {
+        let cache = nasr.cacheInfo()
+        return Section {
+            if let eff = nasr.effective {
+                row("Effective", eff)
+                if let exp = nasr.expires { statusRow("Expires", exp) }
+                row("Airports", nasr.index.count.formatted())
+            } else {
+                row("Status", nasr.loading ? "Loading…" : "Not downloaded")
+            }
+            row("Cached on phone", "\(cache.files) files · \(bytes(cache.bytes))")
+            if !cache.states.isEmpty { row("States with details", cache.states.joined(separator: " ")) }
+            if let st = nasr.status { Text(st).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button(nasr.loading ? "Pulling…" : "Re-pull") {
+                    Task { await nasr.loadIndex(force: true); refreshTick += 1 }
+                }
+                .disabled(nasr.loading)
+                Spacer()
+                Button("Delete cache", role: .destructive) { nasr.clearCache(); refreshTick += 1 }
+            }
+            .buttonStyle(.borderless)
+        } header: {
+            Text("Airport data (FAA NASR)")
+        } footer: {
+            Text("Frequencies, runways, services and remarks. A new 28-day cycle is published automatically; Re-pull fetches the latest.")
+        }
+    }
+
+    private var tppSection: some View {
+        let cache = tpp.cacheInfo()
+        return Section {
+            if let cycle = tpp.cycle {
+                row("Cycle", cycle)
+                if let v = tpp.validity { row("Valid", v) }
+                statusRow("Expires", TPPCycle.effectiveDate().addingTimeInterval(28 * 86_400))
+                row("Airports with charts", tpp.airports.count.formatted())
+            } else {
+                row("Status", tpp.loading ? "Loading…" : "Not downloaded")
+            }
+            row("Cached on phone", "\(cache.files) files · \(bytes(cache.bytes))")
+            if let st = tpp.status { Text(st).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button(tpp.loading ? "Pulling…" : "Re-pull") {
+                    Task { await tpp.load(force: true); refreshTick += 1 }
+                }
+                .disabled(tpp.loading)
+                Spacer()
+                Button("Delete cache", role: .destructive) { tpp.clearCache(); refreshTick += 1 }
+            }
+            .buttonStyle(.borderless)
+        } header: {
+            Text("Chart index (FAA d-TPP)")
+        } footer: {
+            Text("Airport diagrams and procedures. The index is per 28-day cycle; charts themselves load live unless an airport is saved offline.")
+        }
+    }
+
+    private var offlineSection: some View {
+        Section {
+            if offline.packages.isEmpty {
+                Text("No airports saved. Use \"Download for offline use\" on an airport page.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(offline.sorted) { pkg in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(pkg.id).font(.headline.monospaced())
+                        Text(pkg.entry.name.capitalized).font(.subheadline).lineLimit(1)
+                        Spacer()
+                        Text(pkg.isExpired ? "EXPIRED" : "CURRENT")
+                            .font(.caption2.bold())
+                            .foregroundStyle(pkg.isExpired ? .red : .green)
+                    }
+                    Text("\(pkg.files.count) charts\(pkg.hasKneeboard ? " + kneeboard" : "") · \(bytes(offline.size(pkg.id))) · cycle \(pkg.cycle ?? "–")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Downloaded \(dateText(pkg.downloaded)) · \(pkg.isExpired ? "expired" : "expires") \(dateText(pkg.expires))")
+                        .font(.caption).foregroundStyle(pkg.isExpired ? .red : .secondary)
+                    if let p = offline.progress[pkg.id] {
+                        ProgressView(value: p)
+                    } else {
+                        HStack {
+                            Button("Re-pull") { Task { await offline.redownload(pkg) } }
+                            Spacer()
+                            Button("Delete", role: .destructive) { offline.remove(pkg.id) }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if let msg = offline.messages[pkg.id] {
+                        Text(msg).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("Offline airports")
+        }
+    }
+
+    // MARK: Helpers
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.subheadline)
+    }
+
+    private func statusRow(_ label: String, _ date: Date) -> some View {
+        let expired = Date() >= date
+        return HStack {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text("\(dateText(date))\(expired ? " · EXPIRED" : "")")
+                .foregroundStyle(expired ? .red : .primary)
+        }
+        .font(.subheadline)
+    }
+
+    private func dateText(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        f.timeZone = TimeZone(identifier: "UTC")
+        return f.string(from: d) + "Z"
+    }
+
+    private func bytes(_ n: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+}

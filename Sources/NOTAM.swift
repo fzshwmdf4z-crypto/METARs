@@ -74,7 +74,7 @@ enum NOTAMService {
         guard let id = NOTAMCredentials.clientID, let secret = NOTAMCredentials.clientSecret,
               !id.isEmpty, !secret.isEmpty else {
             throw NSError(domain: "NOTAM", code: 0,
-                          userInfo: [NSLocalizedDescriptionKey: "Add your FAA NOTAM API keys in NOTAM settings."])
+                          userInfo: [NSLocalizedDescriptionKey: "Add your FAA NOTAM API keys in the About tab."])
         }
         var all: [NOTAMItem] = []
         var page = 1
@@ -95,7 +95,7 @@ enum NOTAMService {
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
                 let msg = status == 401 || status == 403
-                    ? "The FAA rejected the API keys (HTTP \(status)). Check them in NOTAM settings."
+                    ? "The FAA rejected the API keys (HTTP \(status)). Check them in the About tab."
                     : "FAA NOTAM API returned HTTP \(status)."
                 throw NSError(domain: "NOTAM", code: status, userInfo: [NSLocalizedDescriptionKey: msg])
             }
@@ -169,14 +169,12 @@ struct NOTAMSection: View {
     @State private var errorMessage: String?
     @State private var loading = false
     @State private var configured = NOTAMCredentials.isConfigured
-    @State private var showSettings = false
 
     var body: some View {
         Section {
             if !configured {
-                Text("Live NOTAMs need free FAA NOTAM API keys.")
+                Text("Live NOTAMs need free FAA NOTAM API keys. Add them in the About tab.")
                     .font(.subheadline).foregroundStyle(.secondary)
-                Button("Add API keys…") { showSettings = true }
                 NavigationLink {
                     WebChartView(title: "FAA NOTAM Search", url: NOTAMService.searchURL)
                 } label: { Label("Open FAA NOTAM Search", systemImage: "safari") }
@@ -185,7 +183,6 @@ struct NOTAMSection: View {
             } else if let errorMessage {
                 Text(errorMessage).font(.subheadline).foregroundStyle(.red)
                 Button("Retry") { Task { await load() } }
-                Button("NOTAM settings…") { showSettings = true }
             } else if items.isEmpty {
                 Text("No NOTAMs for \(location).").foregroundStyle(.secondary)
             } else {
@@ -206,12 +203,9 @@ struct NOTAMSection: View {
                 }
             }
         }
-        .task(id: configured) { if configured { await load() } }
-        .sheet(isPresented: $showSettings, onDismiss: {
+        .task {
             configured = NOTAMCredentials.isConfigured
-            if configured { Task { await load() } }
-        }) {
-            NOTAMSettingsView()
+            if configured { await load() }
         }
     }
 
@@ -322,39 +316,61 @@ struct NOTAMRow: View {
     }
 }
 
-struct NOTAMSettingsView: View {
-    @Environment(\.dismiss) private var dismiss
+struct NOTAMKeysSection: View {
     @State private var clientID = NOTAMCredentials.clientID ?? ""
     @State private var clientSecret = NOTAMCredentials.clientSecret ?? ""
+    @State private var saved = NOTAMCredentials.isConfigured
+    @State private var testResult: String?
+    @State private var testing = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("client_id", text: $clientID)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("client_secret", text: $clientSecret)
-                } header: {
-                    Text("FAA NOTAM API keys")
-                } footer: {
-                    Text("Register free at api.faa.gov and request access to the NOTAM API. Keys are stored only in this iPhone's Keychain.")
+        Section {
+            TextField("client_id", text: $clientID)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField("client_secret", text: $clientSecret)
+            HStack {
+                Button("Save") {
+                    NOTAMCredentials.store("client_id", clientID.trimmingCharacters(in: .whitespacesAndNewlines))
+                    NOTAMCredentials.store("client_secret", clientSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+                    saved = NOTAMCredentials.isConfigured
+                    testResult = nil
                 }
-                Section {
-                    Link("Open api.faa.gov NOTAM API", destination: NOTAMService.docsURL)
-                }
-            }
-            .navigationTitle("NOTAM Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        NOTAMCredentials.store("client_id", clientID.trimmingCharacters(in: .whitespacesAndNewlines))
-                        NOTAMCredentials.store("client_secret", clientSecret.trimmingCharacters(in: .whitespacesAndNewlines))
-                        dismiss()
+                .disabled(clientID.isEmpty || clientSecret.isEmpty)
+                Spacer()
+                Button(testing ? "Testing…" : "Test") {
+                    Task {
+                        testing = true
+                        defer { testing = false }
+                        do {
+                            let n = try await NOTAMService.fetch(location: "BED").count
+                            testResult = "✓ Keys work (\(n) NOTAMs for BED)."
+                        } catch let err {
+                            testResult = "✗ \(err.localizedDescription)"
+                        }
                     }
                 }
+                .disabled(!saved || testing)
+                Spacer()
+                Button("Remove", role: .destructive) {
+                    NOTAMCredentials.store("client_id", "")
+                    NOTAMCredentials.store("client_secret", "")
+                    clientID = ""; clientSecret = ""
+                    saved = false
+                    testResult = nil
+                }
+                .disabled(!saved)
             }
+            .buttonStyle(.borderless)
+            if let testResult { Text(testResult).font(.caption) }
+            Link("Get keys at api.faa.gov", destination: NOTAMService.docsURL)
+        } header: {
+            HStack {
+                Text("FAA NOTAM API keys")
+                Spacer()
+                Text(saved ? "CONFIGURED" : "NOT SET").foregroundStyle(saved ? .green : .orange)
+            }
+        } footer: {
+            Text("Keys are stored only in this iPhone's Keychain.")
         }
     }
 }

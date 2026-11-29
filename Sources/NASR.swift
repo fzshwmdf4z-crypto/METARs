@@ -103,6 +103,7 @@ struct NASRAirport: Codable, Hashable {
 
 @MainActor
 final class NASRStore: ObservableObject {
+    static let shared = NASRStore()
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/nasr-latest/")!
 
     @Published var index: [NASRIndexEntry] = []
@@ -182,6 +183,39 @@ final class NASRStore: ObservableObject {
         }
         let rank: (NASRIndexEntry, NASRIndexEntry) -> Bool = { ($0.use == "PU" ? 0 : 1, $0.id) < ($1.use == "PU" ? 0 : 1, $1.id) }
         return Array((exact.sorted(by: rank) + prefix.sorted(by: rank) + other.sorted(by: rank)).prefix(150))
+    }
+
+    /// End of the 28-day cycle for the loaded data (0901Z on the next effective date).
+    var expires: Date? {
+        guard let effective else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: effective)?.addingTimeInterval(28 * 86_400 + 9 * 3600 + 60)
+    }
+
+    /// Cached files on the phone: (count, bytes, states with detail cached)
+    func cacheInfo() -> (files: Int, bytes: Int, states: [String]) {
+        let fm = FileManager.default
+        var count = 0, bytes = 0
+        var states: [String] = []
+        for f in (try? fm.contentsOfDirectory(atPath: Self.dir.path)) ?? [] where f.hasPrefix("nasr-") {
+            count += 1
+            bytes += ((try? fm.attributesOfItem(atPath: Self.dir.appendingPathComponent(f).path))?[.size] as? Int) ?? 0
+            if f.hasPrefix("nasr-state-") { states.append(String(f.dropFirst(11).prefix(2))) }
+        }
+        return (count, bytes, states.sorted())
+    }
+
+    func clearCache() {
+        let fm = FileManager.default
+        for f in (try? fm.contentsOfDirectory(atPath: Self.dir.path)) ?? [] where f.hasPrefix("nasr-") {
+            try? fm.removeItem(at: Self.dir.appendingPathComponent(f))
+        }
+        stateCache = [:]
+        index = []
+        effective = nil
     }
 
     // MARK: helpers
