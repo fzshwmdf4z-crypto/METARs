@@ -13,7 +13,14 @@ struct RootView: View {
             ContentView()
                 .tabItem { Label("METARs", systemImage: "airplane") }
             ChartsView()
-                .tabItem { Label("Charts", systemImage: "map") }
+                .tabItem { Label("Charts", systemImage: "chart.xyaxis.line") }
+            NavigationStack {
+                WebChartView(title: "1800wxBrief Map",
+                             url: URL(string: "https://www.1800wxbrief.com/Website/interactiveMap")!)
+            }
+            .tabItem { Label("Map", systemImage: "globe.americas") }
+            AirportsView()
+                .tabItem { Label("Airports", systemImage: "doc.text.magnifyingglass") }
         }
     }
 }

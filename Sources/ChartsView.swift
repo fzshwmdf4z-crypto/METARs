@@ -84,7 +84,6 @@ struct WebChartView: View {
                     Link(destination: url) { Image(systemName: "safari") }
                 }
             }
-            .ignoresSafeArea(edges: .bottom)
     }
 }
 
@@ -149,6 +148,7 @@ struct WebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
         web.allowsBackForwardNavigationGestures = true
         web.backgroundColor = .systemBackground
         context.coordinator.lastURL = url
@@ -170,7 +170,7 @@ struct WebView: UIViewRepresentable {
         web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: WebView
         var lastURL: URL?
         var lastToken = 0
@@ -181,6 +181,12 @@ struct WebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { setLoading(false) }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { setLoading(false) }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { setLoading(false) }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
+            return nil
+        }
 
         private func setLoading(_ value: Bool) {
             DispatchQueue.main.async { self.parent.isLoading = value }
