@@ -1,0 +1,12 @@
+name: Check chart georeferencing
+on:
+  push:
+    paths: [tools/georef_check.py]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pypdf
+      - run: python3 tools/georef_check.py
