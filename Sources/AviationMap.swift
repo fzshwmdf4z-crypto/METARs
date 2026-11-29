@@ -404,9 +404,12 @@ struct MapScreen: View {
                             onSelect: { selected = $0 })
                 .ignoresSafeArea(edges: .top)
 
-            panel
-                .padding(.top, 8)
-                .padding(.trailing, 8)
+            GeometryReader { geo in
+                panel(maxHeight: geo.size.height - 16)
+                    .frame(maxWidth: .infinity, alignment: .topTrailing)
+                    .padding(.top, 8)
+                    .padding(.trailing, 8)
+            }
         }
         .overlay(alignment: .bottomLeading) {
             Text(layer.tiles != nil && layer != .topo ? "Charts: FAA AIS" : layer == .topo ? "Topo: USGS" : "")
@@ -436,87 +439,133 @@ struct MapScreen: View {
         .onDisappear { if showUser { tracker.stop() } }
     }
 
-    private var panel: some View {
-        VStack(alignment: .trailing, spacing: 8) {
+    @AppStorage("panelChartOpen") private var chartOpen = false
+    @AppStorage("panelShowOpen") private var showOpen = false
+    @AppStorage("panelRouteOpen") private var routeOpen = true
+    @AppStorage("panelApproachOpen") private var approachOpen = false
+    @AppStorage("panelMoreOpen") private var moreOpen = false
+
+    @ViewBuilder private func panel(maxHeight: CGFloat) -> some View {
+        if panelOpen {
+            VStack(alignment: .leading, spacing: 0) {
+                // Header with minimize button
+                HStack {
+                    Text("Map").font(.headline)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { panelOpen = false }
+                    } label: {
+                        Image(systemName: "chevron.right.circle.fill")
+                            .font(.title3)
+                            .symbolRenderingMode(.hierarchical)
+                    }
+                    .accessibilityLabel("Minimize menu")
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                            TextField("Airport", text: $query)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .submitLabel(.go)
+                                .onSubmit(goToAirport)
+                        }
+                        .padding(8)
+                        .background(Color(.systemBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+                        if let message { Text(message).font(.caption2).foregroundStyle(.red) }
+
+                        PanelSection(title: "Chart", summary: layer.title, expanded: $chartOpen) {
+                            ForEach(ChartLayer.allCases) { l in
+                                Button {
+                                    layerRaw = l.rawValue
+                                    withAnimation { chartOpen = false }
+                                } label: {
+                                    Label(l.title, systemImage: l.icon)
+                                        .font(.subheadline)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.vertical, 5).padding(.horizontal, 8)
+                                        .background(layer == l ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                        .foregroundStyle(layer == l ? .white : .primary)
+                                }
+                            }
+                        }
+
+                        PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
+                            Toggle(isOn: $radar) { Label("Radar", systemImage: "cloud.rain") }
+                                .font(.subheadline)
+                            Toggle(isOn: Binding(get: { showUser }, set: { v in
+                                showUser = v
+                                if v { tracker.start(); userToken += 1 } else { tracker.stop() }
+                            })) { Label("My position", systemImage: "location") }
+                                .font(.subheadline)
+                            if showUser {
+                                Button { userToken += 1 } label: { Label("Center on me", systemImage: "location.viewfinder") }
+                                    .font(.subheadline)
+                            }
+                        }
+
+                        if app.route.count >= 2 {
+                            PanelSection(title: "Route", summary: app.route.map(\.id).joined(separator: "→"), expanded: $routeOpen) {
+                                Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced())
+                                Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
+                                HStack {
+                                    Button("Fit") { app.mapFocusToken += 1 }
+                                    Spacer()
+                                    Button("Clear", role: .destructive) { app.route = [] }
+                                }
+                                .font(.subheadline)
+                            }
+                        }
+
+                        if app.mapPlate != nil || !focusApproaches.isEmpty {
+                            PanelSection(title: "Approach",
+                                         summary: app.mapPlate == nil ? "\(focusApproaches.count)" : "On",
+                                         expanded: $approachOpen) {
+                                plateControls
+                            }
+                        }
+
+                        PanelSection(title: "More", summary: nil, expanded: $moreOpen) {
+                            if let f = app.focus {
+                                Button { selected = f } label: { Label("\(f.id) info", systemImage: "info.circle") }
+                                    .font(.subheadline)
+                            }
+                            Button { showWeb = true } label: { Label("1800wxBrief", systemImage: "safari") }
+                                .font(.subheadline)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
+            }
+            .frame(width: 180)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: maxHeight, alignment: .top)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        } else {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { panelOpen.toggle() }
+                withAnimation(.easeInOut(duration: 0.2)) { panelOpen = true }
             } label: {
-                Image(systemName: panelOpen ? "chevron.right" : "slider.horizontal.3")
+                Image(systemName: "line.3.horizontal")
                     .font(.headline)
                     .frame(width: 44, height: 44)
                     .background(.regularMaterial, in: Circle())
             }
-
-            if panelOpen {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Airport", text: $query)
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .onSubmit(goToAirport)
-                    }
-                    .padding(8)
-                    .background(Color(.systemBackground).opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
-                    if let message { Text(message).font(.caption2).foregroundStyle(.red) }
-
-                    Text("CHART").font(.caption2.bold()).foregroundStyle(.secondary)
-                    ForEach(ChartLayer.allCases) { l in
-                        Button { layerRaw = l.rawValue } label: {
-                            Label(l.title, systemImage: l.icon)
-                                .font(.subheadline)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 6).padding(.horizontal, 8)
-                                .background(layer == l ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                                .foregroundStyle(layer == l ? .white : .primary)
-                        }
-                    }
-
-                    Text("SHOW").font(.caption2.bold()).foregroundStyle(.secondary)
-                    Toggle(isOn: $radar) { Label("Radar", systemImage: "cloud.rain") }
-                        .font(.subheadline)
-                    Toggle(isOn: Binding(get: { showUser }, set: { v in
-                        showUser = v
-                        if v { tracker.start(); userToken += 1 } else { tracker.stop() }
-                    })) { Label("My position", systemImage: "location") }
-                        .font(.subheadline)
-                    if showUser {
-                        Button { userToken += 1 } label: { Label("Center on me", systemImage: "location.viewfinder") }
-                            .font(.subheadline)
-                    }
-
-                    if app.route.count >= 2 {
-                        Divider()
-                        Text("ROUTE").font(.caption2.bold()).foregroundStyle(.secondary)
-                        Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced())
-                        Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
-                        HStack {
-                            Button("Fit") { app.mapFocusToken += 1 }
-                            Spacer()
-                            Button("Clear", role: .destructive) { app.route = [] }
-                        }
-                        .font(.subheadline)
-                    } else if let f = app.focus {
-                        Divider()
-                        Button { selected = f } label: {
-                            Label("\(f.id) info", systemImage: "info.circle")
-                        }
-                        .font(.subheadline)
-                    }
-
-                    plateControls
-
-                    Divider()
-                    Button { showWeb = true } label: { Label("1800wxBrief", systemImage: "safari") }
-                        .font(.subheadline)
-                }
-                .padding(10)
-                .frame(width: 170)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
+            .accessibilityLabel("Show map menu")
         }
+    }
+
+    private var showSummary: String {
+        let parts = [radar ? "Radar" : nil, showUser ? "Me" : nil].compactMap { $0 }
+        return parts.isEmpty ? "Off" : parts.joined(separator: "·")
     }
 
     private var focusApproaches: [TPPChart] {
@@ -528,10 +577,6 @@ struct MapScreen: View {
     }
 
     @ViewBuilder private var plateControls: some View {
-        if app.mapPlate != nil || !focusApproaches.isEmpty {
-            Divider()
-            Text("APPROACH").font(.caption2.bold()).foregroundStyle(.secondary)
-        }
         if let plate = app.mapPlate {
             Text(plate.title).font(.caption).lineLimit(2)
             Slider(value: $app.plateOpacity, in: 0.3...1)
@@ -584,6 +629,41 @@ struct MapScreen: View {
             app.mapFocusToken += 1
         } else {
             message = nasr.index.isEmpty ? "Airport database still loading." : "No airport \"\(q.uppercased())\"."
+        }
+    }
+}
+
+/// Collapsible menu group with a hamburger header.
+struct PanelSection<Content: View>: View {
+    let title: String
+    let summary: String?
+    @Binding var expanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal")
+                    Text(title).bold()
+                    Spacer(minLength: 4)
+                    if !expanded, let summary {
+                        Text(summary).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                }
+                .font(.subheadline)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if expanded {
+                content()
+                    .padding(.leading, 4)
+            }
+            Divider()
         }
     }
 }
