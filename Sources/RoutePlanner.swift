@@ -329,10 +329,15 @@ struct AltitudeOptimizerView: View {
                     Label(winds.loading ? "Pulling winds aloft…" : "Pull winds aloft", systemImage: "wind")
                 }
                 .disabled(winds.loading)
+                NavigationLink {
+                    WebChartView(title: "GFA Winds", url: URL(string: "https://aviationweather.gov/gfa/#winds")!)
+                } label: {
+                    Label("Compare with AWC GFA winds", systemImage: "map")
+                }
             } header: {
                 Text("Winds aloft")
             } footer: {
-                Text(winds.status ?? winds.header.map { "\($0). The NWS winds-aloft tables were discontinued Nov 3, 2026; these are the GFS/HRRR model winds at each altitude." } ?? "Not loaded yet")
+                Text(winds.status ?? winds.header.map { "\($0). AWC discontinued the FB winds-aloft tables with the NAM retirement and recommends GFA winds, which have no data feed; these GFS/HRRR model winds are computed at each altitude." } ?? "Not loaded yet")
             }
             .onChange(of: winds.departureOffset) { _ in
                 Task { await winds.load(points: RoutePlanner.samplePoints(app.route), force: true) }
