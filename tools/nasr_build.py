@@ -37,7 +37,7 @@ def main():
             if not name.lower().endswith(".csv"):
                 continue
             text = z.read(name).decode("latin-1")
-            rows = list(csv.DictReader(io.StringIO(text)))
+            rows = list(csv.DictReader(io.StringIO(text, newline="")))
             base = os.path.basename(name)
             schema.write(f"\n===== {g}/{base}  rows={len(rows)}\n")
             if "STRUCTURE" in base.upper():
