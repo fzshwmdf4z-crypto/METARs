@@ -3,21 +3,22 @@ import PDFKit
 
 struct AirportsView: View {
     @StateObject private var store = TPPStore()
+    @StateObject private var nasr = NASRStore()
     @State private var query = ""
 
     var body: some View {
         NavigationStack {
             List {
-                if store.airports.isEmpty {
+                if nasr.index.isEmpty {
                     Section {
-                        if store.loading {
+                        if nasr.loading {
                             HStack(spacing: 12) {
                                 ProgressView()
-                                Text(store.status ?? "Loading…").foregroundStyle(.secondary)
+                                Text(nasr.status ?? "Loading…").foregroundStyle(.secondary)
                             }
                         } else {
-                            Text(store.status ?? "No chart data yet.")
-                            Button("Retry") { Task { await store.load(force: true) } }
+                            Text(nasr.status ?? "No airport data yet.")
+                            Button("Retry") { Task { await nasr.loadIndex(force: true) } }
                         }
                     }
                 } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -28,16 +29,15 @@ struct AirportsView: View {
                         footer
                     }
                 } else {
-                    let results = store.search(query)
+                    let results = nasr.search(query)
                     if results.isEmpty {
-                        Text("No airports with FAA charts match \"\(query)\".")
-                            .foregroundStyle(.secondary)
+                        Text("No airports match \"\(query)\".").foregroundStyle(.secondary)
                     }
-                    ForEach(results) { airport in
+                    ForEach(results) { entry in
                         NavigationLink {
-                            AirportDetailView(airport: airport, cycle: store.cycle ?? TPPCycle.current())
+                            AirportInfoView(entry: entry, nasr: nasr, tpp: store)
                         } label: {
-                            AirportRow(airport: airport)
+                            NASRRow(entry: entry)
                         }
                     }
                 }
@@ -49,21 +49,58 @@ struct AirportsView: View {
             .navigationTitle("Airports")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { Task { await store.load(force: true) } } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(store.loading)
+                    Button {
+                        Task {
+                            await nasr.loadIndex(force: true)
+                            await store.load(force: true)
+                        }
+                    } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(nasr.loading || store.loading)
                 }
             }
             .task {
+                if nasr.index.isEmpty { await nasr.loadIndex() }
                 if store.airports.isEmpty { await store.load() }
             }
         }
     }
 
     @ViewBuilder private var footer: some View {
-        if let cycle = store.cycle {
-            Text("FAA d-TPP cycle \(cycle)\(store.validity.map { " · \($0)" } ?? "") · \(store.airports.count) airports")
+        VStack(alignment: .leading, spacing: 4) {
+            if let eff = nasr.effective {
+                Text("Airport data: FAA NASR effective \(eff) · \(nasr.index.count.formatted()) airports")
+            }
+            if let cycle = store.cycle {
+                Text("Charts: FAA d-TPP cycle \(cycle)\(store.validity.map { " · \($0)" } ?? "")")
+            } else if store.loading {
+                Text(store.status ?? "Loading chart index…")
+            }
+        }
+    }
+}
+
+struct NASRRow: View {
+    let entry: NASRIndexEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(entry.id).font(.headline.monospaced())
+                if !entry.icao.isEmpty && entry.icao != entry.id {
+                    Text(entry.icao).font(.subheadline.monospaced()).foregroundStyle(.secondary)
+                }
+                if entry.tower.hasPrefix("ATCT") {
+                    Text("TWR").font(.caption2.bold()).foregroundStyle(.blue)
+                }
+                if entry.use == "PR" {
+                    Text("PVT").font(.caption2.bold()).foregroundStyle(.orange)
+                }
+                if entry.site != "A" {
+                    Text(NASRText.siteType(entry.site)).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Text(entry.name.capitalized).font(.subheadline)
+            Text("\(entry.city.capitalized), \(entry.state)").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
