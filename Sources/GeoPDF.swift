@@ -1,0 +1,127 @@
+import Foundation
+import PDFKit
+import CoreLocation
+
+/// Reads ISO 32000 geospatial viewports (/VP → /Measure /GEO with GPTS/LPTS) embedded in FAA d-TPP PDFs
+/// and fits a lat/lon → page-space transform for each viewport.
+struct GeoViewport {
+    let bbox: CGRect
+    private let ax: [Double]   // x = ax0*lon + ax1*lat + ax2
+    private let ay: [Double]   // y = ay0*lon + ay1*lat + ay2
+
+    init?(bbox: CGRect, geo: [(lat: Double, lon: Double)], page: [CGPoint]) {
+        guard geo.count >= 3, geo.count == page.count,
+              let ax = GeoViewport.fit(geo, page.map { Double($0.x) }),
+              let ay = GeoViewport.fit(geo, page.map { Double($0.y) }) else { return nil }
+        self.bbox = bbox
+        self.ax = ax
+        self.ay = ay
+    }
+
+    func point(for c: CLLocationCoordinate2D) -> CGPoint {
+        CGPoint(x: ax[0] * c.longitude + ax[1] * c.latitude + ax[2],
+                y: ay[0] * c.longitude + ay[1] * c.latitude + ay[2])
+    }
+
+    /// Least-squares fit of v = a*lon + b*lat + c.
+    private static func fit(_ geo: [(lat: Double, lon: Double)], _ v: [Double]) -> [Double]? {
+        var m = [[Double]](repeating: [0, 0, 0], count: 3)
+        var r = [0.0, 0.0, 0.0]
+        for (i, g) in geo.enumerated() {
+            let row = [g.lon, g.lat, 1.0]
+            for j in 0..<3 {
+                for k in 0..<3 { m[j][k] += row[j] * row[k] }
+                r[j] += row[j] * v[i]
+            }
+        }
+        func det(_ a: [[Double]]) -> Double {
+            a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+        }
+        let d = det(m)
+        guard abs(d) > 1e-18 else { return nil }
+        return (0..<3).map { col in
+            var mc = m
+            for row in 0..<3 { mc[row][col] = r[row] }
+            return det(mc) / d
+        }
+    }
+}
+
+enum GeoPDF {
+    static func viewports(for page: PDFPage) -> [GeoViewport] {
+        guard let dict = page.pageRef?.dictionary else { return [] }
+        var vpArray: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(dict, "VP", &vpArray), let vpArray else { return [] }
+        var out: [GeoViewport] = []
+        for i in 0..<CGPDFArrayGetCount(vpArray) {
+            var vp: CGPDFDictionaryRef?
+            guard CGPDFArrayGetDictionary(vpArray, i, &vp), let vp,
+                  let b = numbers(vp, "BBox"), b.count == 4 else { continue }
+            var measure: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(vp, "Measure", &measure), let measure,
+                  let gpts = numbers(measure, "GPTS"), let lpts = numbers(measure, "LPTS"),
+                  gpts.count >= 6, gpts.count == lpts.count, gpts.count % 2 == 0 else { continue }
+            let rect = CGRect(x: min(b[0], b[2]), y: min(b[1], b[3]),
+                              width: abs(b[2] - b[0]), height: abs(b[3] - b[1]))
+            var geo: [(lat: Double, lon: Double)] = []
+            var pts: [CGPoint] = []
+            for j in stride(from: 0, to: gpts.count, by: 2) {
+                geo.append((lat: gpts[j], lon: gpts[j + 1]))
+                pts.append(CGPoint(x: rect.minX + CGFloat(lpts[j]) * rect.width,
+                                   y: rect.minY + CGFloat(lpts[j + 1]) * rect.height))
+            }
+            if let v = GeoViewport(bbox: rect, geo: geo, page: pts) { out.append(v) }
+        }
+        return out
+    }
+
+    private static func numbers(_ d: CGPDFDictionaryRef, _ key: String) -> [Double]? {
+        var arr: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(d, key, &arr), let arr else { return nil }
+        var out: [Double] = []
+        for i in 0..<CGPDFArrayGetCount(arr) {
+            var n: CGPDFReal = 0
+            if CGPDFArrayGetNumber(arr, i, &n) { out.append(Double(n)) }
+        }
+        return out
+    }
+}
+
+/// Shared GPS position source.
+@MainActor
+final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
+    static let shared = LocationTracker()
+    @Published var location: CLLocation?
+    @Published var denied = false
+    private let manager = CLLocationManager()
+    private var users = 0
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+    }
+
+    func start() {
+        users += 1
+        manager.requestWhenInUseAuthorization()
+        manager.startUpdatingLocation()
+    }
+
+    func stop() {
+        users = max(0, users - 1)
+        if users == 0 { manager.stopUpdatingLocation() }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let last = locations.last
+        Task { @MainActor in self.location = last }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in self.denied = (status == .denied || status == .restricted) }
+    }
+}

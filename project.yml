@@ -13,9 +13,10 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: METARs
-        CFBundleShortVersionString: "1.5"
+        CFBundleShortVersionString: "1.6"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
+        NSLocationWhenInUseUsageDescription: "Shows your position on georeferenced airport diagrams, approach charts and the weather map."
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
       base:

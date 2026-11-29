@@ -5,15 +5,21 @@ struct AirportInfoView: View {
     let entry: NASRIndexEntry
     @ObservedObject var nasr: NASRStore
     @ObservedObject var tpp: TPPStore
+    @ObservedObject private var offline = OfflineStore.shared
 
     @State private var airport: NASRAirport?
     @State private var errorMessage: String?
     @State private var metar: Metar?
 
+    private var package: OfflinePackage? { offline.packages[entry.id] }
+
     private var tppAirport: TPPAirport? {
         tpp.airports.first { $0.ident == entry.id && $0.state == entry.state }
             ?? tpp.airports.first { $0.ident == entry.id }
+            ?? package?.tpp
     }
+    private var chartCycle: String? { tpp.cycle ?? package?.cycle }
+    private var shownAirport: NASRAirport? { airport ?? package?.airport }
 
     var body: some View {
         List {
@@ -21,10 +27,11 @@ struct AirportInfoView: View {
             if let metar {
                 Section("Current weather") { MetarRow(metar: metar) }
             }
+            offlineSection
             chartsSection
             NOTAMSection(location: entry.id)
-            if let a = airport {
-                AirportDetailSections(a: a, effective: nasr.effective)
+            if let a = shownAirport {
+                AirportDetailSections(a: a, effective: airport != nil ? nasr.effective : package?.nasrEffective)
                 Section {
                     EmptyView()
                 } footer: {
@@ -60,6 +67,54 @@ struct AirportInfoView: View {
         }
     }
 
+    @ViewBuilder private var offlineSection: some View {
+        Section {
+            if let p = offline.progress[entry.id] {
+                VStack(alignment: .leading) {
+                    Text("Downloading airport data and charts…").font(.subheadline)
+                    ProgressView(value: p)
+                }
+            } else if let pkg = package {
+                if pkg.isExpired {
+                    Label("Offline data EXPIRED \(Self.dateText(pkg.expires)). Charts and airport data may be out of date — redownload, or view live with internet.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline).foregroundStyle(.red)
+                } else {
+                    Label("Saved for offline · \(pkg.files.count) charts\(pkg.hasKneeboard ? " + kneeboard" : "") · valid until \(Self.dateText(pkg.expires))",
+                          systemImage: "checkmark.circle.fill")
+                        .font(.subheadline).foregroundStyle(.green)
+                }
+                Button(pkg.isExpired ? "Redownload now" : "Update download") { Task { await download() } }
+                Button("Remove download", role: .destructive) { offline.remove(entry.id) }
+            } else {
+                Button { Task { await download() } } label: {
+                    Label("Download for offline use", systemImage: "arrow.down.circle")
+                }
+                .disabled(airport == nil && tppAirport == nil)
+            }
+            if let msg = offline.messages[entry.id] {
+                Text(msg).font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private static func dateText(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        f.timeZone = TimeZone(identifier: "UTC")
+        return f.string(from: d) + "Z"
+    }
+
+    private func download() async {
+        if airport == nil { airport = try? await nasr.airport(entry.id, state: entry.state) }
+        if tpp.airports.isEmpty { await tpp.load() }
+        let t = tpp.airports.first { $0.ident == entry.id && $0.state == entry.state }
+            ?? tpp.airports.first { $0.ident == entry.id }
+        await offline.download(entry: entry, airport: airport ?? package?.airport, tpp: t ?? package?.tpp,
+                               cycle: tpp.cycle ?? package?.cycle, nasrEffective: nasr.effective ?? package?.nasrEffective)
+    }
+
     private var kneeboardURL: URL {
         URL(string: "https://www.aopa.org/Kneeboard/Kneeboard/GeneratePdf?airportId=\(entry.id.lowercased())")!
     }
@@ -67,13 +122,15 @@ struct AirportInfoView: View {
     @ViewBuilder private var chartsSection: some View {
         Section("Charts") {
             NavigationLink {
-                PDFChartView(title: "\(entry.id) AOPA Kneeboard", url: kneeboardURL, usesAOPALogin: true)
+                PDFChartView(title: "\(entry.id) AOPA Kneeboard", url: kneeboardURL, usesAOPALogin: true,
+                             offline: offline.kneeboardRef(entry.id))
             } label: { Label("AOPA Kneeboard", systemImage: "rectangle.portrait.on.rectangle.portrait") }
-            if let t = tppAirport, let cycle = tpp.cycle {
+            if let t = tppAirport, let cycle = chartCycle {
                 if let apd = t.charts.first(where: { $0.code == "APD" }) {
                     NavigationLink {
                         PDFChartView(title: "\(t.ident) Airport Diagram",
-                                     url: TPPCycle.chartURL(cycle: cycle, pdf: apd.pdf))
+                                     url: TPPCycle.chartURL(cycle: cycle, pdf: apd.pdf),
+                                     offline: offline.ref(t.ident, pdf: apd.pdf))
                     } label: { Label("Airport Diagram", systemImage: "map") }
                 }
                 NavigationLink {
@@ -87,9 +144,9 @@ struct AirportInfoView: View {
         errorMessage = nil
         do {
             airport = try await nasr.airport(entry.id, state: entry.state)
-            if airport == nil { errorMessage = "No NASR record found for \(entry.id)." }
+            if airport == nil && package?.airport == nil { errorMessage = "No NASR record found for \(entry.id)." }
         } catch let err {
-            errorMessage = err.localizedDescription
+            if package?.airport == nil { errorMessage = err.localizedDescription }
         }
         let station = entry.icao.isEmpty ? (entry.id.count == 3 && entry.id.allSatisfy(\.isLetter) ? "K\(entry.id)" : entry.id) : entry.icao
         metar = (try? await MetarService.fetch([station]))?.first
