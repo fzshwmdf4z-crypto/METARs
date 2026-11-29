@@ -232,7 +232,7 @@ struct PDFChartView: View {
         guard showPosition, let loc = tracker.location?.coordinate else { return nil }
         for vp in viewports {
             let p = vp.point(for: loc)
-            if vp.bbox.insetBy(dx: -2, dy: -2).contains(p) { return p }
+            if vp.controlRect.insetBy(dx: -2, dy: -2).contains(p) { return p }
         }
         return nil
     }
@@ -240,7 +240,7 @@ struct PDFChartView: View {
     private var positionStatus: String? {
         guard showPosition else { return nil }
         if tracker.denied { return "Location access is off. Enable it in Settings → METARs → Location." }
-        if viewports.isEmpty { return "This chart isn't georeferenced, so your position can't be shown." }
+        if viewports.isEmpty { return "The FAA doesn't georeference this chart (airport diagrams aren't), so your position can't be shown." }
         guard tracker.location != nil else { return "Waiting for GPS…" }
         return marker == nil ? "You are outside this chart's georeferenced area." : nil
     }

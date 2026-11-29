@@ -6,6 +6,8 @@ import CoreLocation
 /// and fits a lat/lon → page-space transform for each viewport.
 struct GeoViewport {
     let bbox: CGRect
+    /// Area spanned by the control points (the georeferenced plan view).
+    let controlRect: CGRect
     private let ax: [Double]   // x = ax0*lon + ax1*lat + ax2
     private let ay: [Double]   // y = ay0*lon + ay1*lat + ay2
 
@@ -14,6 +16,9 @@ struct GeoViewport {
               let ax = GeoViewport.fit(geo, page.map { Double($0.x) }),
               let ay = GeoViewport.fit(geo, page.map { Double($0.y) }) else { return nil }
         self.bbox = bbox
+        let xs = page.map(\.x), ys = page.map(\.y)
+        let span = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+        self.controlRect = span.width > 20 && span.height > 20 ? span.intersection(bbox) : bbox
         self.ax = ax
         self.ay = ay
     }
