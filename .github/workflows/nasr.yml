@@ -25,5 +25,10 @@ jobs:
             gh release create nasr-latest --title "NASR airport data" \
               --notes "FAA NASR 28-day subscription data, repackaged for the METARs app." --latest=false
           fi
-          gh release upload nasr-latest out/airports.zlib out/meta.json out/schema.txt --clobber
+          # Skip upload if this cycle is already published
+          CUR=$(gh release download nasr-latest -p meta.json -O - 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['effective'])" 2>/dev/null || true)
+          if [ "$CUR" = "$EFF" ] && [ "${{ github.event_name }}" = "schedule" ]; then echo "Already published $EFF"; exit 0; fi
+          for old in airports.zlib schema.txt; do gh release delete-asset nasr-latest "$old" -y 2>/dev/null || true; done
+          gh release upload nasr-latest out/*.zlib --clobber
+          gh release upload nasr-latest out/meta.json --clobber
           gh release edit nasr-latest --notes "FAA NASR data effective $EFF, repackaged for the METARs app."
