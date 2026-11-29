@@ -720,9 +720,40 @@ struct MapScreen: View {
                     }
                 }
 
+                PanelSection(title: "Weather", summary: wxSummary, expanded: $wxOpen) {
+                    ForEach(WxKind.allCases) { k in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Toggle(isOn: wxBinding(k)) { Label(k.title, systemImage: k.icon) }
+                                .font(.subheadline)
+                            if wxEnabled.contains(k), let st = wx.status[k] {
+                                Text(st).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Button {
+                        if let region { Task { await wx.update(enabled: wxEnabled, region: region, force: true) } }
+                    } label: {
+                        Label(wx.loading ? "Loading…" : "Refresh weather", systemImage: "arrow.clockwise")
+                    }
+                    .font(.subheadline)
+                    .disabled(wx.loading)
+                }
+
                 PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
                     Toggle(isOn: $radar) { Label("Radar", systemImage: "cloud.rain") }
                         .font(.subheadline)
+                    Toggle(isOn: $showTFRs) { Label("TFRs", systemImage: "exclamationmark.octagon") }
+                        .font(.subheadline)
+                    if showTFRs {
+                        HStack {
+                            if tfrStore.loading { ProgressView().controlSize(.mini) }
+                            Text(tfrStatus).font(.caption2).foregroundStyle(tfrStore.error == nil ? Color.secondary : Color.red)
+                            Spacer()
+                            Button { Task { await tfrStore.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                                .font(.caption)
+                                .disabled(tfrStore.loading)
+                        }
+                    }
                     Toggle(isOn: Binding(get: { showUser }, set: { v in
                         showUser = v
                         if v { tracker.start(); userToken += 1 } else { tracker.stop() }
