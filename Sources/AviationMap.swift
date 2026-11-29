@@ -176,6 +176,70 @@ final class PlateRenderer: MKOverlayRenderer {
     }
 }
 
+final class OwnshipAnnotation: MKPointAnnotation {}
+
+final class TrafficAnnotation: MKPointAnnotation {
+    var target: GDL39.Target
+    init(_ t: GDL39.Target) {
+        target = t
+        super.init()
+        coordinate = CLLocationCoordinate2D(latitude: t.lat, longitude: t.lon)
+    }
+}
+
+/// ADS-B/TIS-B target: arrow along track with relative altitude and callsign.
+final class TrafficView: MKAnnotationView {
+    private let arrow = UIImageView()
+    private let label = UILabel()
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        frame = CGRect(x: 0, y: 0, width: 26, height: 26)
+        arrow.frame = bounds
+        addSubview(arrow)
+        label.font = .monospacedSystemFont(ofSize: 10, weight: .bold)
+        label.textAlignment = .center
+        label.numberOfLines = 2
+        label.layer.shadowColor = UIColor.black.cgColor
+        label.layer.shadowRadius = 1.5
+        label.layer.shadowOpacity = 0.9
+        label.layer.shadowOffset = .zero
+        label.frame = CGRect(x: -27, y: 26, width: 80, height: 26)
+        addSubview(label)
+        canShowCallout = false
+        displayPriority = .required
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(_ t: GDL39.Target, cameraHeading: Double) {
+        let color: UIColor = t.alert > 0 ? .systemYellow : (t.isTISB ? .systemPurple : .systemCyan)
+        arrow.image = Self.arrowImage(color)
+        arrow.transform = CGAffineTransform(rotationAngle: CGFloat((Double(t.track) - cameraHeading) * .pi / 180))
+        let hundreds = Int((t.relativeAlt / 100).rounded())
+        let trend = t.verticalSpeed > 500 ? "↑" : (t.verticalSpeed < -500 ? "↓" : "")
+        label.textColor = color
+        label.text = String(format: "%@%02d%@", hundreds >= 0 ? "+" : "-", abs(hundreds), trend)
+            + (t.callsign.isEmpty ? "" : "\n\(t.callsign)")
+    }
+
+    private static var cache: [UIColor: UIImage] = [:]
+    static func arrowImage(_ color: UIColor) -> UIImage {
+        if let i = cache[color] { return i }
+        let img = UIGraphicsImageRenderer(size: CGSize(width: 26, height: 26)).image { ctx in
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: 13, y: 2))
+            p.addLine(to: CGPoint(x: 22, y: 23))
+            p.addLine(to: CGPoint(x: 13, y: 18))
+            p.addLine(to: CGPoint(x: 4, y: 23))
+            p.close()
+            color.setFill(); p.fill()
+            UIColor.black.setStroke(); p.lineWidth = 1.5; p.stroke()
+        }
+        cache[color] = img
+        return img
+    }
+}
+
 final class AirportAnnotation: MKPointAnnotation {
     let entry: NASRIndexEntry
     let role: String
@@ -204,6 +268,8 @@ struct AviationMapView: UIViewRepresentable {
     var plateOpacity: Double
     var tfrs: [TFR]
     var wxVersion: Int
+    var ownship: CLLocationCoordinate2D?
+    var traffic: [GDL39.Target]
     var onSelect: (NASRIndexEntry) -> Void
     var onTFR: (TFR) -> Void
     var onWx: (WxItem) -> Void
@@ -302,9 +368,40 @@ struct AviationMapView: UIViewRepresentable {
             }
         }
 
-        if map.showsUserLocation != showUser { map.showsUserLocation = showUser }
+        // Own position: our own annotation so it can follow the iPhone GPS or the GDL 39.
+        if map.showsUserLocation { map.showsUserLocation = false }
+        if showUser, let own = ownship {
+            if let a = c.ownAnn {
+                UIView.animate(withDuration: 0.4) { a.coordinate = own }
+            } else {
+                let a = OwnshipAnnotation()
+                a.coordinate = own
+                c.ownAnn = a
+                map.addAnnotation(a)
+            }
+        } else if let a = c.ownAnn {
+            map.removeAnnotation(a)
+            c.ownAnn = nil
+        }
         c.heading = heading
         c.applyHeading(map)
+
+        // ADS-B / TIS-B traffic
+        var existing: [UInt32: TrafficAnnotation] = [:]
+        for case let a as TrafficAnnotation in map.annotations { existing[a.target.id] = a }
+        var keep = Set<UInt32>()
+        for t in traffic {
+            keep.insert(t.id)
+            if let a = existing[t.id] {
+                a.target = t
+                UIView.animate(withDuration: 0.5) { a.coordinate = CLLocationCoordinate2D(latitude: t.lat, longitude: t.lon) }
+                (map.view(for: a) as? TrafficView)?.configure(t, cameraHeading: map.camera.heading)
+            } else {
+                map.addAnnotation(TrafficAnnotation(t))
+            }
+        }
+        let stale = existing.filter { !keep.contains($0.key) }.map(\.value)
+        if !stale.isEmpty { map.removeAnnotations(stale) }
 
         if c.plateID != plate?.id {
             c.plateID = plate?.id
@@ -379,8 +476,13 @@ struct AviationMapView: UIViewRepresentable {
         var plateOpacity: Double = 0.85
         private let planeImage = PlaneIcon.image(size: 34)
 
+        var ownAnn: OwnshipAnnotation?
+
         func applyHeading(_ map: MKMapView) {
-            guard let v = map.view(for: map.userLocation) else { return }
+            for case let a as TrafficAnnotation in map.annotations {
+                (map.view(for: a) as? TrafficView)?.configure(a.target, cameraHeading: map.camera.heading)
+            }
+            guard let own = ownAnn, let v = map.view(for: own) else { return }
             let deg = (heading ?? map.camera.heading) - map.camera.heading
             v.transform = CGAffineTransform(rotationAngle: CGFloat(deg * .pi / 180))
         }
@@ -481,7 +583,14 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
-            if annotation is MKUserLocation {
+            if let t = annotation as? TrafficAnnotation {
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: "tfc") as? TrafficView
+                    ?? TrafficView(annotation: t, reuseIdentifier: "tfc")
+                v.annotation = t
+                v.configure(t.target, cameraHeading: mapView.camera.heading)
+                return v
+            }
+            if annotation is MKUserLocation || annotation is OwnshipAnnotation {
                 let v = mapView.dequeueReusableAnnotationView(withIdentifier: "me")
                     ?? MKAnnotationView(annotation: annotation, reuseIdentifier: "me")
                 v.annotation = annotation
@@ -540,6 +649,8 @@ struct MapScreen: View {
     @ObservedObject private var tracker = LocationTracker.shared
     @ObservedObject private var tfrStore = TFRStore.shared
     @ObservedObject private var wx = WxStore.shared
+    @ObservedObject private var gdl = GDL39Manager.shared
+    @AppStorage("mapTraffic") private var showTraffic = true
     @AppStorage("mapWxLayers") private var wxRaw = "metar"
     @AppStorage("panelWxOpen") private var wxOpen = false
     @State private var selectedWx: WxItem?
@@ -568,6 +679,8 @@ struct MapScreen: View {
                             heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
                             tfrs: showTFRs ? tfrStore.tfrs : [],
                             wxVersion: wx.version,
+                            ownship: tracker.location?.coordinate,
+                            traffic: (showTraffic && gdl.status.isConnected) ? gdl.targets : [],
                             onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
                             onWx: { selectedWx = $0 },
                             onRegion: { r in region = r; scheduleWx() })
@@ -744,6 +857,12 @@ struct MapScreen: View {
                         .font(.subheadline)
                     Toggle(isOn: $showTFRs) { Label("TFRs", systemImage: "exclamationmark.octagon") }
                         .font(.subheadline)
+                    if gdl.status.isConnected {
+                        Toggle(isOn: $showTraffic) { Label("ADS-B traffic", systemImage: "airplane.circle") }
+                            .font(.subheadline)
+                        Text("GDL 39 · \(gdl.targets.count) targets · GPS: \(tracker.source)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     if showTFRs {
                         HStack {
                             if tfrStore.loading { ProgressView().controlSize(.mini) }

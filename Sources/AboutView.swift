@@ -4,6 +4,7 @@ struct AboutView: View {
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var offline = OfflineStore.shared
+    @ObservedObject private var gdl = GDL39Manager.shared
     @State private var refreshTick = 0
     @State private var confirmClearAll = false
 
@@ -35,6 +36,24 @@ struct AboutView: View {
                 }
 
                 NOTAMKeysSection()
+
+                Section {
+                    NavigationLink {
+                        GDL39View()
+                    } label: {
+                        HStack {
+                            Label("Garmin GDL 39", systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            Text(gdl.status.isConnected ? "Connected" : "Off")
+                                .font(.caption.bold())
+                                .foregroundStyle(gdl.status.isConnected ? .green : .secondary)
+                        }
+                    }
+                } header: {
+                    Text("ADS-B receiver")
+                } footer: {
+                    Text("Experimental: GPS, ADS-B/TIS-B traffic and FIS-B text from a GDL 39 over Bluetooth.")
+                }
 
                 nasrSection
                 tppSection

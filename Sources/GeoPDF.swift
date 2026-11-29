@@ -119,7 +119,25 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     /// Phone compass heading, degrees true (falls back to magnetic).
     @Published var heading: CLLocationDirection?
     @Published var denied = false
+    /// "iPhone" or "GDL 39"
+    @Published var source = "iPhone"
+    private var externalUntil = Date.distantPast
+    private var externalActive: Bool { Date() < externalUntil }
     private let manager = CLLocationManager()
+
+    /// Feed a position from an external GPS (e.g. GDL 39). nil reverts to the iPhone's GPS.
+    func setExternal(_ loc: CLLocation?, track: Double?) {
+        guard let loc else {
+            externalUntil = .distantPast
+            source = "iPhone"
+            return
+        }
+        externalUntil = Date().addingTimeInterval(4)
+        source = "GDL 39"
+        location = loc
+        // In motion, point the airplane along the GPS track rather than the phone compass.
+        if let track, track >= 0, loc.speed > 2.5 { heading = track }
+    }
     private var users = 0
 
     override init() {
@@ -147,12 +165,14 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let last = locations.last
-        Task { @MainActor in self.location = last }
+        Task { @MainActor in if !self.externalActive { self.location = last } }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-        Task { @MainActor in self.heading = h }
+        Task { @MainActor in
+            if !(self.externalActive && (self.location?.speed ?? 0) > 2.5) { self.heading = h }
+        }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
