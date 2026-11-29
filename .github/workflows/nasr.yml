@@ -1,0 +1,29 @@
+name: Publish NASR airport data
+on:
+  schedule:
+    - cron: "17 11 * * *"   # daily; rebuilds only when a new 28-day cycle appears
+  push:
+    paths: [tools/nasr_build.py, .github/workflows/nasr.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  nasr:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: python3 tools/nasr_build.py
+      - name: Publish to the nasr-latest release
+        run: |
+          EFF=$(python3 -c "import json;print(json.load(open('out/meta.json'))['effective'])")
+          if ! gh release view nasr-latest >/dev/null 2>&1; then
+            gh release create nasr-latest --title "NASR airport data" \
+              --notes "FAA NASR 28-day subscription data, repackaged for the METARs app." --latest=false
+          fi
+          gh release upload nasr-latest out/airports.zlib out/meta.json out/schema.txt --clobber
+          gh release edit nasr-latest --notes "FAA NASR data effective $EFF, repackaged for the METARs app."
