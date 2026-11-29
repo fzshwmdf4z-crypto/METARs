@@ -189,13 +189,19 @@ private struct AirportDetailSections: View {
         (a.freqs ?? []).filter { (Double($0.freq ?? "") ?? 0) < 225 }
             .sorted { (NASRText.freqRank($0), $0.freq ?? "") < (NASRText.freqRank($1), $1.freq ?? "") }
     }
+    /// LiveATC's own airport page (their player); LiveATC doesn't permit third-party apps to play streams directly.
+    private var liveATCURL: URL? {
+        let icao = (a.icao?.isEmpty == false) ? a.icao! : (a.id.count == 3 ? "K\(a.id)" : a.id)
+        return URL(string: "https://www.liveatc.net/search/?icao=\(icao)")
+    }
+
     private var uhfFreqs: [NASRFreq] { (a.freqs ?? []).filter { (Double($0.freq ?? "") ?? 0) >= 225 } }
 
     var body: some View {
         // Communications
         if !sortedFreqs.isEmpty || a.atc != nil {
-            Section("Communications") {
-                ForEach(Array(sortedFreqs.enumerated()), id: \.offset) { _, f in FreqRow(f: f) }
+            Section {
+                ForEach(Array(sortedFreqs.enumerated()), id: \.offset) { _, f in FreqRow(f: f, listenURL: liveATCURL) }
                 if let atc = a.atc {
                     if let call = atc.towerCall, let hrs = atc.towerHours {
                         InfoRow("Tower", "\(call.capitalized) · hours \(hrs)")
@@ -214,6 +220,10 @@ private struct AirportDetailSections: View {
                         ForEach(Array(uhfFreqs.enumerated()), id: \.offset) { _, f in FreqRow(f: f) }
                     }
                 }
+            } header: {
+                Text("Communications")
+            } footer: {
+                Text("🎧 opens this airport's page on LiveATC.net to listen with their player, where a volunteer feed exists. Coverage varies by airport.")
             }
         }
 
@@ -409,6 +419,8 @@ private struct RunwayEndView: View {
 
 private struct FreqRow: View {
     let f: NASRFreq
+    var listenURL: URL? = nil
+    @State private var showListen = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
@@ -424,6 +436,21 @@ private struct FreqRow: View {
             Spacer()
             Text(f.freq ?? "").font(.body.monospacedDigit().bold())
                 .textSelection(.enabled)
+            if let listenURL, f.type != "ASOS_AWOS" {
+                Button { showListen = true } label: {
+                    Image(systemName: "headphones").font(.subheadline)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Listen on LiveATC")
+                .sheet(isPresented: $showListen) {
+                    NavigationStack {
+                        WebChartView(title: "LiveATC", url: listenURL)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) { Button("Done") { showListen = false } }
+                            }
+                    }
+                }
+            }
         }
     }
 }
