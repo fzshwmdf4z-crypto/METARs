@@ -24,7 +24,7 @@ struct AirportInfoView: View {
             chartsSection
             NOTAMSection(location: entry.id)
             if let a = airport {
-                AirportDetailSections(a: a)
+                AirportDetailSections(a: a, effective: nasr.effective)
                 Section {
                     EmptyView()
                 } footer: {
@@ -60,9 +60,16 @@ struct AirportInfoView: View {
         }
     }
 
+    private var kneeboardURL: URL {
+        URL(string: "https://www.aopa.org/Kneeboard/Kneeboard/GeneratePdf?airportId=\(entry.id.lowercased())")!
+    }
+
     @ViewBuilder private var chartsSection: some View {
-        if let t = tppAirport, let cycle = tpp.cycle {
-            Section("Charts") {
+        Section("Charts") {
+            NavigationLink {
+                PDFChartView(title: "\(entry.id) AOPA Kneeboard", url: kneeboardURL, usesAOPALogin: true)
+            } label: { Label("AOPA Kneeboard", systemImage: "rectangle.portrait.on.rectangle.portrait") }
+            if let t = tppAirport, let cycle = tpp.cycle {
                 if let apd = t.charts.first(where: { $0.code == "APD" }) {
                     NavigationLink {
                         PDFChartView(title: "\(t.ident) Airport Diagram",
@@ -91,6 +98,21 @@ struct AirportInfoView: View {
 
 private struct AirportDetailSections: View {
     let a: NASRAirport
+    let effective: String?
+
+    private var cycleDates: (effective: String, expires: String)? {
+        guard let effective else { return nil }
+        let parse = DateFormatter()
+        parse.locale = Locale(identifier: "en_US_POSIX")
+        parse.timeZone = TimeZone(identifier: "UTC")
+        parse.dateFormat = "yyyy-MM-dd"
+        guard let start = parse.date(from: effective) else { return nil }
+        let end = start.addingTimeInterval(28 * 86_400)
+        let show = DateFormatter()
+        show.timeZone = TimeZone(identifier: "UTC")
+        show.dateStyle = .medium
+        return (show.string(from: start), show.string(from: end))
+    }
 
     private var sortedFreqs: [NASRFreq] {
         (a.freqs ?? []).filter { (Double($0.freq ?? "") ?? 0) < 225 }
@@ -210,10 +232,12 @@ private struct AirportDetailSections: View {
             }
         }
 
-        if a.activated != nil || a.lastInspection != nil {
-            Section("Record") {
-                if let x = a.activated { InfoRow("Activated", x) }
-                if let x = a.lastInspection { InfoRow("Last inspection", x) }
+        Section("Record") {
+            if let x = a.activated { InfoRow("Activated", x) }
+            if let x = a.lastInspection { InfoRow("Last inspection", x) }
+            if let d = cycleDates {
+                InfoRow("Data effective", d.effective)
+                InfoRow("Record expires", "\(d.expires) 0901Z")
             }
         }
     }

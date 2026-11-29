@@ -1,5 +1,6 @@
 import SwiftUI
 import PDFKit
+import WebKit
 
 struct AirportsView: View {
     @StateObject private var store = TPPStore()
@@ -192,48 +193,108 @@ struct AirportDetailView: View {
 struct PDFChartView: View {
     let title: String
     let url: URL
+    /// Send aopa.org sign-in cookies (from the in-app browser) with the request.
+    var usesAOPALogin = false
+
     @State private var document: PDFDocument?
+    @State private var pdfData: Data?
     @State private var errorMessage: String?
+    @State private var needsLogin = false
+    @State private var showLogin = false
 
     var body: some View {
         Group {
             if let document {
                 PDFKitView(document: document)
             } else if let errorMessage {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     Text(errorMessage).multilineTextAlignment(.center)
+                    if needsLogin {
+                        Button("Sign in to AOPA") { showLogin = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                     Button("Retry") { Task { await load() } }
                 }
                 .padding()
             } else {
-                ProgressView("Downloading chart…")
+                ProgressView("Downloading…")
             }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                ShareLink(item: url)
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if pdfData != nil {
+                    Button { printPDF() } label: { Image(systemName: "printer") }
+                    if let file = sharedFileURL { ShareLink(item: file) }
+                }
+            }
+        }
+        .sheet(isPresented: $showLogin, onDismiss: { Task { await load() } }) {
+            NavigationStack {
+                WebChartView(title: "AOPA", url: url)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showLogin = false }
+                        }
+                    }
             }
         }
         .task { if document == nil { await load() } }
     }
 
+    private var sharedFileURL: URL? {
+        guard let pdfData else { return nil }
+        let safe = title.replacingOccurrences(of: "/", with: "-")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).pdf")
+        try? pdfData.write(to: file, options: .atomic)
+        return file
+    }
+
+    private func printPDF() {
+        guard let pdfData else { return }
+        let info = UIPrintInfo(dictionary: nil)
+        info.outputType = .general
+        info.jobName = title
+        let controller = UIPrintInteractionController.shared
+        controller.printInfo = info
+        controller.printingItem = pdfData
+        controller.present(animated: true)
+    }
+
     private func load() async {
         errorMessage = nil
+        needsLogin = false
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                errorMessage = "The FAA server returned HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)."
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+            if usesAOPALogin {
+                let cookies = await Self.webCookies().filter { $0.domain.contains("aopa.org") }
+                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) { req.setValue(v, forHTTPHeaderField: k) }
+                req.setValue("application/pdf,*/*", forHTTPHeaderField: "Accept")
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let isPDF = data.prefix(5) == Data("%PDF-".utf8)
+            guard status == 200, isPDF, let doc = PDFDocument(data: data) else {
+                if usesAOPALogin && (status == 200 || status == 401 || status == 403 || status == 302) {
+                    needsLogin = true
+                    errorMessage = "AOPA didn't return a PDF. The kneeboard may require signing in to aopa.org."
+                } else {
+                    errorMessage = status == 200 ? "The file wasn't a readable PDF." : "The server returned HTTP \(status)."
+                }
                 return
             }
-            guard let doc = PDFDocument(data: data) else {
-                errorMessage = "The downloaded file wasn't a readable PDF."
-                return
-            }
+            pdfData = data
             document = doc
         } catch let err {
             errorMessage = err.localizedDescription
+        }
+    }
+
+    @MainActor
+    private static func webCookies() async -> [HTTPCookie] {
+        await withCheckedContinuation { cont in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cont.resume(returning: $0) }
         }
     }
 }
