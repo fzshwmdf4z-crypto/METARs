@@ -2,12 +2,14 @@ import Foundation
 
 // MARK: - Model (FAA NASR 28-day subscription, repackaged by tools/nasr_build.py)
 
-struct NASRMeta: Codable { let effective: String; let count: Int? }
+struct NASRMeta: Codable { let effective: String; let count: Int?; var indexVersion: Int? = nil }
 
 struct NASRIndexEntry: Codable, Identifiable, Hashable {
     let id, icao, name, city, state: String
     let lat, lon: Double?
     let site, use, tower: String
+    /// True heading (0–179) of the longest runway, for the map symbol; nil if unknown.
+    var runwayHeading: Int? = nil
 
     init(from decoder: Decoder) throws {
         var c = try decoder.unkeyedContainer()
@@ -21,12 +23,14 @@ struct NASRIndexEntry: Codable, Identifiable, Hashable {
         site = try c.decode(String.self)
         use = try c.decode(String.self)
         tower = try c.decode(String.self)
+        if !c.isAtEnd { runwayHeading = try? c.decodeIfPresent(Int.self) }
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.unkeyedContainer()
         try c.encode(id); try c.encode(icao); try c.encode(name); try c.encode(city); try c.encode(state)
         try c.encode(lat); try c.encode(lon); try c.encode(site); try c.encode(use); try c.encode(tower)
+        try c.encode(runwayHeading)
     }
 }
 
@@ -121,7 +125,7 @@ final class NASRStore: ObservableObject {
         let remote = try? await Self.fetchJSON(NASRMeta.self, "meta.json")
 
         if !force, let c = cachedMeta, let idx = cachedIndex,
-           remote == nil || remote?.effective == c.effective {
+           remote == nil || (remote?.effective == c.effective && (remote?.indexVersion ?? 1) == (c.indexVersion ?? 1)) {
             apply(idx, c)
             return
         }

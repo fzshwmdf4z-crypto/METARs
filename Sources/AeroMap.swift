@@ -45,8 +45,8 @@ final class AeroLayerSettings: ObservableObject {
 
 enum AeroColor {
     static let cyan = UIColor(red: 0.15, green: 0.85, blue: 0.95, alpha: 1)
-    static let magenta = UIColor(red: 0.85, green: 0.15, blue: 0.75, alpha: 1)
-    static let towered = UIColor(red: 0.20, green: 0.50, blue: 1.00, alpha: 1)
+    static let magenta = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)
+    static let towered = UIColor(red: 0.35, green: 0.75, blue: 1.00, alpha: 1)
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
     static let route = UIColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1)
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
@@ -79,41 +79,46 @@ enum AeroSymbol {
         return p
     }
 
+    /// ForeFlight-style airport symbols: towered = light blue, non-towered = magenta.
+    /// Public airports: a badge with four lugs and a white bar along the longest runway.
+    /// Private airports: a disc with "R"; heliports "H"; seaplane bases "S".
     static func airport(_ e: NASRIndexEntry) -> UIImage {
-        let towered = e.tower == "Y", pub = e.use == "PU"
-        let heli = e.site == "H", sea = e.site == "S"
-        return image("apt\(towered)\(pub)\(heli)\(sea)", size: 18) { g, r in
+        let towered = e.isTowered
+        let color = towered ? AeroColor.towered : AeroColor.magenta
+        let letter: String? = e.site == "H" ? "H" : e.site == "S" ? "S" : (e.use != "PU" ? "R" : nil)
+        if let letter {
+            return image("apt-\(letter)-\(towered)", size: 20) { _, r in
+                let disc = UIBezierPath(ovalIn: r.insetBy(dx: 1.5, dy: 1.5))
+                color.setFill(); disc.fill()
+                UIColor.black.withAlphaComponent(0.6).setStroke(); disc.lineWidth = 1; disc.stroke()
+                let ring = UIBezierPath(ovalIn: r.insetBy(dx: 3.5, dy: 3.5))
+                UIColor.white.setStroke(); ring.lineWidth = 1.6; ring.stroke()
+                let s = NSAttributedString(string: letter, attributes: [.font: UIFont.systemFont(ofSize: 9, weight: .black), .foregroundColor: UIColor.white])
+                let sz = s.size()
+                s.draw(at: CGPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2))
+            }
+        }
+        let hdg = e.runwayHeading.map { (($0 + 5) / 10 * 10) % 180 }
+        return image("apt-\(towered)-\(hdg ?? -1)", size: 24) { g, r in
             let c = CGPoint(x: r.midX, y: r.midY)
-            let color = towered ? AeroColor.towered : AeroColor.magenta
-            if heli || sea {
-                let path = UIBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
-                UIColor.black.withAlphaComponent(0.5).setFill(); path.fill()
-                color.setStroke(); path.lineWidth = 1.5; path.stroke()
-                let s = NSAttributedString(string: heli ? "H" : "S", attributes: [.font: UIFont.systemFont(ofSize: 9, weight: .heavy), .foregroundColor: color])
-                let sz = s.size()
-                s.draw(at: CGPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2))
-                return
+            // Badge: circle plus four square lugs on the diagonals.
+            let badge = UIBezierPath(arcCenter: c, radius: 7.5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+            for k in 0..<4 {
+                let ang = CGFloat(k) * .pi / 2 + .pi / 4
+                let lug = UIBezierPath(roundedRect: CGRect(x: -2.6, y: -2.6, width: 5.2, height: 5.2), cornerRadius: 1)
+                lug.apply(CGAffineTransform(rotationAngle: ang))
+                lug.apply(CGAffineTransform(translationX: c.x + 7.6 * cos(ang), y: c.y + 7.6 * sin(ang)))
+                badge.append(lug)
             }
-            let path = UIBezierPath(arcCenter: c, radius: pub ? 6 : 5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
-            if pub {
-                color.setFill(); path.fill()
-                UIColor.white.setStroke(); path.lineWidth = 1.5; path.stroke()
-                // Four ticks = services, as on the sectional
-                let t = UIBezierPath()
-                for k in 0..<4 {
-                    let a = CGFloat(k) * .pi / 2 + .pi / 4
-                    t.move(to: CGPoint(x: c.x + 6.5 * cos(a), y: c.y + 6.5 * sin(a)))
-                    t.addLine(to: CGPoint(x: c.x + 8.5 * cos(a), y: c.y + 8.5 * sin(a)))
-                }
-                color.setStroke(); t.lineWidth = 2; t.stroke()
-            } else {
-                UIColor.black.withAlphaComponent(0.4).setFill(); path.fill()
-                color.setStroke(); path.lineWidth = 2; path.stroke()
-                let s = NSAttributedString(string: "R", attributes: [.font: UIFont.systemFont(ofSize: 7, weight: .heavy), .foregroundColor: color])
-                let sz = s.size()
-                s.draw(at: CGPoint(x: c.x - sz.width / 2, y: c.y - sz.height / 2))
-            }
-            _ = g
+            g.setShadow(offset: .zero, blur: 1.5, color: UIColor.black.withAlphaComponent(0.8).cgColor)
+            color.setFill(); badge.fill()
+            g.setShadow(offset: .zero, blur: 0, color: nil)
+            // Runway bar along the longest runway (true heading; north-up map).
+            let bar = UIBezierPath(roundedRect: CGRect(x: -1.6, y: -6.5, width: 3.2, height: 13), cornerRadius: 1)
+            bar.apply(CGAffineTransform(rotationAngle: CGFloat(hdg ?? 0) * .pi / 180))
+            bar.apply(CGAffineTransform(translationX: c.x, y: c.y))
+            if hdg != nil { UIColor.white.setFill(); bar.fill() }
+            else { UIColor.white.setFill(); UIBezierPath(ovalIn: CGRect(x: c.x - 2.5, y: c.y - 2.5, width: 5, height: 5)).fill() }
         }
     }
 
@@ -174,13 +179,12 @@ enum AeroSymbol {
                 UIColor.white.setStroke(); p.lineWidth = 0.8; p.stroke()
             }
         }
-        let filled = f.flags & 16 != 0
-        return image("fix\(filled)", size: 14) { _, r in
+        // Solid cyan triangles, as on ForeFlight's maps.
+        return image("fix-solid", size: 13) { _, r in
             let p = UIBezierPath()
-            p.move(to: CGPoint(x: r.midX, y: 2)); p.addLine(to: CGPoint(x: r.maxX - 2, y: r.maxY - 3)); p.addLine(to: CGPoint(x: 2, y: r.maxY - 3)); p.close()
-            UIColor.black.withAlphaComponent(0.4).setFill(); p.fill()
-            if filled { AeroColor.cyan.setFill(); p.fill() }
-            AeroColor.cyan.setStroke(); p.lineWidth = 1.6; p.stroke()
+            p.move(to: CGPoint(x: r.midX, y: 1.5)); p.addLine(to: CGPoint(x: r.maxX - 1.5, y: r.maxY - 2.5)); p.addLine(to: CGPoint(x: 1.5, y: r.maxY - 2.5)); p.close()
+            AeroColor.cyan.setFill(); p.fill()
+            UIColor.black.withAlphaComponent(0.55).setStroke(); p.lineWidth = 0.8; p.stroke()
         }
     }
 
@@ -345,7 +349,7 @@ final class AeroLayerManager {
                     if e.site != "A" && span > 0.8 { return false }      // heliports etc. only close in
                     return true
                 }
-                .sorted { ($0.tower == "Y" ? 0 : 1, $0.use == "PU" ? 0 : 1, $0.id) < ($1.tower == "Y" ? 0 : 1, $1.use == "PU" ? 0 : 1, $1.id) }
+                .sorted { ($0.isTowered ? 0 : 1, $0.use == "PU" ? 0 : 1, $0.id) < ($1.isTowered ? 0 : 1, $1.use == "PU" ? 0 : 1, $1.id) }
                 .prefix(300)
             for e in list {
                 let k = "a|\(e.id)"
@@ -453,7 +457,7 @@ final class AeroLayerManager {
         view.annotation = a
         switch a.kind {
         case .airport(let e):
-            view.configure(image: AeroSymbol.airport(e), text: a.label, priority: e.tower == "Y" ? .defaultHigh : (e.use == "PU" ? MKFeatureDisplayPriority(rawValue: 600) : .defaultLow))
+            view.configure(image: AeroSymbol.airport(e), text: a.label, priority: e.isTowered ? .defaultHigh : (e.use == "PU" ? MKFeatureDisplayPriority(rawValue: 600) : .defaultLow))
         case .navaid(let n):
             view.configure(image: AeroSymbol.navaid(n), text: n.ident, priority: .defaultHigh, color: n.isNDB ? AeroColor.ndb : AeroColor.cyan)
         case .fix(let f):

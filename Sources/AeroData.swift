@@ -87,6 +87,8 @@ extension NASRIndexEntry {
 
     /// site: "NAV" navaid, "FIX" fix, "USR" user waypoint, "GPS" present position; anything else is an airport.
     var isAirport: Bool { !["NAV", "FIX", "USR", "GPS"].contains(site) }
+    /// NASR TWR_TYPE_CODE: "ATCT", "ATCT-A/C", "ATCT-RAPCON", … are towered; "NON-ATCT" is not.
+    var isTowered: Bool { tower.uppercased().hasPrefix("ATCT") || tower == "Y" }
     var coordinate: CLLocationCoordinate2D? {
         guard let lat, let lon else { return nil }
         return .init(latitude: lat, longitude: lon)
@@ -97,7 +99,7 @@ extension NASRIndexEntry {
         case "FIX": return "triangle"
         case "USR": return "flag.fill"
         case "GPS": return "location.fill"
-        default: return tower == "Y" ? "airplane.circle.fill" : "airplane.circle"
+        default: return isTowered ? "airplane.circle.fill" : "airplane.circle"
         }
     }
 
