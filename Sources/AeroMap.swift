@@ -763,7 +763,7 @@ struct AirspaceAtPointView: View {
             Section {
                 Text(String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)).font(.caption.monospaced())
             } footer: {
-                Text("From FAA AIS class airspace and NASR ARTCC boundaries (cycle \(AeroStore.shared.meta?.effective ?? "?")). Not for navigation; check the chart.")
+                Text("From the FAA NASR class airspace shapefile and ARTCC boundaries (cycle \(AeroStore.shared.meta?.effective ?? "?")), simplified to within ~5 m. Not for navigation; check the chart.")
             }
         }
         .navigationTitle("Airspace · \(title)")
@@ -946,7 +946,7 @@ struct AeroPanelSection: View {
         PanelSection(title: "Map data", summary: s.active(on: layer) ? s.summary : "Off on this chart", expanded: $expanded) {
             if aero.meta == nil {
                 if aero.loading { ProgressView().controlSize(.small) }
-                Button("Download navaids & airspace (1.6 MB)") { Task { await aero.download() } }.font(.subheadline)
+                Button("Download navaids & airspace (2.3 MB)") { Task { await aero.download() } }.font(.subheadline)
                 if let st = aero.status { Text(st).font(.caption2).foregroundStyle(.secondary) }
             }
             Group {
@@ -991,13 +991,14 @@ struct AeroDataSection: View {
                 row("Navaids", "\(aero.navaids.count)")
                 row("Fixes", "\(aero.fixes.count)")
                 row("Class B/C/D/E areas", "\(aero.airspace.count)")
+                if let src = m.airspaceSource { row("Airspace source", src.replacingOccurrences(of: "NASR class_airspace_shape_files", with: "NASR shapefile")) }
                 row("ARTCC boundaries", "\(aero.artcc.count)")
                 row("On phone", ByteCountFormatter.string(fromByteCount: Int64(aero.bytesOnPhone), countStyle: .file))
             } else {
                 Text("Not downloaded").foregroundStyle(.secondary)
             }
             if let s = aero.status { Text(s).font(.caption).foregroundStyle(.secondary) }
-            Button(aero.meta == nil ? "Download (1.6 MB)" : "Re-pull") { Task { await aero.download() } }
+            Button(aero.meta == nil ? "Download (2.3 MB)" : "Re-pull") { Task { await aero.download() } }
                 .disabled(aero.loading)
             if aero.meta != nil { Button("Delete", role: .destructive) { aero.delete() } }
             if !wpts.waypoints.isEmpty {
@@ -1006,7 +1007,7 @@ struct AeroDataSection: View {
         } header: {
             Text("Navaids, fixes & airspace")
         } footer: {
-            Text("FAA NASR navaids, fixes and ARTCC boundaries plus FAA AIS class airspace, 28-day cycle. Updates automatically when a new cycle is published.")
+            Text("FAA NASR 28-day subscription: navaids, fixes, ARTCC boundaries and the class B/C/D/E airspace shapefile (simplified to within ~5 m). Updates automatically when a new cycle is published.")
         }
     }
 

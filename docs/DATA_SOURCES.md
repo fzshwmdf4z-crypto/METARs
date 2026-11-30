@@ -51,7 +51,7 @@ All repackaged files are served from:
 | 18 | Terrain (SRTM) | GitHub release `terrain-ne` (from NASA SRTM GL1) | Cached, manual, doesn't expire | Download Northeast in About | **84 MB measured** (98 tiles, ~0.8–1.2 MB each) | 84 MB + ~23 MB of zoom levels built on the phone |
 | 19 | Static GFA images | aviationweather.gov | Live image | When viewed | 100–300 KB (approx.) | Web cache |
 | 20 | GDL 39 (GPS, traffic, FIS-B) | Garmin GDL 39 over Bluetooth | Local stream | GPS 1 Hz; traffic every ~3 s; ground stations 10 s; one FIS-B product every 8 s | Bluetooth only, no internet | Memory only |
-| 22 | Navaids, fixes, ARTCC boundaries, class B/C/D/E airspace | GitHub release `aero-latest` (from FAA NASR + FAA AIS) | Cached per 28-day cycle | At launch when missing or expired; Re-pull in About | **~1.6 MB measured** (fixes 853 KB, airspace 689 KB, navaids 44 KB, ARTCC 9 KB) | ~1.6 MB files; ~15–25 MB in memory |
+| 22 | Navaids, fixes, ARTCC boundaries, class B/C/D/E airspace | GitHub release `aero-latest` (from FAA NASR + FAA AIS) | Cached per 28-day cycle | At launch when missing, expired or republished (300-byte meta check); Re-pull in About | **~2.3 MB measured** (airspace 1.38 MB, fixes 853 KB, navaids 44 KB, ARTCC 9 KB) | ~2.3 MB files; ~20–30 MB in memory |
 | 21 | App builds | GitHub release `build-N` | Manual (download in Safari, install with SideStore) | When you update | **~1.3 MB measured** | n/a |
 
 ---
@@ -222,9 +222,13 @@ and uploads the result to a release with `gh release upload --clobber`.
 * **Sources (official FAA):**
   * NASR CSV groups `NAV` (NAV_BASE), `FIX` (FIX_BASE, FIX_CHRT) and `ARB` (ARB_BASE, ARB_SEG) from
     `https://nfdc.faa.gov/webContent/28DaySub/extra/<DD_Mon_YYYY>_<GROUP>_CSV.zip`.
-  * Class airspace polygons from the FAA AIS open-data feature service
-    `https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0/query`
-    (GeoJSON, 500 per page, `CLASS IN ('B','C','D','E')`, 4-decimal coordinates, ~30 m generalization).
+  * Class airspace polygons from the NASR subscription's **Class B,C,D,E Airspace Shape Files**
+    `https://nfdc.faa.gov/webContent/28DaySub/<YYYY-MM-DD>/class_airspace_shape_files.zip`
+    (ESRI shapefile, NAD83 geographic, ~400 MB unpacked, 5,621 areas, 6.9 M points). Read with
+    `pyshp`. Arcs are densified, so rings are simplified with Douglas-Peucker to 0.00005° (~5 m):
+    6.9 M → 214 k points, 1.38 MB compressed.
+  * Fallback if that download fails: the FAA AIS open-data `Class_Airspace` feature service
+    (GeoJSON, ~30 m generalization).
 * **Filtering:**
   * Navaids: drops VOTs, fan markers, marine NDBs and shut-down or decommissioned stations (1,513 kept).
   * Fixes: keeps only fixes that appear on a chart (67,293), with flags for enroute low, high, terminal, VFR and compulsory.
@@ -251,7 +255,7 @@ and uploads the result to a release with `gh release upload --clobber`.
 | Terrain + pyramid | Application Support/Terrain | ~84 MB + ~23 MB | Never |
 | VFR/TAC/IFR chart tiles | Application Support/ChartTiles/<layer>/c<cycle> | Grows as you browse; auto-save stops at 2 GB (setting); area downloads ~6–220 MB per chart for the Northeast | 56-day chart cycle (expiry shown in About); one expired cycle kept as offline fallback, older deleted |
 | Topo / radar tile cache | URL cache | up to 300 MB | Managed by iOS |
-| Navaids, fixes, airspace, ARTCC | Application Support/Aero | ~1.6 MB | 28-day cycle (shown in About; auto re-pull) |
+| Navaids, fixes, airspace, ARTCC | Application Support/Aero | ~2.3 MB | 28-day cycle (shown in About; auto re-pull) |
 | User waypoints | UserDefaults | under 10 KB | n/a |
 | Settings, favorites, aircraft | UserDefaults | under 100 KB | n/a |
 | Pilot profile, NOTAM API keys | Keychain (this device only) | under 10 KB | n/a |

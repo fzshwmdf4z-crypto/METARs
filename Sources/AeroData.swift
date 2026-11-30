@@ -141,7 +141,7 @@ final class AeroStore: ObservableObject {
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
     static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "aero-meta.json"]
 
-    struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int? }
+    struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil }
 
     @Published private(set) var meta: Meta?
     @Published private(set) var navaids: [Navaid] = []
@@ -184,7 +184,13 @@ final class AeroStore: ObservableObject {
             meta = m
             await decode()
         }
-        if meta == nil || isExpired { await download() }
+        if meta == nil || isExpired { await download(); return }
+        // Same cycle but republished (e.g. better source): a 300-byte check.
+        guard NetGate.allows(.aero), let local = meta?.built,
+              let (d, r) = try? await URLSession.shared.data(from: Self.base.appendingPathComponent("aero-meta.json")),
+              (r as? HTTPURLResponse)?.statusCode == 200,
+              let remote = try? JSONDecoder().decode(Meta.self, from: d), remote.built != local else { return }
+        await download()
     }
 
     func download() async {
