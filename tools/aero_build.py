@@ -221,6 +221,30 @@ def airspace():
     print("airspace kinds", kinds.most_common(), flush=True)
     return out
 
+def rcag(tag):
+    """Center (ARTCC) remote radio sites with VHF frequencies, from NASR FRQ (FACILITY_TYPE RCAG)."""
+    rows = group(tag, "FRQ")["FRQ"]
+    seen, out = set(), []
+    for r in rows:
+        if r.get("FACILITY_TYPE") != "RCAG" or r.get("SERVICED_FACILITY") != r.get("FACILITY"):
+            continue                                  # site rows only (others repeat it per served airport)
+        try:
+            f = float(r["FREQ"])
+        except (TypeError, ValueError):
+            continue
+        if f >= 137: continue                          # VHF only
+        lat, lon = f_(r.get("LAT_DECIMAL")), f_(r.get("LONG_DECIMAL"))
+        key = (r["ARTCC_OR_FSS_ID"], r["FACILITY"], r["FREQ"])
+        if lat is None or lon is None or key in seen: continue
+        seen.add(key)
+        out.append([r["ARTCC_OR_FSS_ID"].strip(), r["FACILITY"].strip(), lat, lon, r["FREQ"].strip(), (r.get("SECTORIZATION") or "").strip()])
+    print("RCAG sites/freqs:", len(out), [x for x in out if x[1] in ("LAKE GEORGE", "SARANAC LAKE")][:6], flush=True)
+    return out
+
+def f_(v):
+    try: return round(float(v), 5)
+    except (TypeError, ValueError): return None
+
 def sua():
     """Special use airspace (prohibited, restricted, warning, alert, MOA…) from the FAA AIS service."""
     base = "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Special_Use_Airspace/FeatureServer/0/query"
@@ -268,12 +292,13 @@ def main():
         print("NASR shapefile failed, using FAA AIS service:", repr(e), flush=True)
         cls, src = airspace(), "FAA AIS Class_Airspace service"
     s = sua()
+    centers = {"sites": rcag(tag), "names": {b["id"]: b["name"] for b in a}}
     e5 = [x for x in cls if "E5" in (x["t"] or "").upper()]
     cls = [x for x in cls if "E5" not in (x["t"] or "").upper()]
     pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
-    pack(e5, "classe5.zlib"); pack(s, "sua.zlib")
+    pack(e5, "classe5.zlib"); pack(s, "sua.zlib"); pack(centers, "centers.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s), "classE5": len(e5)}
+            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s), "classE5": len(e5), "rcag": len(centers["sites"])}
     json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
     print(meta)
     # Spot checks
