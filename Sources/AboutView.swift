@@ -75,6 +75,11 @@ struct AboutView: View {
                                 .foregroundStyle(netMode.active ? .orange : .secondary)
                         }
                     }
+                    NavigationLink {
+                        ChartDownloadsView()
+                    } label: {
+                        Label("Chart downloads (VFR / IFR)", systemImage: "map")
+                    }
                 } footer: {
                     Text("Satellite and other ultra-constrained links: which sources stay live, and saving data on Wi-Fi beforehand.")
                 }

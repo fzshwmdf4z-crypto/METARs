@@ -279,10 +279,22 @@ Turns on automatically when iOS reports an ultra-constrained (carrier satellite)
 |---|---|
 | **Live** (small) | METARs (Route tab), map METAR/TAF (only when the view is ≤ 2°), PIREPs, SIGMET/AIRMET (every 15 min), D-ATIS text, NOTAMs, TFR list (~10 KB), winds aloft |
 | **Local** | GDL 39 over Bluetooth |
-| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), VFR/IFR/Topo tiles (URL cache, `returnCacheDataDontLoad`), obstacles, terrain |
+| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), downloaded VFR sectional / IFR low / IFR high tiles, obstacles, terrain (TAC/Topo: whatever the URL cache kept) |
 | **Off** | G-AIRMETs, NAVAID layer, adsb.fi traffic, radar tiles, embedded web pages |
 | **Not controlled** | Apple satellite/street base map (iOS manages it) |
 
 **Prepare on Wi-Fi** saves: the NASR index plus every state file (~7 MB), the d-TPP index, the D-ATIS list, TFR shapes, offline packages for route and favorite airports, chart tiles for the current map layer (zoom 5 to the chosen level, within the chosen radius of the route/favorite airports and your position), obstacles, and optionally terrain.
 
 **Entitlement:** `com.apple.developer.networking.carrier-constrained.app-optimized = true` is declared in `project.yml` and embedded in the build by ad-hoc signing in CI. It only takes effect if the signing profile allows it. Free Apple ID profiles from SideStore usually don't, so it may be removed at install.
+
+### Chart downloads (About → Chart downloads)
+
+VFR sectional, IFR enroute low and IFR enroute high are saved as PNG tiles from the same FAA AIS ArcGIS tile services the map uses (§3.9). They're stored in `Application Support/ChartTiles/<layer>/<z>/<x>_<y>.png`, excluded from iCloud backup, and `ChartTileOverlay` reads them before the network. When you zoom past the saved detail, the map enlarges the nearest saved coarser tile (up to 5 levels).
+
+| Area | Layer (default zoom) | Tiles (approx.) | Size (approx.) |
+|---|---|---|---|
+| Northeast 40–47.6°N, 80–66.8°W | VFR sectional (z11) | ~8,500 | ~300 MB |
+| | IFR low (z10) | ~2,200 | ~50 MB |
+| | IFR high (z9, full) | ~600 | ~10 MB |
+
+Tile sizes are estimates and haven't been measured. The app shows real totals after a download. Saved tiles are tagged with the 56-day chart cycle (anchor 2026-11-26) and flagged expired after it ends. A download in a new cycle starts over.

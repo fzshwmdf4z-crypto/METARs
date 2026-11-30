@@ -41,7 +41,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .tpp: return "Chart index (d-TPP)"
         case .chartPDF: return "Approach plates / diagrams"
         case .kneeboard: return "AOPA kneeboard"
-        case .chartTiles: return "VFR/IFR/Topo map tiles"
+        case .chartTiles: return "VFR sectional, IFR low, IFR high charts"
         case .obstacles: return "Obstacles (DOF)"
         case .terrain: return "Terrain (SRTM)"
         case .gairmet: return "G-AIRMETs"
@@ -70,7 +70,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .tpp: return "Saved index only"
         case .chartPDF: return "Offline airports only"
         case .kneeboard: return "Offline airports only"
-        case .chartTiles: return "Saved tiles only; unsaved areas are blank"
+        case .chartTiles: return "Downloaded charts only (About → Constrained network → charts). TAC and Topo use whatever the browser cache kept"
         case .obstacles: return "Saved file only; no download"
         case .terrain: return "Saved tiles only; no download"
         case .gairmet: return "Large national polygons (50–500 KB)"
@@ -220,12 +220,6 @@ final class ConstrainedPrepStore: ObservableObject {
     static let shared = ConstrainedPrepStore()
     private static let d = UserDefaults.standard
 
-    @Published var tilesRadiusNM = d.object(forKey: "prepTilesRadius") as? Double ?? 100 {
-        didSet { Self.d.set(tilesRadiusNM, forKey: "prepTilesRadius") }
-    }
-    @Published var tilesMaxZoom = d.object(forKey: "prepTilesMaxZoom") as? Int ?? 10 {
-        didSet { Self.d.set(tilesMaxZoom, forKey: "prepTilesMaxZoom") }
-    }
     @Published var includeAirports = d.object(forKey: "prepAirports") as? Bool ?? true {
         didSet { Self.d.set(includeAirports, forKey: "prepAirports") }
     }
@@ -241,10 +235,6 @@ final class ConstrainedPrepStore: ObservableObject {
     @Published private(set) var log: [String] = []
     @Published private(set) var lastPrepared = d.object(forKey: "prepLast") as? Date
     private var cancelled = false
-
-    var layer: ChartLayer {
-        ChartLayer(rawValue: Self.d.string(forKey: "mapLayer") ?? "") ?? .vfr
-    }
 
     /// Airports from favorite routes and the current route.
     func plannedAirports() -> [NASRIndexEntry] {
@@ -269,36 +259,6 @@ final class ConstrainedPrepStore: ObservableObject {
         }
         if let loc = LocationTracker.shared.location?.coordinate { c.append(loc) }
         return c
-    }
-
-    struct TileKey: Hashable { let z, x, y: Int }
-
-    func tileKeys() -> [TileKey] {
-        guard let t = layer.tiles else { return [] }
-        let maxZ = min(tilesMaxZoom, t.maxZ)
-        var keys = Set<TileKey>()
-        let radiusDeg = tilesRadiusNM / 60
-        for c in tileCenters() {
-            let latR = radiusDeg
-            let lonR = radiusDeg / max(cos(c.latitude * .pi / 180), 0.2)
-            for z in 5...max(5, maxZ) {
-                let (x0, y0) = Self.tile(lat: min(c.latitude + latR, 85), lon: c.longitude - lonR, z: z)
-                let (x1, y1) = Self.tile(lat: max(c.latitude - latR, -85), lon: c.longitude + lonR, z: z)
-                for x in min(x0, x1)...max(x0, x1) {
-                    for y in min(y0, y1)...max(y0, y1) { keys.insert(TileKey(z: z, x: x, y: y)) }
-                }
-            }
-        }
-        return keys.sorted { ($0.z, $0.x, $0.y) < ($1.z, $1.x, $1.y) }
-    }
-
-    static func tile(lat: Double, lon: Double, z: Int) -> (Int, Int) {
-        let n = Double(1 << z)
-        let x = Int((lon + 180) / 360 * n)
-        let r = lat * .pi / 180
-        let y = Int((1 - Foundation.log(tan(r) + 1 / cos(r)) / .pi) / 2 * n)
-        let m = (1 << z) - 1
-        return (min(max(x, 0), m), min(max(y, 0), m))
     }
 
     func cancel() { cancelled = true }
@@ -354,30 +314,10 @@ final class ConstrainedPrepStore: ObservableObject {
             if list.isEmpty { log.append("– No route or favorite airports to save") }
         }
 
-        let keys = tileKeys()
-        if let t = layer.tiles, !keys.isEmpty {
-            step = "\(layer.title) tiles"
-            var done = 0, bad = 0
-            let overlay = ChartTileOverlay(template: t.template, maxZ: t.maxZ)
-            for chunk in stride(from: 0, to: keys.count, by: 8).map({ Array(keys[$0..<min($0 + 8, keys.count)]) }) {
-                if cancelled { log.append("Cancelled after \(done) tiles"); return }
-                await withTaskGroup(of: Bool.self) { g in
-                    for k in chunk {
-                        let url = overlay.url(forTilePath: MKTileOverlayPath(x: k.x, y: k.y, z: k.z, contentScaleFactor: 1))
-                        g.addTask {
-                            let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
-                            guard let (_, r) = try? await ChartTileOverlay.session.data(for: req) else { return false }
-                            return (r as? HTTPURLResponse)?.statusCode == 200
-                        }
-                    }
-                    for await ok in g { if ok { done += 1 } else { bad += 1 } }
-                }
-                progress = Double(done + bad) / Double(keys.count)
-            }
-            progress = nil
-            log.append("✓ \(layer.title) tiles: \(done) saved" + (bad > 0 ? ", \(bad) missing (outside chart coverage)" : ""))
-        } else if layer.tiles == nil {
-            log.append("– Map tiles skipped: \(layer.title) is an Apple base map")
+        if !ChartDownloadStore.shared.enabled.isEmpty {
+            step = "Charts (VFR / IFR low / IFR high)"
+            await ChartDownloadStore.shared.downloadSelected()
+            log.append("✓ " + (ChartDownloadStore.shared.status ?? "Charts done"))
         }
 
         if includeObstacles {
@@ -464,8 +404,8 @@ struct ConstrainedNetworkView: View {
     }
 
     private var prepSection: some View {
-        let keys = prep.tileKeys()
         let planned = prep.plannedAirports()
+        let charts = ChartDownloadStore.shared
         return Section {
             if let d = prep.lastPrepared {
                 row("Last prepared", d.formatted(date: .abbreviated, time: .shortened))
@@ -473,14 +413,16 @@ struct ConstrainedNetworkView: View {
             Toggle("Offline charts for route & favorite airports (\(planned.count))", isOn: $prep.includeAirports)
             Toggle("Obstacles (10 MB)", isOn: $prep.includeObstacles)
             Toggle("Terrain, Northeast (84 MB)", isOn: $prep.includeTerrain)
-            Picker("Map tiles radius", selection: $prep.tilesRadiusNM) {
-                ForEach([25.0, 50, 100, 200], id: \.self) { Text("\(Int($0)) NM").tag($0) }
+            NavigationLink {
+                ChartDownloadsView()
+            } label: {
+                HStack {
+                    Label("VFR / IFR low / IFR high charts", systemImage: "map")
+                    Spacer()
+                    Text(ChartDownloadStore.layers.filter { charts.enabled.contains($0.rawValue) }.map(\.title).joined(separator: ", "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
-            Stepper("Tile detail: zoom \(prep.tilesMaxZoom)", value: $prep.tilesMaxZoom, in: 7...12)
-            row("Tiles (\(prep.layer.title))", prep.layer.tiles == nil ? "Apple map, not saved"
-                : "\(keys.count) tiles, ~\(max(1, keys.count * 30 / 1024)) MB")
-            Text("Tiles are saved around \(prep.tileCenters().count) points: your route and favorite airports, plus your current position. Change the chart layer on the Map tab to save a different one.")
-                .font(.footnote).foregroundStyle(.secondary)
 
             if prep.running {
                 VStack(alignment: .leading, spacing: 6) {
@@ -506,7 +448,7 @@ struct ConstrainedNetworkView: View {
         } header: {
             Text("Prepare on Wi-Fi")
         } footer: {
-            Text("Saves the airport database for every state, the chart index, D-ATIS list, TFR shapes, offline charts and map tiles so they work without a fast connection.")
+            Text("Saves the airport database for every state, the chart index, D-ATIS list, TFR shapes, offline airport charts and the selected VFR/IFR charts so they work without a fast connection.")
         }
     }
 
@@ -520,7 +462,12 @@ struct ConstrainedNetworkView: View {
         case .tfrShapes: return TFRStore.savedShapesDate.map { "Saved \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Not saved"
         case .obstacles: return obstacles.meta == nil ? "Not saved" : (obstacles.isExpired ? "Saved, expired" : "Saved")
         case .terrain: return terrain.downloaded.isEmpty ? "Not saved" : "\(terrain.downloaded.count) tiles"
-        case .chartTiles: return ByteCountFormatter.string(fromByteCount: Int64(ChartTileOverlay.session.configuration.urlCache?.currentDiskUsage ?? 0), countStyle: .file) + " saved"
+        case .chartTiles:
+            let m = ChartDownloadStore.shared.meta
+            let parts = ChartDownloadStore.layers.compactMap { l in
+                m[l.rawValue].map { "\(l.title) \(ByteCountFormatter.string(fromByteCount: Int64($0.bytes), countStyle: .file))\($0.expired ? " (expired)" : "")" }
+            }
+            return parts.isEmpty ? "Not saved" : parts.joined(separator: " · ")
         default: return nil
         }
     }

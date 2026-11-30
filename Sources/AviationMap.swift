@@ -48,14 +48,17 @@ enum ChartLayer: String, CaseIterable, Identifiable {
 }
 
 /// Tile overlay that keeps showing charts past the service's last zoom level by enlarging parent tiles.
+/// Reads downloaded tiles from ChartTileStore first; falls back to the nearest saved coarser tile.
 final class ChartTileOverlay: MKTileOverlay {
     let template: String
     let nativeMaxZ: Int
+    let key: String?
 
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 30 << 20, diskCapacity: 600 << 20)
+        config.urlCache = URLCache(memoryCapacity: 30 << 20, diskCapacity: 300 << 20)
         config.requestCachePolicy = .returnCacheDataElseLoad
+        config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
 
@@ -65,9 +68,10 @@ final class ChartTileOverlay: MKTileOverlay {
                    timeoutInterval: 30)
     }
 
-    init(template: String, maxZ: Int) {
+    init(template: String, maxZ: Int, key: String? = nil) {
         self.template = template
         self.nativeMaxZ = maxZ
+        self.key = key
         super.init(urlTemplate: nil)
         minimumZ = 0
         maximumZ = 19
@@ -81,37 +85,52 @@ final class ChartTileOverlay: MKTileOverlay {
     }
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        guard path.z > nativeMaxZ else {
-            Self.session.dataTask(with: Self.request(url(forTilePath: path))) { data, resp, err in
-                let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-                result(ok ? data : nil, err)
-            }.resume()
-            return
+        // Tiles beyond the service's zoom come from the parent at nativeMaxZ.
+        var target = path
+        if path.z > nativeMaxZ {
+            let s = 1 << (path.z - nativeMaxZ)
+            target.z = nativeMaxZ; target.x = path.x / s; target.y = path.y / s
         }
-        let dz = path.z - nativeMaxZ
-        let scale = 1 << dz
-        var parent = path
-        parent.z = nativeMaxZ
-        parent.x = path.x / scale
-        parent.y = path.y / scale
-        let subX = path.x % scale, subY = path.y % scale
-        Self.session.dataTask(with: Self.request(url(forTilePath: parent))) { data, resp, err in
-            guard (resp as? HTTPURLResponse)?.statusCode == 200, let data,
-                  let image = UIImage(data: data)?.cgImage else { result(nil, err); return }
-            let w = CGFloat(image.width) / CGFloat(scale)
-            let h = CGFloat(image.height) / CGFloat(scale)
-            guard let piece = image.cropping(to: CGRect(x: CGFloat(subX) * w, y: CGFloat(subY) * h, width: w, height: h)) else {
-                result(nil, nil); return
+        fetch(target) { [self] data in
+            if let data {
+                result(target.z == path.z ? data : Self.crop(data, from: target, to: path), nil)
+                return
             }
-            let size = CGSize(width: 256, height: 256)
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            let out = UIGraphicsImageRenderer(size: size, format: format).pngData { ctx in
-                ctx.cgContext.interpolationQuality = .medium
-                UIImage(cgImage: piece).draw(in: CGRect(origin: .zero, size: size))
+            // Missing (not saved / offline): enlarge the nearest saved coarser tile.
+            if let key {
+                var a = target
+                for _ in 0..<5 where a.z > 0 {
+                    a.z -= 1; a.x /= 2; a.y /= 2
+                    if let d = ChartTileStore.read(key, z: a.z, x: a.x, y: a.y) {
+                        result(Self.crop(d, from: a, to: path), nil); return
+                    }
+                }
             }
-            result(out, nil)
+            result(nil, nil)
+        }
+    }
+
+    private func fetch(_ p: MKTileOverlayPath, _ done: @escaping (Data?) -> Void) {
+        if let key, let d = ChartTileStore.read(key, z: p.z, x: p.x, y: p.y) { done(d); return }
+        Self.session.dataTask(with: Self.request(url(forTilePath: p))) { data, resp, _ in
+            done((resp as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
         }.resume()
+    }
+
+    /// Cut the part of an ancestor tile that covers `to` and scale it to 256 px.
+    static func crop(_ data: Data, from a: MKTileOverlayPath, to p: MKTileOverlayPath) -> Data? {
+        guard let image = UIImage(data: data)?.cgImage else { return nil }
+        let scale = 1 << (p.z - a.z)
+        let subX = p.x - a.x * scale, subY = p.y - a.y * scale
+        let w = CGFloat(image.width) / CGFloat(scale)
+        let h = CGFloat(image.height) / CGFloat(scale)
+        guard let piece = image.cropping(to: CGRect(x: CGFloat(subX) * w, y: CGFloat(subY) * h, width: w, height: h)) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format).pngData { ctx in
+            ctx.cgContext.interpolationQuality = .medium
+            UIImage(cgImage: piece).draw(in: CGRect(x: 0, y: 0, width: 256, height: 256))
+        }
     }
 }
 
@@ -369,7 +388,7 @@ struct AviationMapView: UIViewRepresentable {
             map.removeOverlays(map.overlays.filter { $0 is ChartTileOverlay })
             map.preferredConfiguration = layer == .satellite ? MKHybridMapConfiguration() : MKStandardMapConfiguration()
             if let t = layer.tiles {
-                let overlay = ChartTileOverlay(template: t.template, maxZ: t.maxZ)
+                let overlay = ChartTileOverlay(template: t.template, maxZ: t.maxZ, key: layer.rawValue)
                 map.insertOverlay(overlay, at: 0, level: .aboveLabels)
             }
         }
