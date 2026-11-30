@@ -1,10 +1,13 @@
-import sys; sys.path.insert(0, "tools")
+import sys, collections; sys.path.insert(0, "tools")
 from aero_build import group
 from nasr_build import effective
-g = group(effective().strftime("%d_%b_%Y"), "AFF")
-for k, rows in g.items():
-    print("==", k, len(rows)); print(list(rows[0].keys()) if rows else None)
-    for r in rows[:3]: print(r)
-    if k.endswith("FRQ"):
-        for r in rows:
-            if "SARANAC" in str(r).upper() or "ALBANY" in str(r).upper(): print("NE:", r)
+rows = group(effective().strftime("%d_%b_%Y"), "FRQ")["FRQ"]
+print(list(rows[0].keys()))
+print(collections.Counter(r.get("FACILITY_TYPE") for r in rows).most_common(20))
+print(collections.Counter(r.get("SERVICED_SITE_TYPE") for r in rows).most_common(20))
+n = 0
+for r in rows:
+    s = str(r).upper()
+    if ("RCAG" in s or "ARTCC" in s) and ("SARANAC" in s or "ALBANY" in s or "BOSTON" in s):
+        print(r); n += 1
+        if n > 8: break
