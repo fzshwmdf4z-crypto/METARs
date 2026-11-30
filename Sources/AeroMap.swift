@@ -486,7 +486,7 @@ struct AeroTarget: Identifiable {
         default: return AeroTarget(entry: a.entry, navaid: nil, fix: nil, point: point, routeIndex: nil)
         }
     }
-    static func vertex(_ v: RouteVertexAnnotation, point: CGPoint) -> AeroTarget {
+    @MainActor static func vertex(_ v: RouteVertexAnnotation, point: CGPoint) -> AeroTarget {
         let e = v.entry
         let n = e.site == "NAV" ? AeroStore.shared.navaid(e.id, near: e.coordinate) : nil
         let f = e.site == "FIX" ? AeroStore.shared.fix(e.id, near: e.coordinate) : nil
