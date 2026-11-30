@@ -36,6 +36,7 @@ enum PDFFetcher {
     }
 
     static func fetch(_ url: URL, aopa: Bool) async throws -> Data {
+        try NetGate.check(aopa ? .kneeboard : .chartPDF)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         if aopa {
             let cookies = await webCookies().filter { $0.domain.contains("aopa.org") }

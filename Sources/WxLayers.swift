@@ -29,6 +29,17 @@ enum WxKind: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Constrained-network policy for this layer.
+    var source: DataSource? {
+        switch self {
+        case .metar, .taf: return .mapMetarTaf
+        case .pirep: return .pirep
+        case .sigmet: return .sigmet
+        case .gairmet: return .gairmet
+        case .navaid: return .navaid
+        }
+    }
+
     /// Station/point products are requested for the visible area only.
     var usesBBox: Bool { [.metar, .taf, .pirep, .navaid].contains(self) }
 
@@ -96,9 +107,15 @@ final class WxStore: ObservableObject {
         let bbox = String(format: "%.3f,%.3f,%.3f,%.3f",
                           region.center.latitude - span.latitudeDelta / 2, region.center.longitude - span.longitudeDelta / 2,
                           region.center.latitude + span.latitudeDelta / 2, region.center.longitude + span.longitudeDelta / 2)
+        let constrained = NetGate.constrained
         for kind in WxKind.allCases where enabled.contains(kind) {
+            if let src = kind.source, !NetGate.allows(src) {
+                status[kind] = "Off (constrained network)"
+                if points[kind] != nil || shapes[kind] != nil { points[kind] = nil; shapes[kind] = nil; version += 1 }
+                continue
+            }
             if kind.usesBBox {
-                guard span.latitudeDelta <= 7 else {
+                guard span.latitudeDelta <= (constrained ? 2 : 7) else {
                     status[kind] = "Zoom in to load"
                     if points[kind] != nil { points[kind] = nil; version += 1 }
                     continue
@@ -107,7 +124,7 @@ final class WxStore: ObservableObject {
                 lastBBox[kind] = bbox
                 await load(kind, bbox: bbox)
             } else {
-                if !force, let t = lastNational[kind], Date().timeIntervalSince(t) < 300 { continue }
+                if !force, let t = lastNational[kind], Date().timeIntervalSince(t) < (constrained ? 900 : 300) { continue }
                 lastNational[kind] = Date()
                 await load(kind, bbox: nil)
             }

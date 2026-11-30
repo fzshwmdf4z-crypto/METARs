@@ -35,6 +35,11 @@ final class LiveTrafficStore: ObservableObject {
     private var lastRequest = Date.distantPast
 
     func fetch(center: CLLocationCoordinate2D, radius: Double) async {
+        guard NetGate.allows(.traffic) else {
+            if !aircraft.isEmpty { aircraft = [] }
+            status = "Paused: constrained network (GDL 39 traffic still works)"
+            return
+        }
         guard Date().timeIntervalSince(lastRequest) >= 1.1 else { return }   // ≤ 1 request/second
         lastRequest = Date()
         let dist = Int(min(max(radius, 5), 250))

@@ -110,6 +110,7 @@ final class ObstacleStore: ObservableObject {
     }
 
     func download() async {
+        guard NetGate.allows(.obstacles) else { status = NetGate.message(.obstacles); return }
         downloading = true
         defer { downloading = false }
         status = "Downloading FAA obstacle file…"
@@ -303,6 +304,7 @@ final class TerrainStore: ObservableObject {
     }
 
     func downloadRegion() async {
+        guard NetGate.allows(.terrain) else { status = NetGate.message(.terrain); return }
         progress = 0
         defer { progress = nil }
         do {

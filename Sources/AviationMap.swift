@@ -54,10 +54,16 @@ final class ChartTileOverlay: MKTileOverlay {
 
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 30 << 20, diskCapacity: 300 << 20)
+        config.urlCache = URLCache(memoryCapacity: 30 << 20, diskCapacity: 600 << 20)
         config.requestCachePolicy = .returnCacheDataElseLoad
         return URLSession(configuration: config)
     }()
+
+    /// Saved tiles only while the network is constrained.
+    static func request(_ url: URL) -> URLRequest {
+        URLRequest(url: url, cachePolicy: NetGate.allows(.chartTiles) ? .returnCacheDataElseLoad : .returnCacheDataDontLoad,
+                   timeoutInterval: 30)
+    }
 
     init(template: String, maxZ: Int) {
         self.template = template
@@ -76,7 +82,7 @@ final class ChartTileOverlay: MKTileOverlay {
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
         guard path.z > nativeMaxZ else {
-            Self.session.dataTask(with: url(forTilePath: path)) { data, resp, err in
+            Self.session.dataTask(with: Self.request(url(forTilePath: path))) { data, resp, err in
                 let ok = (resp as? HTTPURLResponse)?.statusCode == 200
                 result(ok ? data : nil, err)
             }.resume()
@@ -89,7 +95,7 @@ final class ChartTileOverlay: MKTileOverlay {
         parent.x = path.x / scale
         parent.y = path.y / scale
         let subX = path.x % scale, subY = path.y % scale
-        Self.session.dataTask(with: url(forTilePath: parent)) { data, resp, err in
+        Self.session.dataTask(with: Self.request(url(forTilePath: parent))) { data, resp, err in
             guard (resp as? HTTPURLResponse)?.statusCode == 200, let data,
                   let image = UIImage(data: data)?.cgImage else { result(nil, err); return }
             let w = CGFloat(image.width) / CGFloat(scale)
@@ -783,6 +789,7 @@ struct MapScreen: View {
     @State private var selectedTFR: TFR?
     @AppStorage("mapLayer") private var layerRaw = ChartLayer.vfr.rawValue
     @AppStorage("mapRadar") private var radar = false
+    @ObservedObject private var netMode = NetworkModeStore.shared
     @AppStorage("mapShowUser") private var showUser = false
     @State private var panelOpen = true
     @State private var query = ""
@@ -796,7 +803,7 @@ struct MapScreen: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            AviationMapView(layer: layer, radar: radar, showUser: showUser,
+            AviationMapView(layer: layer, radar: radar && !netMode.active, showUser: showUser,
                             focus: app.focus, route: app.route,
                             focusToken: app.mapFocusToken, userToken: userToken,
                             heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,

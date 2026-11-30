@@ -29,6 +29,7 @@ struct RootView: View {
                 .tag(AppState.Tab.about)
         }
         .task {
+            _ = NetworkModeStore.shared   // start watching the network path
             await NASRStore.shared.loadIndex()
             await DATISStore.shared.refreshIfNeeded()
             await TPPStore.shared.load()

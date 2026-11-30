@@ -167,6 +167,14 @@ final class NASRStore: ObservableObject {
         return dict[id]
     }
 
+    /// Save one state's detail file to disk without decoding it. Returns true if it was downloaded.
+    func cacheStateFile(_ state: String) async throws -> Bool {
+        let file = "nasr-state-\(state)-\(effective ?? "x").json"
+        if Self.read(file) != nil { return false }
+        Self.write(try Self.inflate(try await Self.fetch("state-\(state).zlib")), file)
+        return true
+    }
+
     func search(_ raw: String) -> [NASRIndexEntry] {
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !q.isEmpty else { return [] }
@@ -221,6 +229,7 @@ final class NASRStore: ObservableObject {
     // MARK: helpers
 
     private static func fetch(_ name: String) async throws -> Data {
+        try NetGate.check(.nasr)
         var req = URLRequest(url: base.appendingPathComponent(name))
         req.timeoutInterval = 120
         req.cachePolicy = .reloadIgnoringLocalCacheData

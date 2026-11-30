@@ -167,6 +167,10 @@ struct WebView: UIViewRepresentable {
     }
 
     private func load(_ web: WKWebView) {
+        guard NetGate.allows(.webPages) else {
+            web.loadHTMLString("<html><body style='font:-apple-system-body;padding:24px;color:gray'><h3>Off in Constrained network mode</h3><p>Web pages use too much data on a satellite or constrained link. Change this in About → Constrained network.</p></body></html>", baseURL: nil)
+            return
+        }
         web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
     }
 

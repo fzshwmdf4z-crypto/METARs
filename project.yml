@@ -9,13 +9,18 @@ targets:
     platform: iOS
     sources: [Sources]
     scheme: {}
+    entitlements:
+      path: METARs.entitlements
+      properties:
+        com.apple.developer.networking.carrier-constrained.app-optimized: true
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: METARs
-        CFBundleShortVersionString: "3.1"
+        CFBundleShortVersionString: "3.2"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
+        UIDesignRequiresCompatibility: true
         UISupportedExternalAccessoryProtocols: [com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d]
         BuildTimestamp: "$(BUILD_TIMESTAMP)"
         BuildCommit: "$(BUILD_COMMIT)"

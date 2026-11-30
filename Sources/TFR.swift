@@ -42,6 +42,13 @@ final class TFRStore: ObservableObject {
     private static let listURL = URL(string: "https://tfr.faa.gov/tfrapi/getTfrList")!
     private static let shapesURL = URL(string: "https://tfr.faa.gov/geoserver/TFR/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=TFR:V_TFR_LOC&maxFeatures=2000&outputFormat=application/json&srsname=EPSG:4326")!
 
+    static var shapesFile: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("tfr-shapes.geojson")
+    }
+    static var savedShapesDate: Date? {
+        (try? FileManager.default.attributesOfItem(atPath: shapesFile.path))?[.modificationDate] as? Date
+    }
+
     func refreshIfStale() async {
         if let t = lastUpdated, Date().timeIntervalSince(t) < 600 { return }
         await refresh()
@@ -52,9 +59,21 @@ final class TFRStore: ObservableObject {
         loading = true
         defer { loading = false }
         do {
-            async let listData = Self.get(Self.listURL)
-            async let shapeData = Self.get(Self.shapesURL)
-            let (l, s) = try await (listData, shapeData)
+            let l: Data, s: Data
+            if NetGate.allows(.tfrShapes) {
+                async let listData = Self.get(Self.listURL)
+                async let shapeData = Self.get(Self.shapesURL)
+                let pair = try await (listData, shapeData)
+                l = pair.0
+                s = pair.1
+                try? s.write(to: Self.shapesFile, options: .atomic)
+            } else {
+                l = try await Self.get(Self.listURL)
+                guard let saved = try? Data(contentsOf: Self.shapesFile) else {
+                    throw NSError(domain: "TFR", code: 0, userInfo: [NSLocalizedDescriptionKey: "no saved TFR shapes (prepare on Wi-Fi first)"])
+                }
+                s = saved
+            }
             tfrs = try Self.build(list: l, shapes: s)
             lastUpdated = Date()
             error = nil

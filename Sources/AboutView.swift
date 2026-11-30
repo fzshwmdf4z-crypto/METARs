@@ -8,6 +8,7 @@ struct AboutView: View {
     @ObservedObject private var aircraft = AircraftStore.shared
     @ObservedObject private var datis = DATISStore.shared
     @ObservedObject private var pilot = PilotStore.shared
+    @ObservedObject private var netMode = NetworkModeStore.shared
     @State private var refreshTick = 0
     @State private var confirmClearAll = false
 
@@ -61,6 +62,21 @@ struct AboutView: View {
                     }
                 } footer: {
                     Text("Aircraft performance drives Route time, fuel and altitude planning; aircraft and pilot details fill the flight plan summary.")
+                }
+
+                Section {
+                    NavigationLink {
+                        ConstrainedNetworkView()
+                    } label: {
+                        HStack {
+                            Label("Constrained network", systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            Text(netMode.active ? "On" : (netMode.mode == .off ? "Off" : "Auto"))
+                                .foregroundStyle(netMode.active ? .orange : .secondary)
+                        }
+                    }
+                } footer: {
+                    Text("Satellite and other ultra-constrained links: which sources stay live, and saving data on Wi-Fi beforehand.")
                 }
 
                 NOTAMKeysSection()

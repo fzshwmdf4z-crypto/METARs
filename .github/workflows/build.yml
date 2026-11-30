@@ -20,6 +20,11 @@ jobs:
           set -o pipefail
           swiftc -O Sources/Blowfish.swift Sources/GDL39Protocol.swift tools/selftest/main.swift -o selftest 2>&1 | tee build.log
           ./selftest 2>&1 | tee -a build.log
+      - name: Select newest Xcode (iOS 26 SDK for satellite-network detection)
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
+          xcodebuild -version
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate Xcode project
@@ -40,6 +45,9 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/METARs.app Payload/
+          # Ad-hoc sign so the entitlements are embedded in the binary; SideStore re-signs on install.
+          codesign --force --sign - --timestamp=none --entitlements METARs.entitlements Payload/METARs.app
+          codesign -d --entitlements - Payload/METARs.app
           zip -qr METARs.ipa Payload
       - uses: actions/upload-artifact@v4
         with:

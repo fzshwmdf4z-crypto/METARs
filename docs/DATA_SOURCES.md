@@ -268,3 +268,21 @@ METARs, map weather, TFRs, winds, D-ATIS, NOTAMs and adsb.fi need a connection.
 | 1800wxBrief | Leidos account (optional) | In-app browser cookies |
 | GitHub data jobs | Built-in `GITHUB_TOKEN` | GitHub Actions |
 | Everything else | None (free/public) | n/a |
+
+---
+
+## Constrained network mode (About → Constrained network)
+
+Turns on automatically when iOS reports an ultra-constrained (carrier satellite) path (`NWPath.isUltraConstrained`, iOS 26), optionally when Low Data Mode is on, or manually. Plan for roughly 100 Kbps. Every network call goes through `NetGate` (`Sources/ConstrainedNetwork.swift`).
+
+| Policy | Sources |
+|---|---|
+| **Live** (small) | METARs (Route tab), map METAR/TAF (only when the view is ≤ 2°), PIREPs, SIGMET/AIRMET (every 15 min), D-ATIS text, NOTAMs, TFR list (~10 KB), winds aloft |
+| **Local** | GDL 39 over Bluetooth |
+| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), VFR/IFR/Topo tiles (URL cache, `returnCacheDataDontLoad`), obstacles, terrain |
+| **Off** | G-AIRMETs, NAVAID layer, adsb.fi traffic, radar tiles, embedded web pages |
+| **Not controlled** | Apple satellite/street base map (iOS manages it) |
+
+**Prepare on Wi-Fi** saves: the NASR index plus every state file (~7 MB), the d-TPP index, the D-ATIS list, TFR shapes, offline packages for route and favorite airports, chart tiles for the current map layer (zoom 5 to the chosen level, within the chosen radius of the route/favorite airports and your position), obstacles, and optionally terrain.
+
+**Entitlement:** `com.apple.developer.networking.carrier-constrained.app-optimized = true` is declared in `project.yml` and embedded in the build by ad-hoc signing in CI. It only takes effect if the signing profile allows it. Free Apple ID profiles from SideStore usually don't, so it may be removed at install.

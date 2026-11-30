@@ -173,6 +173,7 @@ final class TPPStore: ObservableObject {
 
     private func download(_ cycle: String) async -> Bool {
         do {
+            try NetGate.check(.tpp)
             status = "Downloading FAA chart index (cycle \(cycle))…"
             var req = URLRequest(url: TPPCycle.metafileURL(cycle))
             req.timeoutInterval = 180
