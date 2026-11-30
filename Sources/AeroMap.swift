@@ -50,6 +50,14 @@ enum AeroColor {
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
     static let route = UIColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1)
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
+    static let classB = UIColor(red: 0.50, green: 0.30, blue: 1.00, alpha: 1)    // purple-blue, solid
+    static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
+    static let classD = UIColor(red: 1.00, green: 0.88, blue: 0.20, alpha: 1)    // yellow, dashed
+    static let classE = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 0.8)  // magenta, dotted
+
+    static func airspace(_ cls: String) -> UIColor {
+        switch cls { case "B": return classB; case "C": return classC; case "D": return classD; default: return classE }
+    }
 }
 
 // MARK: - Symbols
@@ -274,6 +282,38 @@ final class AeroPointView: MKAnnotationView {
     }
 }
 
+/// Ceiling over floor in hundreds of feet ("180 / 70", "40 / SFC"), drawn inside the airspace.
+final class AirspaceLabelAnnotation: NSObject, MKAnnotation {
+    let key: String
+    let space: ClassAirspace
+    let coordinate: CLLocationCoordinate2D
+    init(key: String, space: ClassAirspace, coordinate: CLLocationCoordinate2D) {
+        self.key = key; self.space = space; self.coordinate = coordinate
+    }
+
+    static func hundreds(_ v: String) -> String {
+        if let n = Int(v.filter(\.isNumber)), !v.uppercased().contains("SFC") { return "\(n / 100)" }
+        return v.uppercased().contains("SFC") ? "SFC" : v
+    }
+
+    static func image(_ s: ClassAirspace) -> UIImage {
+        let top = hundreds(s.upper), bottom = hundreds(s.lower)
+        let color = AeroColor.airspace(s.cls)
+        return AeroSymbol.image("lbl-\(s.cls)-\(top)-\(bottom)", size: 40) { g, r in
+            let font = UIFont.systemFont(ofSize: 13, weight: .heavy)
+            g.setShadow(offset: .zero, blur: 2, color: UIColor.black.cgColor)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            let t = NSAttributedString(string: top, attributes: attrs), b = NSAttributedString(string: bottom, attributes: attrs)
+            let ts = t.size(), bs = b.size()
+            t.draw(at: CGPoint(x: r.midX - ts.width / 2, y: r.midY - ts.height - 1))
+            b.draw(at: CGPoint(x: r.midX - bs.width / 2, y: r.midY + 1))
+            let w = max(ts.width, bs.width) + 4
+            let line = UIBezierPath(rect: CGRect(x: r.midX - w / 2, y: r.midY - 0.8, width: w, height: 1.6))
+            color.setFill(); line.fill()
+        }
+    }
+}
+
 final class RoutePolyline: MKGeodesicPolyline {}
 final class RubberBandLine: MKPolyline {}
 final class ArtccLine: MKPolyline { var boundary: ArtccBoundary? }
@@ -303,12 +343,13 @@ extension AeroColor {
         }
         if let p = overlay as? AirspacePolygon, let s = p.space {
             let v = MKPolygonRenderer(polygon: p)
-            v.strokeColor = AeroColor.magenta
+            let color = AeroColor.airspace(s.cls)
+            v.strokeColor = color
             switch s.cls {
-            case "B": v.lineWidth = 2.5; v.fillColor = AeroColor.magenta.withAlphaComponent(0.06)
-            case "C": v.lineWidth = 2; v.fillColor = AeroColor.magenta.withAlphaComponent(0.05)
-            case "D": v.lineWidth = 1.6; v.lineDashPattern = [6, 4]
-            default: v.lineWidth = 1.2; v.lineDashPattern = [3, 4]; v.strokeColor = AeroColor.magenta.withAlphaComponent(0.6)
+            case "B": v.lineWidth = 3.5; v.fillColor = color.withAlphaComponent(0.05)
+            case "C": v.lineWidth = 3; v.fillColor = color.withAlphaComponent(0.04)
+            case "D": v.lineWidth = 2; v.lineDashPattern = [7, 5]
+            default: v.lineWidth = 1.5; v.lineDashPattern = [2, 4]
             }
             return v
         }
@@ -322,9 +363,11 @@ extension AeroColor {
 final class AeroLayerManager {
     private var points: [String: AeroPointAnnotation] = [:]
     private var overlays: [String: MKOverlay] = [:]
+    private var labelAnns: [String: AirspaceLabelAnnotation] = [:]
 
     func clear(_ map: MKMapView) {
         map.removeAnnotations(Array(points.values)); points = [:]
+        map.removeAnnotations(Array(labelAnns.values)); labelAnns = [:]
         map.removeOverlays(Array(overlays.values)); overlays = [:]
     }
 
@@ -392,8 +435,9 @@ final class AeroLayerManager {
         }
         if !add.isEmpty { map.addAnnotations(add) }
 
-        // Shapes
+        // Shapes (labels are collected here and synced after)
         var wantO: [String: () -> MKOverlay] = [:]
+        var labels: [String: () -> AirspaceLabelAnnotation] = [:]
         let view = MKMapRect(origin: MKMapPoint(.init(latitude: maxLat, longitude: minLon)),
                              size: MKMapSize(width: MKMapPoint(.init(latitude: maxLat, longitude: maxLon)).x - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).x,
                                              height: MKMapPoint(.init(latitude: minLat, longitude: minLon)).y - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).y))
@@ -407,6 +451,11 @@ final class AeroLayerManager {
                 default: on = s.classE && span < 3
                 }
                 guard on else { continue }
+                let labelSpan: Double = a.cls == "B" || a.cls == "C" ? 2.5 : 1.2
+                if span < labelSpan, let c = store.labelPoint(a), inBox(c) {
+                    let k = "l|\(a.index)"
+                    labels[k] = { AirspaceLabelAnnotation(key: k, space: a, coordinate: c) }
+                }
                 for (ri, ring) in a.rings.enumerated() {
                     let k = "s|\(a.index)|\(ri)"
                     wantO[k] = {
@@ -433,6 +482,15 @@ final class AeroLayerManager {
             map.removeOverlays(Array(staleO.values))
             for k in staleO.keys { overlays[k] = nil }
         }
+        let staleL = labelAnns.filter { labels[$0.key] == nil }
+        if !staleL.isEmpty {
+            map.removeAnnotations(Array(staleL.values))
+            for k in staleL.keys { labelAnns[k] = nil }
+        }
+        var addL: [AirspaceLabelAnnotation] = []
+        for (k, make) in labels where labelAnns[k] == nil { let a = make(); labelAnns[k] = a; addL.append(a) }
+        if !addL.isEmpty { map.addAnnotations(addL) }
+
         let below = map.overlays.first { $0 is RoutePolyline }
         for (k, make) in wantO where overlays[k] == nil {
             let o = make()
@@ -442,6 +500,16 @@ final class AeroLayerManager {
     }
 
     static func view(for annotation: MKAnnotation, in map: MKMapView) -> MKAnnotationView? {
+        if let l = annotation as? AirspaceLabelAnnotation {
+            let v = map.dequeueReusableAnnotationView(withIdentifier: "aslbl") ?? MKAnnotationView(annotation: l, reuseIdentifier: "aslbl")
+            v.annotation = l
+            v.image = AirspaceLabelAnnotation.image(l.space)
+            v.canShowCallout = false
+            v.isEnabled = false          // taps go through to the map
+            v.displayPriority = l.space.cls == "B" || l.space.cls == "C" ? MKFeatureDisplayPriority(rawValue: 450) : MKFeatureDisplayPriority(rawValue: 350)
+            v.collisionMode = .rectangle
+            return v
+        }
         if let v = annotation as? RouteVertexAnnotation {
             let view = map.dequeueReusableAnnotationView(withIdentifier: "vertex") as? AeroPointView
                 ?? AeroPointView(annotation: v, reuseIdentifier: "vertex")
@@ -672,7 +740,7 @@ struct AirspaceAtPointView: View {
                 ForEach(spaces) { s in
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(s.title).font(.headline).foregroundStyle(Color(uiColor: AeroColor.magenta))
+                            Text(s.title).font(.headline).foregroundStyle(Color(uiColor: AeroColor.airspace(s.cls)))
                             Spacer()
                             Text("\(s.lower) – \(s.upper)").font(.headline.monospacedDigit())
                         }

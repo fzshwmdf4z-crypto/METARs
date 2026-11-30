@@ -282,6 +282,7 @@ final class AeroStore: ObservableObject {
             return r
         }.value
         navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls
+        labelCache = [:]
         var ng = PointGrid<Navaid>(), fg = PointGrid<Fix>()
         var nb: [String: [Navaid]] = [:], fb: [String: [Fix]] = [:]
         for n in d.nav { ng.insert(n, lat: n.lat, lon: n.lon); nb[n.ident, default: []].append(n) }
@@ -345,6 +346,47 @@ final class AeroStore: ObservableObject {
         let list = navGrid.query(minLat: c.latitude - 2, maxLat: c.latitude + 2, minLon: c.longitude - 2, maxLon: c.longitude + 2)
             .filter { $0.magVar != nil }
         return nearest(list, to: c) { $0.coordinate }?.magVar
+    }
+
+    // MARK: airspace label placement
+
+    private var labelCache: [Int: CLLocationCoordinate2D?] = [:]
+
+    /// A point well inside the outer ring (rough pole of inaccessibility on a 14×14 grid), so labels
+    /// land inside shelves and odd shapes instead of at a centroid that may be outside.
+    func labelPoint(_ a: ClassAirspace) -> CLLocationCoordinate2D? {
+        if let c = labelCache[a.index] { return c }
+        guard let ring = a.rings.first, ring.count > 2 else { labelCache[a.index] = .some(nil); return nil }
+        let minLat = ring.map(\.latitude).min()!, maxLat = ring.map(\.latitude).max()!
+        let minLon = ring.map(\.longitude).min()!, maxLon = ring.map(\.longitude).max()!
+        let k = cos((minLat + maxLat) / 2 * .pi / 180)
+        func edgeDist(_ p: CLLocationCoordinate2D) -> Double {
+            var best = Double.infinity
+            var j = ring.count - 1
+            for i in 0..<ring.count {
+                let ax = ring[j].longitude * k, ay = ring[j].latitude, bx = ring[i].longitude * k, by = ring[i].latitude
+                let px = p.longitude * k, py = p.latitude
+                let dx = bx - ax, dy = by - ay
+                let l2 = dx * dx + dy * dy
+                let t = l2 > 0 ? max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0
+                best = min(best, hypot(px - (ax + t * dx), py - (ay + t * dy)))
+                j = i
+            }
+            return best
+        }
+        var best: (CLLocationCoordinate2D, Double)?
+        let n = 14
+        for i in 1..<n {
+            for j in 1..<n {
+                let p = CLLocationCoordinate2D(latitude: minLat + (maxLat - minLat) * Double(i) / Double(n),
+                                               longitude: minLon + (maxLon - minLon) * Double(j) / Double(n))
+                guard Self.inside(p, ring), !a.rings.dropFirst().contains(where: { Self.inside(p, $0) }) else { continue }
+                let d = edgeDist(p)
+                if d > (best?.1 ?? -1) { best = (p, d) }
+            }
+        }
+        labelCache[a.index] = .some(best?.0)
+        return best?.0
     }
 
     // MARK: airspace at a point
