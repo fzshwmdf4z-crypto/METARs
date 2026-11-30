@@ -370,7 +370,12 @@ final class TerrainOverlay: MKTileOverlay {
             let ty = (Double(p.y) + (Double(py) + 0.5) / Double(n)) / scale
             return atan(sinh(.pi * (1 - 2 * ty))) * 180 / .pi
         }
-        let lons = (-1...n).map { px in (Double(p.x) + (Double(px) + 0.5) / Double(n)) / scale * 360 - 180 }
+        let x0 = Double(p.x), nd = Double(n)
+        let lons: [Double] = (-1...n).map { (px: Int) -> Double in
+            let frac: Double = (Double(px) + 0.5) / nd
+            let t: Double = (x0 + frac) / scale
+            return t * 360.0 - 180.0
+        }
         var e = [Double](repeating: .nan, count: (n + 2) * (n + 2))
         var any = false
         var lastKey = Int.min
