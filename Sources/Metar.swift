@@ -26,6 +26,8 @@ struct Cloud: Decodable {
 struct Metar: Decodable, Identifiable {
     let icaoId: String
     let name: String?
+    let lat: Double?
+    let lon: Double?
     let rawOb: String?
     let obsTime: Flex?
     let temp: Flex?
@@ -91,11 +93,18 @@ struct Metar: Decodable, Identifiable {
 
 enum MetarService {
     static func fetch(_ ids: [String]) async throws -> [Metar] {
+        try await fetch(query: [URLQueryItem(name: "ids", value: ids.joined(separator: ","))])
+    }
+
+    /// Reports inside a lat/lon box (for "nearest METAR" when a field has none).
+    static func fetch(near c: (lat: Double, lon: Double), radiusDeg: Double = 0.8) async throws -> [Metar] {
+        let b = String(format: "%.3f,%.3f,%.3f,%.3f", c.lat - radiusDeg, c.lon - radiusDeg * 1.3, c.lat + radiusDeg, c.lon + radiusDeg * 1.3)
+        return try await fetch(query: [URLQueryItem(name: "bbox", value: b)])
+    }
+
+    static func fetch(query: [URLQueryItem]) async throws -> [Metar] {
         var comps = URLComponents(string: "https://aviationweather.gov/api/data/metar")!
-        comps.queryItems = [
-            URLQueryItem(name: "ids", value: ids.joined(separator: ",")),
-            URLQueryItem(name: "format", value: "json")
-        ]
+        comps.queryItems = query + [URLQueryItem(name: "format", value: "json")]
         var req = URLRequest(url: comps.url!)
         req.setValue("METARs-iOS/1.0", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 20

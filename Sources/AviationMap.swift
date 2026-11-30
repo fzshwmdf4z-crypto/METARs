@@ -1058,7 +1058,7 @@ struct MapScreen: View {
                         Color.black.opacity(0.001)
                             .contentShape(Rectangle())
                             .onTapGesture { radial = nil }
-                        RadialMenu(target: t) { act in handleRadial(act, t) }
+                        RadialMenu(target: t, onAction: { act in handleRadial(act, t) }, onSwitch: { radial = $0 })
                             .position(x: min(max(t.point.x, 116), geo.size.width - 116),
                                       y: min(max(t.point.y, 116), geo.size.height - 116))
                     }
@@ -1072,7 +1072,7 @@ struct MapScreen: View {
                 Group {
                     switch s {
                     case .info(let t): AeroInfoView(target: t)
-                    case .airspace(let t): AirspaceAtPointView(coordinate: t.coordinate, title: t.isBarePoint ? "Point" : t.entry.id)
+                    case .airspace(let t): AirspaceAtPointView(coordinate: t.coordinate, title: t.isBarePoint ? "Point" : t.entry.id, airportEntry: t.entry.isAirport && !t.isBarePoint ? t.entry : nil)
                     case .weather(let t): StationWxView(entry: t.entry)
                     case .editRoute: RouteEditorView()
                     }

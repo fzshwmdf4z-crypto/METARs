@@ -20,6 +20,10 @@ final class AeroLayerSettings: ObservableObject {
     @Published var classC = b("aeroClassC", true) { didSet { save("aeroClassC", classC) } }
     @Published var classD = b("aeroClassD", true) { didSet { save("aeroClassD", classD) } }
     @Published var classE = b("aeroClassE", false) { didSet { save("aeroClassE", classE) } }
+    @Published var classE5 = b("aeroClassE5", false) { didSet { save("aeroClassE5", classE5) } }
+    @Published var restricted = b("aeroRestricted", true) { didSet { save("aeroRestricted", restricted) } }
+    @Published var moa = b("aeroMOA", true) { didSet { save("aeroMOA", moa) } }
+    @Published var warning = b("aeroWarning", true) { didSet { save("aeroWarning", warning) } }
     @Published var onCharts = b("aeroOnCharts", false) { didSet { save("aeroOnCharts", onCharts) } }
     @Published private(set) var version = 0
 
@@ -37,6 +41,7 @@ final class AeroLayerSettings: ObservableObject {
         if fixes { s.append("FIX") }
         if classB || classC || classD || classE { s.append("B/C/D") }
         if artcc { s.append("ARTCC") }
+        if restricted || moa || warning { s.append("SUA") }
         return s.isEmpty ? "Off" : s.joined(separator: " ")
     }
 }
@@ -54,6 +59,16 @@ enum AeroColor {
     static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
     static let classD = UIColor(red: 1.00, green: 0.88, blue: 0.20, alpha: 1)    // yellow, dashed
     static let classE = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 0.8)  // magenta, dotted
+
+    static func special(_ type: String) -> UIColor {
+        switch type {
+        case "P", "D": return UIColor(red: 1.0, green: 0.15, blue: 0.15, alpha: 1)
+        case "R": return UIColor(red: 1.0, green: 0.40, blue: 0.20, alpha: 1)
+        case "W": return UIColor(red: 1.0, green: 0.62, blue: 0.10, alpha: 1)
+        case "A": return UIColor(red: 1.0, green: 0.85, blue: 0.25, alpha: 1)
+        default: return UIColor(red: 0.72, green: 0.45, blue: 1.0, alpha: 1)    // MOA
+        }
+    }
 
     static func airspace(_ cls: String) -> UIColor {
         switch cls { case "B": return classB; case "C": return classC; case "D": return classD; default: return classE }
@@ -141,8 +156,8 @@ enum AeroSymbol {
                 s.draw(at: CGPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2))
             }
         }
-        let hdg = e.runwayHeading.map { (($0 + 5) / 10 * 10) % 180 }
-        return image("apt-\(towered)-\(hdg ?? -1)", size: 24) { g, r in
+        let hdgs = (e.runwayHeadings ?? []).prefix(4).map { (($0 + 5) / 10 * 10) % 180 }
+        return image("apt-\(towered)-\(hdgs.map(String.init).joined(separator: ","))", size: 24) { g, r in
             let c = CGPoint(x: r.midX, y: r.midY)
             // Badge: circle plus four square lugs on the diagonals.
             let badge = UIBezierPath(arcCenter: c, radius: 7.5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
@@ -156,12 +171,24 @@ enum AeroSymbol {
             g.setShadow(offset: .zero, blur: 1.5, color: UIColor.black.withAlphaComponent(0.8).cgColor)
             color.setFill(); badge.fill()
             g.setShadow(offset: .zero, blur: 0, color: nil)
-            // Runway bar along the longest runway (true heading; north-up map).
-            let bar = UIBezierPath(roundedRect: CGRect(x: -1.6, y: -6.5, width: 3.2, height: 13), cornerRadius: 1)
-            bar.apply(CGAffineTransform(rotationAngle: CGFloat(hdg ?? 0) * .pi / 180))
-            bar.apply(CGAffineTransform(translationX: c.x, y: c.y))
-            if hdg != nil { UIColor.white.setFill(); bar.fill() }
-            else { UIColor.white.setFill(); UIBezierPath(ovalIn: CGRect(x: c.x - 2.5, y: c.y - 2.5, width: 5, height: 5)).fill() }
+            // One white bar per runway (up to 4, true headings, north-up). Parallel runways sit side by side.
+            UIColor.white.setFill()
+            if hdgs.isEmpty {
+                UIBezierPath(ovalIn: CGRect(x: c.x - 2.5, y: c.y - 2.5, width: 5, height: 5)).fill()
+            }
+            var groups: [Int: Int] = [:]
+            for h in hdgs { groups[h, default: 0] += 1 }
+            let thin = hdgs.count > 2
+            for (h, n) in groups {
+                let w: CGFloat = thin || n > 1 ? 2.2 : 3.0
+                for k in 0..<n {
+                    let off = (CGFloat(k) - CGFloat(n - 1) / 2) * 3.4
+                    let bar = UIBezierPath(roundedRect: CGRect(x: off - w / 2, y: -6.5, width: w, height: 13), cornerRadius: 0.8)
+                    bar.apply(CGAffineTransform(rotationAngle: CGFloat(h) * .pi / 180))
+                    bar.apply(CGAffineTransform(translationX: c.x, y: c.y))
+                    bar.fill()
+                }
+            }
         }
     }
 
@@ -357,6 +384,33 @@ final class FocusAnnotation: NSObject, MKAnnotation {
     init(entry: NASRIndexEntry) { self.entry = entry; coordinate = entry.coordinate ?? .init() }
 }
 
+final class SpecialPolygon: MKPolygon { var space: SpecialAirspace? }
+
+/// Name and altitudes of a prohibited/restricted/warning/alert area or MOA.
+final class SpecialLabelAnnotation: NSObject, MKAnnotation {
+    let key: String
+    let space: SpecialAirspace
+    let coordinate: CLLocationCoordinate2D
+    init(key: String, space: SpecialAirspace, coordinate: CLLocationCoordinate2D) {
+        self.key = key; self.space = space; self.coordinate = coordinate
+    }
+    static func image(_ s: SpecialAirspace) -> UIImage {
+        let color = AeroColor.special(s.type)
+        let name = s.name.replacingOccurrences(of: " MOA", with: "")
+        let alt = "\(AirspaceLabelAnnotation.hundreds(s.upper))/\(AirspaceLabelAnnotation.hundreds(s.lower))"
+        let font = UIFont.systemFont(ofSize: 10, weight: .heavy)
+        let w = max((name as NSString).size(withAttributes: [.font: font]).width,
+                    (alt as NSString).size(withAttributes: [.font: font]).width) + 8
+        return AeroSymbol.image("sua-\(s.type)-\(name)-\(alt)", size: max(w, 30)) { g, r in
+            g.setShadow(offset: .zero, blur: 2, color: UIColor.black.cgColor)
+            let a: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            let t = NSAttributedString(string: name, attributes: a), b = NSAttributedString(string: alt, attributes: a)
+            t.draw(at: CGPoint(x: r.midX - t.size().width / 2, y: r.midY - t.size().height))
+            b.draw(at: CGPoint(x: r.midX - b.size().width / 2, y: r.midY))
+        }
+    }
+}
+
 final class RoutePolyline: MKGeodesicPolyline {}
 final class RubberBandLine: MKPolyline {}
 final class ArtccLine: MKPolyline { var boundary: ArtccBoundary? }
@@ -368,11 +422,20 @@ extension AeroColor {
         let s = AeroSymbol.scale
         var w: CGFloat = 1.5, dash: [CGFloat]? = nil
         if overlay is ArtccLine { w = 2.5; dash = [14, 4, 2, 4] }
+        else if let p = overlay as? SpecialPolygon, let sp = p.space {
+            switch sp.type {
+            case "P", "R", "D": w = 2
+            case "MOA": w = 1.8; dash = [10, 5]
+            default: w = 1.8; dash = [4, 4]
+            }
+        }
         else if let p = overlay as? AirspacePolygon, let sp = p.space {
             switch sp.cls {
             case "B", "C": w = 2.5
             case "D": w = 2; dash = [7, 5]
-            default: w = 1.5; dash = [2, 4]
+            default:
+                w = sp.isE5 ? 1.2 : 1.5
+                dash = sp.isE5 ? [1, 5] : [2, 4]
             }
         }
         v.lineWidth = w * s
@@ -399,6 +462,14 @@ extension AeroColor {
             styleWidth(v, overlay: a)
             return v
         }
+        if let p = overlay as? SpecialPolygon, let s = p.space {
+            let v = MKPolygonRenderer(polygon: p)
+            let color = AeroColor.special(s.type)
+            v.strokeColor = color
+            v.fillColor = color.withAlphaComponent(s.type == "P" ? 0.14 : s.type == "R" ? 0.09 : 0.05)
+            styleWidth(v, overlay: p)
+            return v
+        }
         if let p = overlay as? AirspacePolygon, let s = p.space {
             let v = MKPolygonRenderer(polygon: p)
             let color = AeroColor.airspace(s.cls)
@@ -422,10 +493,12 @@ final class AeroLayerManager {
     private var points: [String: AeroPointAnnotation] = [:]
     private var overlays: [String: MKOverlay] = [:]
     private var labelAnns: [String: AirspaceLabelAnnotation] = [:]
+    private var suaAnns: [String: SpecialLabelAnnotation] = [:]
 
     func clear(_ map: MKMapView) {
         map.removeAnnotations(Array(points.values)); points = [:]
         map.removeAnnotations(Array(labelAnns.values)); labelAnns = [:]
+        map.removeAnnotations(Array(suaAnns.values)); suaAnns = [:]
         map.removeOverlays(Array(overlays.values)); overlays = [:]
     }
 
@@ -439,7 +512,7 @@ final class AeroLayerManager {
         for a in map.annotations {
             if let v = map.view(for: a) { Self.apply(v, a) }
         }
-        for o in map.overlays where o is AirspacePolygon || o is ArtccLine {
+        for o in map.overlays where o is AirspacePolygon || o is ArtccLine || o is SpecialPolygon {
             if let r = map.renderer(for: o) as? MKOverlayPathRenderer {
                 AeroColor.styleWidth(r, overlay: o)
                 r.setNeedsDisplay()
@@ -460,6 +533,7 @@ final class AeroLayerManager {
 
         // Points
         var want: [String: () -> AeroPointAnnotation] = [:]
+        var airportSpots: [CLLocationCoordinate2D] = []
         if s.airports, span < 5 {
             let showPrivate = s.privateAirports && span < 1.2
             let list = store.airports(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
@@ -474,11 +548,17 @@ final class AeroLayerManager {
             for e in list {
                 let k = "a|\(e.id)"
                 want[k] = { AeroPointAnnotation(key: k, kind: .airport(e), coordinate: e.coordinate!) }
+                if e.use == "PU", let c = e.coordinate { airportSpots.append(c) }
             }
+        }
+        // Airports win over on-field navaids (ALB, BOS…): the navaid is reachable from the airport's menu.
+        if let f = AppState.shared.focus?.coordinate { airportSpots.append(f) }
+        func onField(_ c: CLLocationCoordinate2D) -> Bool {
+            airportSpots.contains { abs($0.latitude - c.latitude) < 0.016 && abs($0.longitude - c.longitude) < 0.016 / max(cos(c.latitude * .pi / 180), 0.3) }
         }
         if s.navaids, span < 10 {
             for n in store.navGrid.query(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon).prefix(250)
-            where inBox(n.coordinate) && !routeIDs.contains(n.ident) {
+            where inBox(n.coordinate) && !routeIDs.contains(n.ident) && !onField(n.coordinate) {
                 want[n.id] = { AeroPointAnnotation(key: n.id, kind: .navaid(n), coordinate: n.coordinate) }
             }
         }
@@ -515,6 +595,7 @@ final class AeroLayerManager {
         // Shapes (labels are collected here and synced after)
         var wantO: [String: () -> MKOverlay] = [:]
         var labels: [String: () -> AirspaceLabelAnnotation] = [:]
+        var suaLabels: [String: () -> SpecialLabelAnnotation] = [:]
         let view = MKMapRect(origin: MKMapPoint(.init(latitude: maxLat, longitude: minLon)),
                              size: MKMapSize(width: MKMapPoint(.init(latitude: maxLat, longitude: maxLon)).x - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).x,
                                              height: MKMapPoint(.init(latitude: minLat, longitude: minLon)).y - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).y))
@@ -525,13 +606,15 @@ final class AeroLayerManager {
                 case "B": on = s.classB
                 case "C": on = s.classC
                 case "D": on = s.classD && span < 6
-                default: on = s.classE && span < 3
+                default: on = a.isE5 ? (s.classE5 && span < 2.5) : (s.classE && span < 3)
                 }
                 guard on else { continue }
-                let labelSpan: Double = a.cls == "B" || a.cls == "C" ? 2.5 : 1.2
-                if span < labelSpan, let c = store.labelPoint(a), inBox(c) {
-                    let k = "l|\(a.index)"
-                    labels[k] = { AirspaceLabelAnnotation(key: k, space: a, coordinate: c) }
+                let labelSpan: Double = a.cls == "B" || a.cls == "C" ? 2.5 : a.cls == "D" ? 2 : 0
+                if span < labelSpan {
+                    for (li, c) in store.labelPoints(a).enumerated() where inBox(c) {
+                        let k = "l|\(a.index)|\(li)"
+                        labels[k] = { AirspaceLabelAnnotation(key: k, space: a, coordinate: c) }
+                    }
                 }
                 for (ri, ring) in a.rings.enumerated() {
                     let k = "s|\(a.index)|\(ri)"
@@ -539,6 +622,31 @@ final class AeroLayerManager {
                         let p = AirspacePolygon(coordinates: ring, count: ring.count)
                         p.space = a
                         return p
+                    }
+                }
+            }
+        }
+        if span < 14 {
+            for a in store.special where a.bbox.intersects(view) {
+                let on: Bool
+                switch a.type {
+                case "P", "R", "D": on = s.restricted
+                case "MOA": on = s.moa
+                default: on = s.warning
+                }
+                guard on else { continue }
+                for (ri, ring) in a.rings.enumerated() {
+                    let k = "u|\(a.index)|\(ri)"
+                    wantO[k] = {
+                        let p = SpecialPolygon(coordinates: ring, count: ring.count)
+                        p.space = a
+                        return p
+                    }
+                }
+                if span < 3 {
+                    for (li, c) in store.labelPoints(a).enumerated() where inBox(c) {
+                        let k = "ul|\(a.index)|\(li)"
+                        suaLabels[k] = { SpecialLabelAnnotation(key: k, space: a, coordinate: c) }
                     }
                 }
             }
@@ -567,6 +675,14 @@ final class AeroLayerManager {
         var addL: [AirspaceLabelAnnotation] = []
         for (k, make) in labels where labelAnns[k] == nil { let a = make(); labelAnns[k] = a; addL.append(a) }
         if !addL.isEmpty { map.addAnnotations(addL) }
+        let staleS = suaAnns.filter { suaLabels[$0.key] == nil }
+        if !staleS.isEmpty {
+            map.removeAnnotations(Array(staleS.values))
+            for k in staleS.keys { suaAnns[k] = nil }
+        }
+        var addS: [SpecialLabelAnnotation] = []
+        for (k, make) in suaLabels where suaAnns[k] == nil { let a = make(); suaAnns[k] = a; addS.append(a) }
+        if !addS.isEmpty { map.addAnnotations(addS) }
 
         let below = map.overlays.first { $0 is RoutePolyline }
         for (k, make) in wantO where overlays[k] == nil {
@@ -579,7 +695,7 @@ final class AeroLayerManager {
     static func view(for annotation: MKAnnotation, in map: MKMapView) -> MKAnnotationView? {
         let id: String
         switch annotation {
-        case is AirspaceLabelAnnotation: id = "aslbl"
+        case is AirspaceLabelAnnotation, is SpecialLabelAnnotation: id = "aslbl"
         case is RouteVertexAnnotation: id = "vertex"
         case is AeroPointAnnotation, is FocusAnnotation: id = "aero"
         case let w as WxAnnotation where w.item.kind == .metar: id = "metardot"
@@ -600,8 +716,18 @@ final class AeroLayerManager {
             v.image = AirspaceLabelAnnotation.image(l.space)
             v.canShowCallout = false
             v.isEnabled = false          // taps go through to the map
-            v.displayPriority = l.space.cls == "B" || l.space.cls == "C" ? MKFeatureDisplayPriority(rawValue: 450) : MKFeatureDisplayPriority(rawValue: 350)
+            v.displayPriority = .required        // every section keeps its floor/ceiling
+            v.collisionMode = .none
+            v.centerOffset = .zero
+            return
+        }
+        if let l = annotation as? SpecialLabelAnnotation {
+            v.image = SpecialLabelAnnotation.image(l.space)
+            v.canShowCallout = false
+            v.isEnabled = false
+            v.displayPriority = MKFeatureDisplayPriority(rawValue: 400)
             v.collisionMode = .rectangle
+            v.centerOffset = .zero
             return
         }
         if let w = annotation as? WxAnnotation, w.item.kind == .metar {
@@ -630,9 +756,11 @@ final class AeroLayerManager {
         guard let a = annotation as? AeroPointAnnotation else { return }
         switch a.kind {
         case .airport(let e):
-            view.configure(image: AeroSymbol.airport(e), text: a.label, priority: e.isTowered ? .defaultHigh : (e.use == "PU" ? MKFeatureDisplayPriority(rawValue: 600) : .defaultLow))
+            view.configure(image: AeroSymbol.airport(e), text: a.label, priority: e.isTowered ? MKFeatureDisplayPriority(rawValue: 900) : (e.use == "PU" ? MKFeatureDisplayPriority(rawValue: 700) : .defaultLow))
+            view.zPriority = MKAnnotationViewZPriority(rawValue: 600)
         case .navaid(let n):
-            view.configure(image: AeroSymbol.navaid(n), text: n.ident, priority: .defaultHigh, color: n.isNDB ? AeroColor.ndb : AeroColor.cyan)
+            view.configure(image: AeroSymbol.navaid(n), text: n.ident, priority: MKFeatureDisplayPriority(rawValue: 650), color: n.isNDB ? AeroColor.ndb : AeroColor.cyan)
+            view.zPriority = MKAnnotationViewZPriority(rawValue: 400)
         case .fix(let f):
             view.configure(image: AeroSymbol.fix(f), text: f.ident, priority: MKFeatureDisplayPriority(rawValue: f.flags & 16 != 0 ? 500 : 300),
                            color: f.isVFR ? AeroColor.magenta : .white)
@@ -680,6 +808,7 @@ enum RadialAction { case direct, info, airspace, weather, route, waypoint }
 struct RadialMenu: View {
     let target: AeroTarget
     let onAction: (RadialAction) -> Void
+    var onSwitch: (AeroTarget) -> Void = { _ in }
     @ObservedObject private var tracker = LocationTracker.shared
     @State private var category: String?
 
@@ -712,6 +841,30 @@ struct RadialMenu: View {
                  start: 220, end: 260, tint: Color(uiColor: AeroColor.magenta)),
             Item(action: .waypoint, icon: "flag", label: nil, enabled: target.entry.site != "USR", start: 260, end: 298)
         ]
+    }
+
+    private var nearby: [AeroTarget] {
+        let c = target.coordinate, store = AeroStore.shared
+        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        func close(_ p: CLLocationCoordinate2D) -> Bool { here.distance(from: CLLocation(latitude: p.latitude, longitude: p.longitude)) < 2800 }
+        var out: [AeroTarget] = []
+        for n in store.navGrid.query(minLat: c.latitude - 0.05, maxLat: c.latitude + 0.05, minLon: c.longitude - 0.07, maxLon: c.longitude + 0.07)
+        where close(n.coordinate) && n.id != target.navaid?.id {
+            out.append(AeroTarget(entry: .navaid(n), navaid: n, fix: nil, point: target.point, routeIndex: nil))
+        }
+        if !target.entry.isAirport || target.navaid != nil || target.isBarePoint {
+            for e in store.airports(minLat: c.latitude - 0.05, maxLat: c.latitude + 0.05, minLon: c.longitude - 0.07, maxLon: c.longitude + 0.07)
+            where e.use == "PU" && e.coordinate.map(close) == true && e.id != target.entry.id {
+                out.append(AeroTarget(entry: e, navaid: nil, fix: nil, point: target.point, routeIndex: nil))
+            }
+        }
+        return Array(out.prefix(3))
+    }
+
+    static func symbol(for t: AeroTarget) -> UIImage? {
+        if let n = t.navaid { return AeroSymbol.navaid(n) }
+        if t.entry.isAirport { return AeroSymbol.airport(t.entry) }
+        return nil
     }
 
     private var symbol: UIImage? {
@@ -774,6 +927,26 @@ struct RadialMenu: View {
                 }
             }
             .frame(width: inner * 2 - 4, height: inner * 2 - 4)
+
+            // Other things at the same spot (e.g. the VORTAC on an airport): tap to switch the menu.
+            if !nearby.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(nearby) { t in
+                        Button { onSwitch(t) } label: {
+                            HStack(spacing: 4) {
+                                if let img = Self.symbol(for: t) { Image(uiImage: img).resizable().scaledToFit().frame(width: 16, height: 16) }
+                                Text(t.navaid.map { "\($0.ident) \($0.type)" } ?? t.entry.id).font(.caption.weight(.bold))
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Color.black.opacity(0.85), in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.4)))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .offset(y: outer + 18)
+            }
         }
         .frame(width: outer * 2, height: outer * 2)
         .task(id: target.id) { await loadCategory() }
@@ -830,48 +1003,137 @@ extension UIColor { var swiftUI: Color { Color(uiColor: self) } }
 struct AirspaceAtPointView: View {
     let coordinate: CLLocationCoordinate2D
     let title: String
+    var airportEntry: NASRIndexEntry? = nil
     @ObservedObject private var tfr = TFRStore.shared
+    @State private var airport: NASRAirport?
+
+    private func size(_ s: String) -> Int { Int(s.filter(\.isNumber)) ?? 0 }
 
     var body: some View {
         let spaces = AeroStore.shared.airspaces(at: coordinate)
+        let suas = AeroStore.shared.specials(at: coordinate)
         let centers = AeroStore.shared.centers(at: coordinate)
-        let tfrs = tfr.tfrs.filter { t in t.polygons.contains { AeroStore.inside(coordinate, $0) } }
+        let tfrs = tfr.tfrs.filter { t in AeroStore.inside(coordinate, rings: t.polygons) }
+        let surface = spaces.filter { $0.lower == "SFC" && !$0.isE5 }.sorted { $0.cls < $1.cls }.first
+        let e5 = spaces.filter(\.isE5).sorted { size($0.lower) < size($1.lower) }.first
         List {
             Section {
-                if spaces.isEmpty {
-                    Text("Class E or G (no B, C or D airspace here)").foregroundStyle(.secondary)
+                HStack {
+                    Text("At the surface")
+                    Spacer()
+                    Text(surface.map { $0.title + " (to \($0.upper))" } ?? "Class G")
+                        .bold().foregroundStyle(surface.map { Color(uiColor: AeroColor.airspace($0.cls)) } ?? .primary)
                 }
-                ForEach(spaces) { s in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(s.title).font(.headline).foregroundStyle(Color(uiColor: AeroColor.airspace(s.cls)))
-                            Spacer()
-                            Text("\(s.lower) – \(s.upper)").font(.headline.monospacedDigit())
-                        }
-                        Text(s.name.capitalized).font(.subheadline)
-                        if let h = s.hours, !h.isEmpty { Text(h).font(.caption).foregroundStyle(.secondary) }
+                if surface == nil || surface?.cls == "E" {
+                    HStack {
+                        Text("Class E begins")
+                        Spacer()
+                        Text(surface?.cls == "E" ? "Surface" : e5.map { $0.lower } ?? "1,200 AGL (no 700-ft area)").bold()
                     }
                 }
-            } header: { Text("Class airspace (floor – ceiling, ft MSL)") }
+                ForEach(spaces.filter { $0.cls != "E" || !$0.isE5 }.filter { $0.id != surface?.id }) { s in
+                    HStack {
+                        Text("Above: \(s.title)").foregroundStyle(Color(uiColor: AeroColor.airspace(s.cls)))
+                        Spacer()
+                        Text("\(s.lower) – \(s.upper)").monospacedDigit()
+                    }
+                }
+            } header: { Text("Airspace here (ft MSL unless AGL)") } footer: {
+                if let s = surface { Text(s.name.capitalized + (s.hours.map { " · \($0)" } ?? "")) }
+            }
+
+            if let apt = airport { atcSections(apt) }
+
+            if !suas.isEmpty {
+                Section("Special use airspace") {
+                    ForEach(suas) { u in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text("\(u.typeName) \(u.name)").font(.headline).foregroundStyle(Color(uiColor: AeroColor.special(u.type)))
+                                Spacer()
+                                Text("\(u.lower) – \(u.upper)").font(.subheadline.monospacedDigit())
+                            }
+                            if let t = u.times, !t.isEmpty { Text("Active: \(t)").font(.caption) }
+                            if let a = u.agency, !a.isEmpty { Text("Controlling agency: \(a.capitalized)").font(.caption).foregroundStyle(.secondary) }
+                            if let r = u.remarks, !r.isEmpty { Text(r).font(.caption2).foregroundStyle(.secondary) }
+                        }
+                    }
+                }
+            }
             if !tfrs.isEmpty {
                 Section("TFRs") {
                     ForEach(tfrs) { t in Text("\(t.id) · \(t.type.capitalized)").font(.subheadline) }
                 }
             }
             Section("ARTCC") {
-                if centers.isEmpty { Text("None found").foregroundStyle(.secondary) }
-                ForEach(centers) { c in
-                    HStack { Text("\(c.ident) – \(c.name.capitalized)"); Spacer(); Text(c.altitude.capitalized + " " + c.type).foregroundStyle(.secondary) }
+                if let a = airport?.artcc { Text(a.capitalized) }
+                ForEach(centers.filter { $0.type == "ARTCC" }) { c in
+                    HStack { Text("\(c.ident) – \(c.name.capitalized)"); Spacer(); Text(c.altitude.capitalized).foregroundStyle(.secondary) }
                 }
             }
             Section {
                 Text(String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)).font(.caption.monospaced())
             } footer: {
-                Text("From the FAA NASR class airspace shapefile and ARTCC boundaries (cycle \(AeroStore.shared.meta?.effective ?? "?")), simplified to within ~5 m. Not for navigation; check the chart.")
+                Text("FAA NASR class airspace (cycle \(AeroStore.shared.meta?.effective ?? "?")), FAA AIS special use airspace, NASR frequencies. Shapes simplified to within ~5–20 m. Not for navigation; check the chart.")
             }
         }
         .navigationTitle("Airspace · \(title)")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if let e = airportEntry { airport = try? await NASRStore.shared.airport(e.id, state: e.state) }
+        }
+    }
+
+    /// VHF only, grouped by job, so the pilot doesn't have to dig.
+    @ViewBuilder private func atcSections(_ apt: NASRAirport) -> some View {
+        let all = (apt.freqs ?? []).filter { f in (Double(f.freq ?? "") ?? 999) < 137 }
+        let pick = { (keys: [String]) in all.filter { f in keys.contains { (f.use ?? "").uppercased().contains($0) } } }
+        let approach = pick(["APCH", "DEP", "CLASS B", "CLASS C", "TRSA"])
+        let tower = pick(["LCL"]), ground = pick(["GND"]), clearance = pick(["CD/", "CLNC", "GCO"])
+        let ctaf = pick(["CTAF", "UNICOM"])
+        Section {
+            if let name = apt.atc?.approach {
+                HStack { Text("Approach / departure"); Spacer(); Text(name.capitalized).bold() }
+            }
+            ForEach(Array(approach.enumerated()), id: \.offset) { _, f in freqRow(f) }
+            if approach.isEmpty && apt.atc?.approach == nil { Text("No approach control listed").foregroundStyle(.secondary) }
+        } header: { Text("Approach control") }
+        if !tower.isEmpty || !ground.isEmpty || !clearance.isEmpty || !ctaf.isEmpty {
+            Section {
+                ForEach(Array((tower + ground + clearance + ctaf).enumerated()), id: \.offset) { _, f in freqRow(f) }
+                if let h = apt.atc?.towerHours { Text("Tower hours: \(h)").font(.caption).foregroundStyle(.secondary) }
+            } header: { Text(apt.tower?.hasPrefix("ATCT") == true ? "Tower" : "Non-towered (CTAF)") }
+        }
+    }
+
+    private func freqRow(_ f: NASRFreq) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(AirspaceAtPointView.useName(f.use ?? "")).font(.subheadline)
+                Spacer()
+                Text(f.freq ?? "").font(.headline.monospacedDigit())
+            }
+            let extra = [f.call.map { "\($0.capitalized)" }, f.sector.map { "Sector \($0)" }, f.rmk].compactMap { $0 }
+            if !extra.isEmpty { Text(extra.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    static func useName(_ u: String) -> String {
+        let s = u.uppercased()
+        if s.contains("APCH") && s.contains("DEP") { return "Approach/Departure" + (s.contains("/S") ? " (secondary)" : "") }
+        if s.contains("APCH") { return "Approach" }
+        if s.contains("DEP") { return "Departure" }
+        if s.contains("CLASS C") { return "Class C" }
+        if s.contains("CLASS B") { return "Class B" }
+        if s.contains("LCL") { return "Tower" }
+        if s.contains("GND") { return "Ground" }
+        if s.contains("CD/") || s.contains("CLNC") { return "Clearance delivery" }
+        if s.contains("GCO") { return "Clearance (GCO)" }
+        if s.contains("CTAF") { return "CTAF" }
+        if s.contains("UNICOM") { return "UNICOM" }
+        if s.contains("ATIS") { return s.contains("D-ATIS") ? "D-ATIS" : "ATIS" }
+        if s.contains("AWOS") || s.contains("ASOS") { return u.components(separatedBy: " ").last ?? u }
+        return u.capitalized
     }
 }
 
@@ -916,34 +1178,123 @@ struct AeroInfoView: View {
 
 struct StationWxView: View {
     let entry: NASRIndexEntry
-    @State private var metars: [Metar] = []
+    @ObservedObject private var datisStore = DATISStore.shared
+    @State private var airport: NASRAirport?
+    @State private var metar: Metar?
+    @State private var nearby: [(Metar, Double, Double)] = []
     @State private var taf: String?
-    @State private var error: String?
+    @State private var datis: [DATISEntry] = []
     @State private var loading = true
+    @State private var error: String?
+
+    private var id: String { NASRStore.metarID(entry) }
 
     var body: some View {
         List {
             if loading { ProgressView() }
-            if let error { Text(error).foregroundStyle(.secondary) }
-            ForEach(metars, id: \.icaoId) { MetarRow(metar: $0) }
+            if let m = metar {
+                Section("METAR · \(m.icaoId)") { MetarRow(metar: m) }
+            } else if !loading {
+                Section {
+                    if nearby.isEmpty { Text(error ?? "No METARs within about 50 NM.").foregroundStyle(.secondary) }
+                    ForEach(Array(nearby.enumerated()), id: \.offset) { _, n in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "%@ · %.0f NM %03.0f°", n.0.icaoId, n.1, n.2)).font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            MetarRow(metar: n.0)
+                        }
+                    }
+                } header: { Text("\(entry.id) has no METAR · nearest reports") }
+            }
+            if !datis.isEmpty {
+                Section("D-ATIS") {
+                    ForEach(datis) { d in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text([d.type?.capitalized, d.code.map { "Info \($0)" }].compactMap { $0 }.joined(separator: " · ")).font(.caption.weight(.bold))
+                            Text(d.datis ?? "").font(.caption.monospaced())
+                        }
+                    }
+                }
+            }
             if let taf, !taf.isEmpty {
                 Section("TAF") { Text(taf).font(.caption.monospaced()) }
             }
+            if let apt = airport { radioSection(apt) }
         }
-        .navigationTitle("Weather · \(NASRStore.metarID(entry))")
+        .navigationTitle("Weather · \(entry.icao.isEmpty ? entry.id : entry.icao)")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            let id = NASRStore.metarID(entry)
-            do {
-                metars = try await MetarService.fetch([id])
-                if metars.isEmpty { error = "\(id) doesn't report METARs." }
-            } catch { self.error = error.localizedDescription }
-            if NetGate.allows(.metar), let url = URL(string: "https://aviationweather.gov/api/data/taf?ids=\(id)&format=raw"),
-               let (d, r) = try? await URLSession.shared.data(from: url), (r as? HTTPURLResponse)?.statusCode == 200 {
-                taf = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            loading = false
+        .task { await load() }
+    }
+
+    @ViewBuilder private func radioSection(_ apt: NASRAirport) -> some View {
+        let freqs = (apt.freqs ?? []).filter { f in
+            (f.type == "ASOS_AWOS" || (f.use ?? "").uppercased().contains("ATIS")) && (Double(f.freq ?? "") ?? 999) < 137
         }
+        Section {
+            ForEach(Array(freqs.enumerated()), id: \.offset) { _, f in
+                HStack {
+                    Text(AirspaceAtPointView.useName(f.use ?? "")).font(.subheadline)
+                    Spacer()
+                    Text(f.freq ?? "").font(.headline.monospacedDigit())
+                }
+            }
+            ForEach(Array((apt.wx ?? []).enumerated()), id: \.offset) { _, w in
+                ForEach([w.phone, w.phone2].compactMap { $0 }.filter { !$0.isEmpty }, id: \.self) { ph in
+                    phoneRow("\(w.type ?? "Weather") by phone", ph)
+                }
+            }
+            ForEach(Array((apt.atc?.atis ?? []).enumerated()), id: \.offset) { _, a in
+                if let ph = a.phone, !ph.isEmpty { phoneRow("\(a.desc ?? "ATIS") by phone", ph) }
+            }
+            phoneRow("Flight service (\(apt.fss?.capitalized ?? "FSS"))", apt.fssPhone ?? "1-800-WX-BRIEF")
+            if freqs.isEmpty && (apt.wx ?? []).isEmpty {
+                Text("No AWOS, ASOS or ATIS listed for \(entry.id).").foregroundStyle(.secondary)
+            }
+        } header: { Text("Listen or call") }
+    }
+
+    private func phoneRow(_ label: String, _ number: String) -> some View {
+        let digits = number.uppercased().map { c -> String in
+            switch c {
+            case "A", "B", "C": return "2"; case "D", "E", "F": return "3"; case "G", "H", "I": return "4"
+            case "J", "K", "L": return "5"; case "M", "N", "O": return "6"; case "P", "Q", "R", "S": return "7"
+            case "T", "U", "V": return "8"; case "W", "X", "Y", "Z": return "9"
+            default: return c.isNumber ? String(c) : ""
+            }
+        }.joined()
+        return HStack {
+            Text(label).font(.subheadline)
+            Spacer()
+            if let url = URL(string: "tel://\(digits)") {
+                Link(destination: url) { Label(number, systemImage: "phone.fill").font(.subheadline.monospacedDigit()) }
+            }
+        }
+    }
+
+    private func load() async {
+        airport = try? await NASRStore.shared.airport(entry.id, state: entry.state)
+        do {
+            metar = try await MetarService.fetch([id]).first
+            if metar == nil, let c = entry.coordinate {
+                let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+                let mv = Double(AeroStore.shared.magVar(near: c) ?? 0)
+                nearby = try await MetarService.fetch(near: (c.latitude, c.longitude)).compactMap { m -> (Metar, Double, Double)? in
+                    guard let la = m.lat, let lo = m.lon else { return nil }
+                    let nm = here.distance(from: CLLocation(latitude: la, longitude: lo)) / 1852
+                    let tc = RouteMath.trueCourse(entry, .gps(.init(latitude: la, longitude: lo))) ?? 0
+                    return (m, nm, (tc + mv + 360).truncatingRemainder(dividingBy: 360))
+                }
+                .sorted { $0.1 < $1.1 }
+                .prefix(3).map { $0 }
+            }
+        } catch { self.error = error.localizedDescription }
+        if datisStore.has(id) || datisStore.has(entry.id) {
+            datis = (try? await DATISStore.fetch(id)) ?? []
+        }
+        if NetGate.allows(.metar), let url = URL(string: "https://aviationweather.gov/api/data/taf?ids=\(id)&format=raw"),
+           let (d, r) = try? await URLSession.shared.data(from: url), (r as? HTTPURLResponse)?.statusCode == 200 {
+            taf = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        loading = false
     }
 }
 
@@ -1064,6 +1415,10 @@ struct AeroPanelSection: View {
                 Toggle(isOn: $s.classC) { Label("Class C", systemImage: "circle.circle") }
                 Toggle(isOn: $s.classD) { Label("Class D", systemImage: "circle.dashed") }
                 Toggle(isOn: $s.classE) { Label("Class E surface", systemImage: "circle.dotted") }
+                Toggle(isOn: $s.classE5) { Label("Class E 700/1,200 ft", systemImage: "circle.dotted") }
+                Toggle(isOn: $s.restricted) { Label("Prohibited / Restricted", systemImage: "exclamationmark.octagon") }
+                Toggle(isOn: $s.moa) { Label("MOAs", systemImage: "airplane.departure") }
+                Toggle(isOn: $s.warning) { Label("Warning / Alert", systemImage: "exclamationmark.triangle") }
                 Toggle(isOn: $s.onCharts) { Label("Also on VFR/TAC/Topo", systemImage: "map") }
             }
             .font(.subheadline)

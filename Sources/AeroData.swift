@@ -56,7 +56,11 @@ struct ClassAirspace: Identifiable {
     let rings: [[CLLocationCoordinate2D]]
     let bbox: MKMapRect
     var id: Int { index }
-    var title: String { "Class \(cls)" + (localType.contains("E4") ? " extension" : localType.contains("E2") ? " surface" : "") }
+    var title: String {
+        "Class \(cls)" + (localType.contains("E4") || localType.contains("E3") ? " extension" : localType.contains("E2") ? " surface area"
+                         : localType.contains("E5") ? " (transition area)" : "")
+    }
+    var isE5: Bool { localType.contains("E5") }
 
     static func limit(_ val: Any?, _ code: String?, _ desc: String?) -> String {
         let v = (val as? Double).map { Int($0) } ?? (val as? Int) ?? Int("\(val ?? "")")
@@ -65,6 +69,28 @@ struct ClassAirspace: Identifiable {
         guard let v else { return desc ?? "?" }
         if (desc ?? "").uppercased() == "TNI" || (desc ?? "").uppercased() == "TI" { return "\(v)" }   // to and including
         return c == "MSL" || c.isEmpty ? "\(v)" : "\(v) \(c)"
+    }
+}
+
+/// Prohibited, restricted, warning, alert areas and MOAs.
+struct SpecialAirspace: Identifiable {
+    let index: Int
+    let type, name: String          // type: P, R, W, A, MOA, D
+    let lower, upper: String
+    let times, agency, comm, remarks: String?
+    let rings: [[CLLocationCoordinate2D]]
+    let bbox: MKMapRect
+    var id: Int { index }
+    var typeName: String {
+        switch type {
+        case "P": return "Prohibited"
+        case "R": return "Restricted"
+        case "W": return "Warning"
+        case "A": return "Alert"
+        case "MOA": return "MOA"
+        case "D": return "Danger"
+        default: return type
+        }
     }
 }
 
@@ -139,15 +165,16 @@ struct PointGrid<T> {
 final class AeroStore: ObservableObject {
     static let shared = AeroStore()
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
-    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "aero-meta.json"]
+    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "aero-meta.json"]
 
-    struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil }
+    struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil; var sua: Int? = nil; var classE5: Int? = nil }
 
     @Published private(set) var meta: Meta?
     @Published private(set) var navaids: [Navaid] = []
     @Published private(set) var fixes: [Fix] = []
     @Published private(set) var artcc: [ArtccBoundary] = []
     @Published private(set) var airspace: [ClassAirspace] = []
+    @Published private(set) var special: [SpecialAirspace] = []
     @Published private(set) var loading = false
     @Published var status: String?
     @Published private(set) var version = 0
@@ -219,7 +246,7 @@ final class AeroStore: ObservableObject {
 
     func delete() {
         for f in Self.files { try? FileManager.default.removeItem(at: Self.dir.appendingPathComponent(f)) }
-        meta = nil; navaids = []; fixes = []; artcc = []; airspace = []
+        meta = nil; navaids = []; fixes = []; artcc = []; airspace = []; special = []
         navGrid = .init(); fixGrid = .init(); navByID = [:]; fixByID = [:]
         version += 1
     }
@@ -229,7 +256,7 @@ final class AeroStore: ObservableObject {
     }
 
     private struct Decoded: @unchecked Sendable {
-        var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []
+        var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []; var sua: [SpecialAirspace] = []
     }
 
     private func decode() async {
@@ -275,7 +302,8 @@ final class AeroStore: ObservableObject {
                                            altitude: o["alt"] as? String ?? "", type: o["type"] as? String ?? "",
                                            coords: cs, bbox: rect(cs)))
             }
-            for (i, any) in ((json("airspace.zlib") as? [Any]) ?? []).enumerated() {
+            let classList = ((json("airspace.zlib") as? [Any]) ?? []) + ((json("classe5.zlib") as? [Any]) ?? [])
+            for (i, any) in classList.enumerated() {
                 guard let o = any as? [String: Any] else { continue }
                 let rings = (o["rings"] as? [[Any]] ?? []).map(coords).filter { $0.count > 2 }
                 guard !rings.isEmpty else { continue }
@@ -285,9 +313,20 @@ final class AeroStore: ObservableObject {
                                            upper: ClassAirspace.limit(o["hi"], o["hic"] as? String, o["hid"] as? String),
                                            hours: o["hrs"] as? String, rings: rings, bbox: rect(rings.flatMap { $0 })))
             }
+            for (i, any) in ((json("sua.zlib") as? [Any]) ?? []).enumerated() {
+                guard let o = any as? [String: Any] else { continue }
+                let rings = (o["rings"] as? [[Any]] ?? []).map(coords).filter { $0.count > 2 }
+                guard !rings.isEmpty else { continue }
+                r.sua.append(SpecialAirspace(index: i, type: o["c"] as? String ?? "", name: o["n"] as? String ?? "",
+                                             lower: ClassAirspace.limit(o["lo"], o["loc"] as? String, o["lod"] as? String),
+                                             upper: ClassAirspace.limit(o["hi"], o["hic"] as? String, o["hid"] as? String),
+                                             times: o["hrs"] as? String, agency: o["agency"] as? String,
+                                             comm: o["comm"] as? String, remarks: o["rmk"] as? String,
+                                             rings: rings, bbox: rect(rings.flatMap { $0 })))
+            }
             return r
         }.value
-        navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls
+        navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls; special = d.sua
         labelCache = [:]
         var ng = PointGrid<Navaid>(), fg = PointGrid<Fix>()
         var nb: [String: [Navaid]] = [:], fb: [String: [Fix]] = [:]
@@ -356,42 +395,66 @@ final class AeroStore: ObservableObject {
 
     // MARK: airspace label placement
 
-    private var labelCache: [Int: CLLocationCoordinate2D?] = [:]
+    private var labelCache: [String: [CLLocationCoordinate2D]] = [:]
 
-    /// A point well inside the outer ring (rough pole of inaccessibility on a 14×14 grid), so labels
-    /// land inside shelves and odd shapes instead of at a centroid that may be outside.
-    func labelPoint(_ a: ClassAirspace) -> CLLocationCoordinate2D? {
-        if let c = labelCache[a.index] { return c }
-        guard let ring = a.rings.first, ring.count > 2 else { labelCache[a.index] = .some(nil); return nil }
+    func labelPoints(_ a: ClassAirspace) -> [CLLocationCoordinate2D] { labelPoints(key: "c\(a.index)", rings: a.rings) }
+    func labelPoints(_ a: SpecialAirspace) -> [CLLocationCoordinate2D] { labelPoints(key: "s\(a.index)", rings: a.rings) }
+
+    /// One label spot per outer ring (rings not inside another ring of the same area), each a point
+    /// well inside the area: best of a 20×20 grid by distance to the nearest edge, holes excluded.
+    func labelPoints(key: String, rings: [[CLLocationCoordinate2D]]) -> [CLLocationCoordinate2D] {
+        if let c = labelCache[key] { return c }
+        var out: [CLLocationCoordinate2D] = []
+        for (ri, ring) in rings.enumerated() where ring.count > 2 {
+            let isHole = rings.enumerated().contains { $0.offset != ri && Self.inside(ring[0], $0.element) }
+            if isHole { continue }
+            if let p = Self.pole(ring, rings: rings) { out.append(p) }
+        }
+        labelCache[key] = out
+        return out
+    }
+
+    private static func pole(_ ring: [CLLocationCoordinate2D], rings: [[CLLocationCoordinate2D]]) -> CLLocationCoordinate2D? {
         let minLat = ring.map(\.latitude).min()!, maxLat = ring.map(\.latitude).max()!
         let minLon = ring.map(\.longitude).min()!, maxLon = ring.map(\.longitude).max()!
         let k = cos((minLat + maxLat) / 2 * .pi / 180)
+        let all = rings.filter { r in r.count > 2 }
         func edgeDist(_ p: CLLocationCoordinate2D) -> Double {
             var best = Double.infinity
-            var j = ring.count - 1
-            for i in 0..<ring.count {
-                let ax = ring[j].longitude * k, ay = ring[j].latitude, bx = ring[i].longitude * k, by = ring[i].latitude
-                let px = p.longitude * k, py = p.latitude
-                let dx = bx - ax, dy = by - ay
-                let l2 = dx * dx + dy * dy
-                let t = l2 > 0 ? max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0
-                best = min(best, hypot(px - (ax + t * dx), py - (ay + t * dy)))
-                j = i
+            for r in all {
+                var j = r.count - 1
+                for i in 0..<r.count {
+                    let ax = r[j].longitude * k, ay = r[j].latitude, bx = r[i].longitude * k, by = r[i].latitude
+                    let px = p.longitude * k, py = p.latitude
+                    let dx = bx - ax, dy = by - ay
+                    let l2 = dx * dx + dy * dy
+                    let t = l2 > 0 ? max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0
+                    best = min(best, hypot(px - (ax + t * dx), py - (ay + t * dy)))
+                    j = i
+                }
             }
             return best
         }
         var best: (CLLocationCoordinate2D, Double)?
-        let n = 14
+        let n = 20
         for i in 1..<n {
             for j in 1..<n {
                 let p = CLLocationCoordinate2D(latitude: minLat + (maxLat - minLat) * Double(i) / Double(n),
                                                longitude: minLon + (maxLon - minLon) * Double(j) / Double(n))
-                guard Self.inside(p, ring), !a.rings.dropFirst().contains(where: { Self.inside(p, $0) }) else { continue }
+                guard inside(p, ring), inside(p, rings: rings) else { continue }
                 let d = edgeDist(p)
                 if d > (best?.1 ?? -1) { best = (p, d) }
             }
         }
-        labelCache[a.index] = .some(best?.0)
+        if best == nil {
+            // Thin sliver: try midpoints between vertices on opposite sides.
+            let m = ring.count
+            for i in stride(from: 0, to: m, by: max(1, m / 24)) {
+                let a = ring[i], b = ring[(i + m / 2) % m]
+                let p = CLLocationCoordinate2D(latitude: (a.latitude + b.latitude) / 2, longitude: (a.longitude + b.longitude) / 2)
+                if inside(p, rings: rings) { return p }
+            }
+        }
         return best?.0
     }
 
@@ -399,8 +462,19 @@ final class AeroStore: ObservableObject {
 
     func airspaces(at c: CLLocationCoordinate2D) -> [ClassAirspace] {
         let p = MKMapPoint(c)
-        return airspace.filter { $0.bbox.contains(p) && $0.rings.contains { Self.inside(c, $0) } }
+        return airspace.filter { $0.bbox.contains(p) && Self.inside(c, rings: $0.rings) }
             .sorted { ($0.cls, $0.lower) < ($1.cls, $1.lower) }
+    }
+
+    func specials(at c: CLLocationCoordinate2D) -> [SpecialAirspace] {
+        let p = MKMapPoint(c)
+        return special.filter { $0.bbox.contains(p) && Self.inside(c, rings: $0.rings) }
+
+    }
+
+    /// Even-odd rule across all rings (outer rings and holes, e.g. a Class B shelf around its core).
+    static func inside(_ c: CLLocationCoordinate2D, rings: [[CLLocationCoordinate2D]]) -> Bool {
+        rings.reduce(false) { $0 != inside(c, $1) }
     }
 
     func centers(at c: CLLocationCoordinate2D) -> [ArtccBoundary] {
