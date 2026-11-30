@@ -146,11 +146,11 @@ enum AeroSymbol {
         let color = towered ? AeroColor.towered : AeroColor.magenta
         let letter: String? = e.site == "H" ? "H" : e.site == "S" ? "S" : (e.use != "PU" ? "R" : nil)
         if let letter {
-            return image("apt-\(letter)-\(towered)", size: 20) { _, r in
+            return image("apt2-\(letter)-\(towered)", size: 23) { _, r in
                 let disc = UIBezierPath(ovalIn: r.insetBy(dx: 1.5, dy: 1.5))
                 color.setFill(); disc.fill()
                 UIColor.black.withAlphaComponent(0.6).setStroke(); disc.lineWidth = 1; disc.stroke()
-                let ring = UIBezierPath(ovalIn: r.insetBy(dx: 3.5, dy: 3.5))
+                let ring = UIBezierPath(ovalIn: r.insetBy(dx: 4, dy: 4))
                 UIColor.white.setStroke(); ring.lineWidth = 1.6; ring.stroke()
                 let s = NSAttributedString(string: letter, attributes: [.font: UIFont.systemFont(ofSize: 9, weight: .black), .foregroundColor: UIColor.white])
                 let sz = s.size()
@@ -158,15 +158,16 @@ enum AeroSymbol {
             }
         }
         let hdgs = (e.runwayHeadings ?? []).prefix(4).map { (($0 + 5) / 10 * 10) % 180 }
-        return image("apt-\(towered)-\(hdgs.map(String.init).joined(separator: ","))", size: 24) { g, r in
+        return image("apt2-\(towered)-\(hdgs.map(String.init).joined(separator: ","))", size: 27) { g, r in
             let c = CGPoint(x: r.midX, y: r.midY)
             // Badge: circle plus four square lugs on the diagonals.
-            let badge = UIBezierPath(arcCenter: c, radius: 7.5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+            // Badge 15% larger than before; the runway bars below keep their size.
+            let badge = UIBezierPath(arcCenter: c, radius: 8.6, startAngle: 0, endAngle: .pi * 2, clockwise: true)
             for k in 0..<4 {
                 let ang = CGFloat(k) * .pi / 2 + .pi / 4
-                let lug = UIBezierPath(roundedRect: CGRect(x: -2.6, y: -2.6, width: 5.2, height: 5.2), cornerRadius: 1)
+                let lug = UIBezierPath(roundedRect: CGRect(x: -3, y: -3, width: 6, height: 6), cornerRadius: 1.1)
                 lug.apply(CGAffineTransform(rotationAngle: ang))
-                lug.apply(CGAffineTransform(translationX: c.x + 7.6 * cos(ang), y: c.y + 7.6 * sin(ang)))
+                lug.apply(CGAffineTransform(translationX: c.x + 8.7 * cos(ang), y: c.y + 8.7 * sin(ang)))
                 badge.append(lug)
             }
             g.setShadow(offset: .zero, blur: 1.5, color: UIColor.black.withAlphaComponent(0.8).cgColor)
@@ -264,6 +265,32 @@ enum AeroSymbol {
             let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)
             UIImage(systemName: "flag.fill", withConfiguration: cfg)?.withTintColor(.systemOrange, renderingMode: .alwaysOriginal)
                 .draw(in: r.insetBy(dx: 2, dy: 2))
+        }
+    }
+
+    /// The point's own symbol with an open ring around it (route membership), nothing covering it.
+    @MainActor static func routeMark(_ e: NASRIndexEntry) -> UIImage {
+        let base: UIImage?
+        switch e.site {
+        case "NAV": base = AeroStore.shared.navaid(e.id, near: e.coordinate).map(navaid)
+        case "FIX": base = AeroStore.shared.fix(e.id, near: e.coordinate).map(fix)
+        case "USR": base = user()
+        case "GPS", "PT": base = nil
+        default: base = airport(e)
+        }
+        let key = "rte-\(e.site)-\(e.id)-\(e.isTowered)-\((e.runwayHeadings ?? []).map(String.init).joined(separator: ","))"
+        return image(key, size: 38) { _, r in
+            let c = CGPoint(x: r.midX, y: r.midY)
+            if let base {
+                let w = base.size.width / scale, h = base.size.height / scale
+                base.draw(in: CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h))
+            } else {
+                AeroColor.route.setFill()
+                UIBezierPath(ovalIn: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8)).fill()
+            }
+            let ring = UIBezierPath(arcCenter: c, radius: 16.5, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+            AeroColor.routeEdge.withAlphaComponent(0.8).setStroke(); ring.lineWidth = 4.5; ring.stroke()
+            AeroColor.route.setStroke(); ring.lineWidth = 2.5; ring.stroke()
         }
     }
 
@@ -754,7 +781,7 @@ final class AeroLayerManager {
             return
         }
         if let r = annotation as? RouteVertexAnnotation {
-            view.configure(image: AeroSymbol.vertex(), text: r.entry.icao.isEmpty || !r.entry.isAirport ? r.entry.id : r.entry.icao,
+            view.configure(image: AeroSymbol.routeMark(r.entry), text: r.entry.icao.isEmpty || !r.entry.isAirport ? r.entry.id : r.entry.icao,
                            priority: .required, color: AeroColor.route)
             view.zPriority = .defaultSelected
             return
