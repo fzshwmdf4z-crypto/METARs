@@ -162,7 +162,8 @@ def airspace_nasr(eff):
         cls, lt = (g("CLASS") or ""), (g("LOCAL_TYPE") or "")
         kinds[(cls, lt)] += 1
         if cls not in ("B", "C", "D", "E"): continue
-        if cls == "E" and not any(k in lt.upper() for k in ("E2", "E3", "E4", "SURFACE", "EXTENSION")): continue
+        # Class E: surface areas (E2), extensions (E3/E4) and the 700/1,200 ft AGL transition areas (E5).
+        if cls == "E" and not any(k in lt.upper() for k in ("E2", "E3", "E4", "E5", "SURFACE", "EXTENSION")): continue
         pts, parts = sr.shape.points, list(sr.shape.parts) + [len(sr.shape.points)]
         rings = []
         for a, b in zip(parts[:-1], parts[1:]):
@@ -220,6 +221,41 @@ def airspace():
     print("airspace kinds", kinds.most_common(), flush=True)
     return out
 
+def sua():
+    """Special use airspace (prohibited, restricted, warning, alert, MOA…) from the FAA AIS service."""
+    base = "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Special_Use_Airspace/FeatureServer/0/query"
+    fields = "NAME,TYPE_CODE,CLASS,UPPER_VAL,UPPER_CODE,UPPER_DESC,LOWER_VAL,LOWER_CODE,LOWER_DESC,TIMESOFUSE,CONT_AGENT,COMM_NAME,CITY,STATE,REMARKS,GMTOFFSET"
+    feats, offset = [], 0
+    while True:
+        q = {"where": "1=1", "outFields": fields, "outSR": "4326", "f": "geojson", "geometryPrecision": "5",
+             "maxAllowableOffset": "0.0001", "resultOffset": str(offset), "resultRecordCount": "500", "orderByFields": "OBJECTID"}
+        page = json.loads(get(base + "?" + urllib.parse.urlencode(q), 300))
+        fs = page.get("features", [])
+        feats += fs
+        if not fs or (len(fs) < 500 and not page.get("exceededTransferLimit")): break
+        offset += len(fs)
+    out, kinds = [], collections.Counter()
+    for ft in feats:
+        p, geom = ft.get("properties") or {}, ft.get("geometry") or {}
+        t = (p.get("TYPE_CODE") or "").strip()
+        kinds[t] += 1
+        polys = geom.get("coordinates", [])
+        if geom.get("type") == "Polygon": polys = [polys]
+        elif geom.get("type") != "MultiPolygon": continue
+        rings = []
+        for poly in polys:
+            for ring in poly:
+                flat = []
+                for lon, lat, *_ in ring: flat += [round(lat, 5), round(lon, 5)]
+                rings.append(flat)
+        out.append({"c": t, "n": (p.get("NAME") or "").strip(),
+                    "lo": p.get("LOWER_VAL"), "loc": p.get("LOWER_CODE"), "lod": p.get("LOWER_DESC"),
+                    "hi": p.get("UPPER_VAL"), "hic": p.get("UPPER_CODE"), "hid": p.get("UPPER_DESC"),
+                    "hrs": p.get("TIMESOFUSE"), "agency": p.get("CONT_AGENT"), "comm": p.get("COMM_NAME"),
+                    "rmk": p.get("REMARKS"), "rings": rings})
+    print("SUA types", kinds.most_common(), flush=True)
+    return out
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     eff = effective()
@@ -231,14 +267,16 @@ def main():
     except Exception as e:
         print("NASR shapefile failed, using FAA AIS service:", repr(e), flush=True)
         cls, src = airspace(), "FAA AIS Class_Airspace service"
-    pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
+    s = sua()
+    pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib"); pack(s, "sua.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src}
+            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s)}
     json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
     print(meta)
     # Spot checks
     for nid in ("CAM", "ALB", "GDM", "TOP"):
         print("navaid", [x for x in n if x[0] == nid][:2])
+    print("R-2601 etc", [(x["c"], x["n"], x["lo"], x["hi"], x["hrs"]) for x in s if x["n"].startswith(("R-", "P-"))][:5])
     print("BOS class B", [(x["c"], x["n"], x["lo"], x["hi"]) for x in cls if x["id"] == "BOS"][:6])
 
 if __name__ == "__main__":

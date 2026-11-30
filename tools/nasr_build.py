@@ -108,16 +108,19 @@ def main():
                          "2S": num(r.get("GROSS_WT_DTW")), "2D": num(r.get("GROSS_WT_DDTW"))}),
             "ends": ends.get(r.get("RWY_ID"), []),
         }) for r in rwy.get(aid, [])]
-        # 11th index field: true heading of the longest runway (for the map symbol's runway bar).
-        best = None
+        # 11th index field: true headings (0-179) of up to 4 runways, longest first (map symbol).
+        hdgs = []
         for r in runways:
+            if (r.get("id") or "").upper().startswith(("H", "B")) and not any(c.isdigit() for c in (r.get("id") or "")[:1]):
+                continue                     # helipads / balloon pads
             hdg = next((e["trueHdg"] for e in r.get("ends", []) if e.get("trueHdg") is not None), None)
             if hdg is None:
                 d = "".join(ch for ch in (r.get("id") or "").split("/")[0] if ch.isdigit())
                 hdg = int(d) * 10 if d and 1 <= int(d) <= 36 else None
-            if hdg is not None and (best is None or (r.get("len") or 0) > best[0]):
-                best = ((r.get("len") or 0), int(hdg) % 180)
-        row.append(best[1] if best else None)
+            if hdg is not None:
+                hdgs.append(((r.get("len") or 0), int(hdg) % 180))
+        hdgs.sort(reverse=True)
+        row.append([h for _, h in hdgs[:4]] or None)
 
         a = atc_base.get(aid, {})
         detail = clean({
@@ -197,7 +200,7 @@ def main():
     print("D-ATIS airports:", len(datis))
     for st, d in states.items():
         sizes[st] = write(f"out/state-{st}.zlib", d)
-    json.dump({"effective": eff.isoformat(), "count": len(index), "states": sorted(states), "indexVersion": 2},
+    json.dump({"effective": eff.isoformat(), "count": len(index), "states": sorted(states), "indexVersion": 3},
               open("out/meta.json", "w"))
     biggest = sorted(sizes.items(), key=lambda kv: -kv[1][0])[:5]
     print("airports:", len(index), "biggest (raw, deflated):", biggest)
