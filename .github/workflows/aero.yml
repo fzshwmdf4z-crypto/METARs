@@ -24,7 +24,9 @@ jobs:
           if [ "$CUR" = "$EFF" ] && [ "${{ github.event_name }}" = "schedule" ]; then echo "skip=1" >> $GITHUB_OUTPUT; fi
       - name: Build
         if: steps.check.outputs.skip != '1'
-        run: python3 tools/aero_build.py
+        run: |
+          pip install --quiet pyshp || pip install --quiet --break-system-packages pyshp
+          python3 tools/aero_build.py
       - name: Publish to the aero-latest release
         if: steps.check.outputs.skip != '1'
         run: |

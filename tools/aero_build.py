@@ -4,7 +4,8 @@
 Sources (official FAA):
   NASR 28-day subscription CSV  https://nfdc.faa.gov/webContent/28DaySub/extra/<DD_Mon_YYYY>_<GROUP>_CSV.zip
       NAV (NAV_BASE)  FIX (FIX_BASE, FIX_CHRT)  ARB (ARB_BASE, ARB_SEG)
-  FAA AIS open data (ArcGIS)    https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0
+  NASR class airspace shapefile https://nfdc.faa.gov/webContent/28DaySub/<YYYY-MM-DD>/class_airspace_shape_files.zip
+  FAA AIS open data (fallback)  https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0
 
 Outputs (./aero), JSON compressed with raw DEFLATE:
   navaids.zlib   [[id, type, name, lat, lon, freq, chan, elev, magvar, status, artccLow, ndbClass], ...]
@@ -107,6 +108,41 @@ def artcc(tag):
         out.append({"id": loc, "name": names.get(loc, r.get("LOCATION_NAME", loc)), "alt": alt, "type": typ, "pts": flat})
     return out
 
+def airspace_nasr(eff):
+    """Official NASR shapefile: https://nfdc.faa.gov/webContent/28DaySub/<YYYY-MM-DD>/class_airspace_shape_files.zip"""
+    import shapefile   # pyshp
+    z = zipfile.ZipFile(io.BytesIO(get(f"https://nfdc.faa.gov/webContent/28DaySub/{eff.isoformat()}/class_airspace_shape_files.zip")))
+    print("shapefile zip:", [(n, z.getinfo(n).file_size) for n in z.namelist()], flush=True)
+    shp = next(n for n in z.namelist() if n.lower().endswith(".shp"))
+    stem = shp[:-4]
+    find = lambda ext: next(n for n in z.namelist() if n.lower() == (stem + ext).lower())
+    prj = next((n for n in z.namelist() if n.lower() == (stem + ".prj").lower()), None)
+    if prj: print("projection:", z.read(prj)[:200], flush=True)
+    r = shapefile.Reader(shp=io.BytesIO(z.read(shp)), dbf=io.BytesIO(z.read(find(".dbf"))), shx=io.BytesIO(z.read(find(".shx"))))
+    names = [f[0] for f in r.fields[1:]]
+    print("fields:", names, "records:", len(r), flush=True)
+    out, kinds = [], collections.Counter()
+    for sr in r.iterShapeRecords():
+        p = {k.upper(): v for k, v in zip(names, sr.record)}
+        g = lambda k: p.get(k) if not isinstance(p.get(k), str) else p.get(k).strip()
+        cls, lt = (g("CLASS") or ""), (g("LOCAL_TYPE") or "")
+        kinds[(cls, lt)] += 1
+        if cls not in ("B", "C", "D", "E"): continue
+        if cls == "E" and not any(k in lt.upper() for k in ("E2", "E3", "E4", "SURFACE", "EXTENSION")): continue
+        pts, parts = sr.shape.points, list(sr.shape.parts) + [len(sr.shape.points)]
+        rings = []
+        for a, b in zip(parts[:-1], parts[1:]):
+            flat = []
+            for lon, lat in pts[a:b]: flat += [round(lat, 5), round(lon, 5)]
+            if len(flat) >= 6: rings.append(flat)
+        if not rings: continue
+        out.append({"c": cls, "t": lt, "n": g("NAME") or "", "id": g("IDENT") or "",
+                    "lo": g("LOWER_VAL"), "loc": g("LOWER_CODE"), "lod": g("LOWER_DESC"),
+                    "hi": g("UPPER_VAL"), "hic": g("UPPER_CODE"), "hid": g("UPPER_DESC"),
+                    "hrs": g("WKHR_RMK"), "rings": rings})
+    print("NASR airspace kinds", kinds.most_common(), flush=True)
+    return out
+
 def airspace():
     base = "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0/query"
     fields = "IDENT,NAME,CLASS,LOCAL_TYPE,TYPE_CODE,UPPER_VAL,UPPER_CODE,UPPER_DESC,LOWER_VAL,LOWER_CODE,LOWER_DESC,WKHR_RMK,SECTOR"
@@ -151,10 +187,16 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     eff = effective()
     tag = eff.strftime("%d_%b_%Y")
-    n, fx, a, cls = navaids(tag), fixes(tag), artcc(tag), airspace()
+    n, fx, a = navaids(tag), fixes(tag), artcc(tag)
+    try:
+        cls, src = airspace_nasr(eff), "NASR class_airspace_shape_files"
+        if len(cls) < 1000: raise ValueError(f"only {len(cls)} areas")
+    except Exception as e:
+        print("NASR shapefile failed, using FAA AIS service:", repr(e), flush=True)
+        cls, src = airspace(), "FAA AIS Class_Airspace service"
     pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls)}
+            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src}
     json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
     print(meta)
     # Spot checks
