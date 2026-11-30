@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 on:
   push:
-    paths: [Sources/**, tools/selftest/**, project.yml, .github/workflows/build.yml]
+    paths: [Sources/**, Assets.xcassets/**, tools/selftest/**, project.yml, .github/workflows/build.yml]
   workflow_dispatch:
 
 permissions:
@@ -56,7 +56,7 @@ jobs:
       - name: Publish release
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" METARs.ipa --title "METARs $TAG" \
+          gh release create "$TAG" METARs.ipa --title "AeroPulse $TAG" \
             --notes "Unsigned build from ${{ github.sha }}. Install with Sideloadly."
       - name: Report failure as an issue
         if: failure()

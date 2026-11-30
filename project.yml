@@ -7,7 +7,7 @@ targets:
   METARs:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources: [Sources, Assets.xcassets]
     scheme: {}
     entitlements:
       path: METARs.entitlements
@@ -16,8 +16,8 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: METARs
-        CFBundleShortVersionString: "3.2"
+        CFBundleDisplayName: AeroPulse
+        CFBundleShortVersionString: "4.0"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UIDesignRequiresCompatibility: true
@@ -29,6 +29,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tom.metars
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: "NO"
