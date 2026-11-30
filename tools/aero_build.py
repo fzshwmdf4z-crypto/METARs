@@ -167,7 +167,7 @@ def airspace_nasr(eff):
         pts, parts = sr.shape.points, list(sr.shape.parts) + [len(sr.shape.points)]
         rings = []
         for a, b in zip(parts[:-1], parts[1:]):
-            ring = simplify(pts[a:b], TOL)
+            ring = simplify(pts[a:b], TOL * 4 if "E5" in lt.upper() else TOL)   # E5 transition areas: ~20 m
             flat = []
             for lon, lat in ring: flat += [round(lat, 5), round(lon, 5)]
             if len(flat) >= 6: rings.append(flat)
@@ -268,9 +268,12 @@ def main():
         print("NASR shapefile failed, using FAA AIS service:", repr(e), flush=True)
         cls, src = airspace(), "FAA AIS Class_Airspace service"
     s = sua()
-    pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib"); pack(s, "sua.zlib")
+    e5 = [x for x in cls if "E5" in (x["t"] or "").upper()]
+    cls = [x for x in cls if "E5" not in (x["t"] or "").upper()]
+    pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
+    pack(e5, "classe5.zlib"); pack(s, "sua.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s)}
+            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s), "classE5": len(e5)}
     json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
     print(meta)
     # Spot checks
