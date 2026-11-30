@@ -51,6 +51,7 @@ All repackaged files are served from:
 | 18 | Terrain (SRTM) | GitHub release `terrain-ne` (from NASA SRTM GL1) | Cached, manual, doesn't expire | Download Northeast in About | **84 MB measured** (98 tiles, ~0.8–1.2 MB each) | 84 MB + ~23 MB of zoom levels built on the phone |
 | 19 | Static GFA images | aviationweather.gov | Live image | When viewed | 100–300 KB (approx.) | Web cache |
 | 20 | GDL 39 (GPS, traffic, FIS-B) | Garmin GDL 39 over Bluetooth | Local stream | GPS 1 Hz; traffic every ~3 s; ground stations 10 s; one FIS-B product every 8 s | Bluetooth only, no internet | Memory only |
+| 22 | Navaids, fixes, ARTCC boundaries, class B/C/D/E airspace | GitHub release `aero-latest` (from FAA NASR + FAA AIS) | Cached per 28-day cycle | At launch when missing or expired; Re-pull in About | **~1.6 MB measured** (fixes 853 KB, airspace 689 KB, navaids 44 KB, ARTCC 9 KB) | ~1.6 MB files; ~15–25 MB in memory |
 | 21 | App builds | GitHub release `build-N` | Manual (download in Safari, install with SideStore) | When you update | **~1.3 MB measured** | n/a |
 
 ---
@@ -215,7 +216,23 @@ and uploads the result to a release with `gh release upload --clobber`.
 * **On the phone:** the first time a tile is drawn, a max-elevation pyramid (6″, 12″, 24″, 48″)
   is built; the 12″–48″ levels are saved as `.pyr` (~23 MB for all 98 tiles).
 
-### 4.4 `build.yml` – app build → release `build-N`
+### 4.4 `aero.yml` – navaids, fixes, ARTCC, class airspace → release `aero-latest`
+
+* **Schedule:** daily at 11:37 UTC; republishes only when a new 28-day NASR cycle appears.
+* **Sources (official FAA):**
+  * NASR CSV groups `NAV` (NAV_BASE), `FIX` (FIX_BASE, FIX_CHRT) and `ARB` (ARB_BASE, ARB_SEG) from
+    `https://nfdc.faa.gov/webContent/28DaySub/extra/<DD_Mon_YYYY>_<GROUP>_CSV.zip`.
+  * Class airspace polygons from the FAA AIS open-data feature service
+    `https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0/query`
+    (GeoJSON, 500 per page, `CLASS IN ('B','C','D','E')`, 4-decimal coordinates, ~30 m generalization).
+* **Filtering:**
+  * Navaids: drops VOTs, fan markers, marine NDBs and shut-down or decommissioned stations (1,513 kept).
+  * Fixes: keeps only fixes that appear on a chart (67,293), with flags for enroute low, high, terminal, VFR and compulsory.
+  * Class E: keeps surface areas and extensions (E2/E3/E4) only; E5 covers most of the country.
+  * ARTCC: LOW and HIGH boundaries.
+* **Output:** `navaids.zlib`, `fixes.zlib`, `artcc.zlib`, `airspace.zlib`, `aero-meta.json` (raw DEFLATE JSON).
+
+### 4.5 `build.yml` – app build → release `build-N`
 
 * On every change to the app code: runs the protocol self-tests, builds an unsigned `.ipa`
   (~1.3 MB) and publishes it. If the build fails, it opens an issue with the compiler errors.
@@ -234,6 +251,8 @@ and uploads the result to a release with `gh release upload --clobber`.
 | Terrain + pyramid | Application Support/Terrain | ~84 MB + ~23 MB | Never |
 | VFR/TAC/IFR chart tiles | Application Support/ChartTiles/<layer>/c<cycle> | Grows as you browse; auto-save stops at 2 GB (setting); area downloads ~6–220 MB per chart for the Northeast | 56-day chart cycle (expiry shown in About); one expired cycle kept as offline fallback, older deleted |
 | Topo / radar tile cache | URL cache | up to 300 MB | Managed by iOS |
+| Navaids, fixes, airspace, ARTCC | Application Support/Aero | ~1.6 MB | 28-day cycle (shown in About; auto re-pull) |
+| User waypoints | UserDefaults | under 10 KB | n/a |
 | Settings, favorites, aircraft | UserDefaults | under 100 KB | n/a |
 | Pilot profile, NOTAM API keys | Keychain (this device only) | under 10 KB | n/a |
 
@@ -282,7 +301,7 @@ Turns on automatically when iOS reports an ultra-constrained (carrier satellite)
 |---|---|
 | **Live** (small) | METARs (Route tab), map METAR/TAF (only when the view is ≤ 2°), PIREPs, SIGMET/AIRMET (every 15 min), D-ATIS text, NOTAMs, TFR list (~10 KB), winds aloft |
 | **Local** | GDL 39 over Bluetooth |
-| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), saved VFR sectional / TAC / IFR low / IFR high tiles, obstacles, terrain (Topo: whatever the URL cache kept) |
+| **Saved data only** | TFR shapes, NASR airport data, navaids/fixes/airspace (aero), d-TPP index, chart PDFs and AOPA kneeboards (offline airports), saved VFR sectional / TAC / IFR low / IFR high tiles, obstacles, terrain (Topo: whatever the URL cache kept) |
 | **Off** | G-AIRMETs, NAVAID layer, adsb.fi traffic, radar tiles, embedded web pages |
 | **Not controlled** | Apple satellite/street base map (iOS manages it) |
 
@@ -311,3 +330,14 @@ Steps 1 and 2 stop when saved charts reach the auto-save limit (default 2 GB). N
 | IFR high | 9 (full) | 432 | ~6 MB |
 
 Tile counts are exact for the box. Sizes are estimates until a download reports real totals.
+
+### Map data on satellite / IFR charts (Map → Map data)
+
+Drawn from the aero data above. Nothing is fetched while you pan.
+
+* **Shown on:** satellite, street, IFR low and IFR high charts, and optionally on VFR/TAC/Topo.
+* **Symbols:** airports (blue towered, magenta non-towered, hollow private), navaids (VOR, VOR/DME, VORTAC, TACAN, DME and NDB symbols), fixes (triangles; magenta stars for VFR waypoints), user waypoints (orange flags).
+* **Outlines:** class B/C/D/E in magenta, ARTCC boundaries as dashed lines (HIGH on IFR high, otherwise LOW).
+* **Zoom limits:** airports under 5° of longitude across the screen (private airports under 1.2°), navaids under 10°, fixes under 1.6°, D under 6°, E under 3°. Fixes are filtered by chart: high on IFR high; low and compulsory on IFR low; low and VFR elsewhere.
+
+Tapping a symbol, or long-pressing the map, opens the radial menu (D→, info, airspace at the point, weather, add to or remove from the route, user waypoint). The weather sector makes one METAR request (~1 KB).

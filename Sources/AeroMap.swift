@@ -510,59 +510,94 @@ struct RadialMenu: View {
     private let outer: CGFloat = 112, inner: CGFloat = 44
 
     private struct Item: Identifiable {
-        let action: RadialAction; let icon: String; let label: String; let enabled: Bool
-        var id: String { label }
+        let action: RadialAction
+        let icon: String
+        let label: String?
+        let enabled: Bool
+        let start: Double, end: Double      // degrees clockwise from north
+        var tint: Color = .white
+        var image: UIImage? = nil
+        var id: Int { Int(start) }
+        var mid: Angle { .degrees((start + (end < start ? end + 360 : end)) / 2) }
     }
 
+    /// Same layout as ForeFlight: D→ upper-left, info upper-right, airspace right,
+    /// weather bottom, add-to-route lower-left, waypoint flag left.
     private var items: [Item] {
         let isAirport = target.entry.isAirport && !target.isBarePoint
         let inRoute = target.routeIndex != nil
         return [
-            Item(action: .direct, icon: "arrow.right.to.line", label: "D→", enabled: true),
-            Item(action: .info, icon: isAirport ? "airplane.circle" : "info.circle", label: isAirport ? "Airport" : "Info", enabled: !target.isBarePoint),
-            Item(action: .airspace, icon: "square.3.layers.3d", label: "Airspace", enabled: true),
-            Item(action: .weather, icon: "cloud.sun", label: category ?? "Wx", enabled: isAirport),
-            Item(action: .route, icon: inRoute ? "minus.circle" : "point.topleft.down.curvedto.point.bottomright.up", label: inRoute ? "Remove" : "Route", enabled: true),
-            Item(action: .waypoint, icon: "flag", label: "Waypoint", enabled: target.entry.site != "USR")
+            Item(action: .direct, icon: "", label: "D→", enabled: true, start: 298, end: 352),
+            Item(action: .info, icon: isAirport ? "airplane.circle" : "info.circle", label: nil, enabled: !target.isBarePoint,
+                 start: 352, end: 62, image: symbol),
+            Item(action: .airspace, icon: "cylinder.split.1x2", label: nil, enabled: true, start: 62, end: 140),
+            Item(action: .weather, icon: "", label: category ?? "WX", enabled: isAirport, start: 140, end: 220),
+            Item(action: .route, icon: inRoute ? "minus.circle" : "point.3.connected.trianglepath.dotted", label: nil, enabled: true,
+                 start: 220, end: 260, tint: Color(uiColor: AeroColor.magenta)),
+            Item(action: .waypoint, icon: "flag", label: nil, enabled: target.entry.site != "USR", start: 260, end: 298)
         ]
     }
 
-    /// Six 60° sectors starting at the top-left, clockwise: D→, info, airspace, weather, route, waypoint.
-    private func center(_ i: Int) -> Angle { .degrees(-30 + Double(i) * 60) }
+    private var symbol: UIImage? {
+        if target.isBarePoint { return nil }
+        if let n = target.navaid { return AeroSymbol.navaid(n) }
+        if let f = target.fix { return AeroSymbol.fix(f) }
+        if target.entry.site == "USR" { return AeroSymbol.user() }
+        if target.entry.isAirport { return AeroSymbol.airport(target.entry) }
+        return nil
+    }
 
     var body: some View {
         ZStack {
-            ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                let mid = center(i)
+            ForEach(items) { item in
+                let s = Angle.degrees(item.start + 1), e = Angle.degrees((item.end < item.start ? item.end + 360 : item.end) - 1)
+                let r = (inner + outer) / 2 + 4
                 Button { onAction(item.action) } label: {
                     ZStack {
-                        Sector(start: mid - .degrees(29), end: mid + .degrees(29), inner: inner, outer: outer)
-                            .fill(Color.black.opacity(0.82))
-                        Sector(start: mid - .degrees(29), end: mid + .degrees(29), inner: inner, outer: outer)
-                            .stroke(Color.white.opacity(0.25), lineWidth: 1)
-                        VStack(spacing: 2) {
-                            Image(systemName: item.icon).font(.system(size: 20, weight: .semibold))
-                            Text(item.label).font(.caption2.weight(.bold))
-                                .padding(.horizontal, item.action == .weather && category != nil ? 4 : 0)
-                                .background(item.action == .weather ? categoryColor : .clear, in: Capsule())
+                        Sector(start: s, end: e, inner: inner, outer: outer).fill(Color.black.opacity(0.85))
+                        Sector(start: s, end: e, inner: inner, outer: outer).stroke(Color.white.opacity(0.3), lineWidth: 1)
+                        Group {
+                            if item.action == .weather {
+                                VStack(spacing: 2) {
+                                    Text("WX").font(.caption2.weight(.heavy))
+                                    Text(category ?? "—").font(.caption2.weight(.heavy))
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(categoryColor, in: Capsule())
+                                }
+                            } else if let img = item.image {
+                                Image(uiImage: img).resizable().scaledToFit().frame(width: 30, height: 30)
+                            } else if let label = item.label {
+                                Text(label).font(.title3.weight(.heavy))
+                            } else {
+                                Image(systemName: item.icon).font(.system(size: 22, weight: .semibold)).foregroundStyle(item.tint)
+                            }
                         }
-                        .foregroundStyle(item.enabled ? .white : .gray)
-                        .offset(x: CGFloat(sin(mid.radians)) * (inner + outer) / 2,
-                                y: -CGFloat(cos(mid.radians)) * (inner + outer) / 2)
+                        .foregroundStyle(.white)
+                        .opacity(item.enabled ? 1 : 0.3)
+                        .offset(x: CGFloat(sin(item.mid.radians)) * r, y: -CGFloat(cos(item.mid.radians)) * r)
                     }
-                    .contentShape(Sector(start: mid - .degrees(30), end: mid + .degrees(30), inner: inner, outer: outer))
+                    .contentShape(Sector(start: s, end: e, inner: inner, outer: outer))
                 }
                 .buttonStyle(.plain)
                 .disabled(!item.enabled)
             }
-            VStack(spacing: 1) {
-                Text(target.isBarePoint ? "Point" : target.entry.id).font(.caption.weight(.heavy).monospaced())
-                if let d = distanceText { Text(d).font(.system(size: 9, weight: .semibold).monospacedDigit()) }
+            // Center: distance/bearing above, the symbol, ident below.
+            ZStack {
+                Circle().fill(Color(white: 0.92))
+                Circle().stroke(Color.white, lineWidth: 2)
+                Circle().fill(Color(white: 0.15)).padding(14)
+                VStack(spacing: 0) {
+                    if let sym = symbol { Image(uiImage: sym).resizable().scaledToFit().frame(width: 26, height: 26) }
+                    Text(target.isBarePoint ? "POINT" : target.entry.id).font(.system(size: 10, weight: .heavy).monospaced())
+                        .foregroundStyle(.white)
+                }
+                if let d = distanceText {
+                    Text(d).font(.system(size: 9, weight: .heavy).monospacedDigit())
+                        .foregroundStyle(.black)
+                        .offset(y: -inner + 8)
+                }
             }
-            .foregroundStyle(.white)
-            .frame(width: inner * 2 - 6, height: inner * 2 - 6)
-            .background(Circle().fill(Color(white: 0.18)))
-            .overlay(Circle().stroke(AeroColor.route.swiftUI, lineWidth: 2))
+            .frame(width: inner * 2 - 4, height: inner * 2 - 4)
         }
         .frame(width: outer * 2, height: outer * 2)
         .task(id: target.id) { await loadCategory() }
@@ -587,7 +622,7 @@ struct RadialMenu: View {
         guard let tc = RouteMath.trueCourse(from, to) else { return nil }
         let mv = AeroStore.shared.magVar(near: target.coordinate) ?? 0
         let mc = (tc + Double(mv) + 360).truncatingRemainder(dividingBy: 360)
-        return String(format: nm < 100 ? "%.1f NM %03.0f°" : "%.0f NM %03.0f°", nm, mc) + (mv == 0 ? "T" : "M")
+        return String(format: nm < 100 ? "%.1fNM %03.0f°" : "%.0fNM %03.0f°", nm, mc) + (mv == 0 ? "T" : "M")
     }
 
     private func loadCategory() async {
