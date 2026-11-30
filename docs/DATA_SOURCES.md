@@ -337,7 +337,7 @@ Drawn from the aero data above. Nothing is fetched while you pan.
 
 * **Shown on:** satellite, street, IFR low and IFR high charts, and optionally on VFR/TAC/Topo.
 * **Symbols:** airports (blue towered, magenta non-towered, hollow private), navaids (VOR, VOR/DME, VORTAC, TACAN, DME and NDB symbols), fixes (triangles; magenta stars for VFR waypoints), user waypoints (orange flags).
-* **Outlines:** class B/C/D/E in magenta, ARTCC boundaries as dashed lines (HIGH on IFR high, otherwise LOW).
+* **Outlines:** class B light blue, C magenta, D yellow dashed, E surface magenta dotted, each labeled with ceiling over floor in hundreds of feet (e.g. 70 over SFC); ARTCC boundaries as dashed lines (HIGH on IFR high, otherwise LOW).
 * **Zoom limits:** airports under 5° of longitude across the screen (private airports under 1.2°), navaids under 10°, fixes under 1.6°, D under 6°, E under 3°. Fixes are filtered by chart: high on IFR high; low and compulsory on IFR low; low and VFR elsewhere.
 
 Tapping a symbol, or long-pressing the map, opens the radial menu (D→, info, airspace at the point, weather, add to or remove from the route, user waypoint). The weather sector makes one METAR request (~1 KB).

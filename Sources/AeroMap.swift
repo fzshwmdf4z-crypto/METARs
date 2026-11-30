@@ -50,7 +50,7 @@ enum AeroColor {
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
     static let route = UIColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1)
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
-    static let classB = UIColor(red: 0.50, green: 0.30, blue: 1.00, alpha: 1)    // purple-blue, solid
+    static let classB = UIColor(red: 0.45, green: 0.78, blue: 1.00, alpha: 1)    // light blue, solid
     static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
     static let classD = UIColor(red: 1.00, green: 0.88, blue: 0.20, alpha: 1)    // yellow, dashed
     static let classE = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 0.8)  // magenta, dotted
@@ -346,8 +346,8 @@ extension AeroColor {
             let color = AeroColor.airspace(s.cls)
             v.strokeColor = color
             switch s.cls {
-            case "B": v.lineWidth = 3.5; v.fillColor = color.withAlphaComponent(0.05)
-            case "C": v.lineWidth = 3; v.fillColor = color.withAlphaComponent(0.04)
+            case "B": v.lineWidth = 2.5; v.fillColor = color.withAlphaComponent(0.05)
+            case "C": v.lineWidth = 2.5; v.fillColor = color.withAlphaComponent(0.04)
             case "D": v.lineWidth = 2; v.lineDashPattern = [7, 5]
             default: v.lineWidth = 1.5; v.lineDashPattern = [2, 4]
             }
