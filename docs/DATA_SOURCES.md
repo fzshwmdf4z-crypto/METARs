@@ -51,7 +51,7 @@ All repackaged files are served from:
 | 18 | Terrain (SRTM) | GitHub release `terrain-ne` (from NASA SRTM GL1) | Cached, manual, doesn't expire | Download Northeast in About | **84 MB measured** (98 tiles, ~0.8–1.2 MB each) | 84 MB + ~23 MB of zoom levels built on the phone |
 | 19 | Static GFA images | aviationweather.gov | Live image | When viewed | 100–300 KB (approx.) | Web cache |
 | 20 | GDL 39 (GPS, traffic, FIS-B) | Garmin GDL 39 over Bluetooth | Local stream | GPS 1 Hz; traffic every ~3 s; ground stations 10 s; one FIS-B product every 8 s | Bluetooth only, no internet | Memory only |
-| 22 | Navaids, fixes, ARTCC boundaries, class B/C/D/E airspace | GitHub release `aero-latest` (from FAA NASR + FAA AIS) | Cached per 28-day cycle | At launch when missing, expired or republished (300-byte meta check); Re-pull in About | **~4.9 MB measured** (class E5 2.29 MB, class B/C/D/E2-4 1.38 MB, fixes 853 KB, SUA 297 KB, navaids 44 KB, ARTCC 9 KB) | ~4.9 MB files; ~30–45 MB in memory |
+| 22 | Navaids, fixes, ARTCC boundaries, class B/C/D/E airspace | GitHub release `aero-latest` (from FAA NASR + FAA AIS) | Cached per 28-day cycle | At launch when missing, expired or republished (300-byte meta check); Re-pull in About | **~6.3 MB measured** (class E5 2.29 MB, class B/C/D/E2-4 1.38 MB, approaches 0.92 MB, fixes 853 KB, SUA 297 KB, airways 234 KB, preferred routes 189 KB, navaids 44 KB, centers 15 KB, ARTCC 9 KB, OROCA 6 KB) | ~6.3 MB files; ~40–60 MB in memory |
 | 21 | App builds | GitHub release `build-N` | Manual (download in Safari, install with SideStore) | When you update | **~1.3 MB measured** | n/a |
 
 ---
@@ -241,6 +241,21 @@ and uploads the result to a release with `gh release upload --clobber`.
 * **Output:** `navaids.zlib`, `fixes.zlib`, `artcc.zlib`, `airspace.zlib`, `classe5.zlib`, `sua.zlib`, `aero-meta.json` (raw DEFLATE JSON).
 * **Airport index (nasr.yml, indexVersion 3):** an 11th field lists true headings of up to 4 runways, longest first, for the map symbols.
 
+### 4.4b CIFP and preferred routes (in `aero.yml`, `tools/cifp_build.py`)
+
+* **CIFP (FAA Coded Instrument Flight Procedures, ARINC 424 v18):**
+  `https://aeronav.faa.gov/Upload_313-d/cifp/CIFP_<YYMMDD>.zip`, 28-day cycle, ~400,000 records.
+  * `approaches.zlib` (~0.9 MB): every US approach with its transitions. Each fix has coordinates
+    and a role: IAF, IF, FAF or MAP. Legs stop at the missed approach point.
+  * `airways.zlib` (~0.23 MB): each airway's fix sequence with the MEA for the segment that follows
+    each fix.
+  * `oroca.zlib` (6 KB): the FAA Off-Route Obstruction Clearance Altitude for each 1° cell.
+  * **Check:** procedure fix coordinates are compared with NASR FIX_BASE on every run. Median
+    difference 0.000 NM, maximum 0.001 NM.
+* **Preferred routes:** `https://www.fly.faa.gov/rmt/data_file/prefroutes_db.csv` → `prefroutes.zlib`
+  (~0.19 MB, 13,177 routes). Routes match by origin/destination or by the Area column
+  ("FROM ALB. SCH. GFL. 5B2 TO …").
+
 ### 4.5 `build.yml` – app build → release `build-N`
 
 * On every change to the app code: runs the protocol self-tests, builds an unsigned `.ipa`
@@ -350,3 +365,23 @@ Drawn from the aero data above. Nothing is fetched while you pan.
 * **Zoom limits:** airports under 5° of longitude across the screen (private airports under 1.2°), navaids under 10°, fixes under 1.6°, D under 6°, E under 3°. Fixes are filtered by chart: high on IFR high; low and compulsory on IFR low; low and VFR elsewhere.
 
 Tapping a symbol, or long-pressing the map, opens the radial menu (D→, info, airspace at the point, weather, add to or remove from the route, user waypoint). The weather sector makes one METAR request (~1 KB).
+
+### IFR planning (Route tab → IFR)
+
+* **Altitudes:** odd thousands for magnetic courses 000–179°, even thousands for 180–359°.
+* **14 CFR 91.177 minimum, per leg:**
+  * If both ends of the leg are on the same airway: the highest CIFP MEA along that part (Part 95).
+  * Otherwise: the highest terrain or obstacle within 4 NM of the course line, plus 2,000 ft in
+    designated mountainous areas or 1,000 ft elsewhere.
+  * Terrain comes from the downloaded SRTM tiles (max-pooled ~180 m cells, so peaks aren't missed).
+    Elsewhere it comes from the Open-Meteo elevation API (Copernicus GLO-90, 0.5 NM grid, about
+    17 points per NM of route, 100 per request).
+  * Obstacles come from the FAA DOF, when downloaded.
+  * Designated mountainous areas are the 14 CFR 95.13 (Eastern, with the Hudson/Champlain/Mohawk
+    exception) and 95.15 (Western, two exceptions) boundaries, coded from the regulation text. The
+    "along the border" segments are approximated.
+  * The FAA OROCA along the route is shown as a cross-check.
+* **Approaches:** picking a transition puts the IAF, transition, IF and FAF before the destination
+  (runway and missed-approach legs are left out). The fixes are marked so a new choice replaces them.
+* **Preferred routes:** "Use this route" expands airways to their fixes. SIDs/STARs stay in the route
+  string only. TEC altitudes become the selected altitude.
