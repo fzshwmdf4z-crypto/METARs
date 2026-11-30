@@ -1061,6 +1061,30 @@ enum AirspaceItem: Identifiable {
     }
 }
 
+/// The controlling center's nearest radio sites and frequencies, so nobody has to look them up.
+struct CenterContactRows: View {
+    let agency: String?
+    let at: CLLocationCoordinate2D
+    var high = false
+    var body: some View {
+        if let id = AeroStore.shared.artccID(forAgency: agency) {
+            let list = AeroStore.shared.centerContacts(id, near: at, high: high)
+            ForEach(list) { c in
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(c.center).font(.subheadline)
+                        Text(String(format: "%@ site · %.0f NM", c.site, c.nm)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(c.freqs).font(.headline.monospacedDigit()).multilineTextAlignment(.trailing)
+                }
+            }
+        } else if let a = agency, !a.isEmpty, a.uppercased() != "NONE GIVEN" {
+            Text("Contact \(a.capitalized) through ATC; frequency isn't in the FAA data.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct AirspaceItemsView: View {
     let items: [AirspaceItem]
     var body: some View {
@@ -1084,6 +1108,8 @@ struct AirspaceItemsView: View {
                         if let t = u.times, !t.isEmpty { row("Times of use", t) }
                         if let a = u.agency, !a.isEmpty { row("Controlling agency", a.capitalized) }
                         if let c = u.comm, !c.isEmpty { row("Contact", c.capitalized) }
+                        CenterContactRows(agency: u.agency, at: AeroStore.shared.labelPoints(u).first ?? u.rings[0][0],
+                                          high: u.lower.hasPrefix("FL"))
                         if let r = u.remarks, !r.isEmpty { Text(r).font(.caption) }
                         Text(explain(u)).font(.caption).foregroundStyle(.secondary)
                     } header: {
@@ -1093,6 +1119,7 @@ struct AirspaceItemsView: View {
                     Section {
                         row("Center", "\(c.ident) – \(c.name.capitalized)")
                         row("Stratum", c.altitude.capitalized)
+                        CenterContactRows(agency: c.ident, at: c.coords[c.coords.count / 2], high: c.altitude == "HIGH")
                         Text("Boundary between air route traffic control centers. Flight following hands you to the next center here.")
                             .font(.caption).foregroundStyle(.secondary)
                     } header: { Text("ARTCC boundary") }
@@ -1186,6 +1213,7 @@ struct AirspaceAtPointView: View {
                             }
                             if let t = u.times, !t.isEmpty { Text("Active: \(t)").font(.caption) }
                             if let a = u.agency, !a.isEmpty { Text("Controlling agency: \(a.capitalized)").font(.caption).foregroundStyle(.secondary) }
+                            CenterContactRows(agency: u.agency, at: coordinate, high: u.lower.hasPrefix("FL"))
                             if let r = u.remarks, !r.isEmpty { Text(r).font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
@@ -1196,11 +1224,14 @@ struct AirspaceAtPointView: View {
                     ForEach(tfrs) { t in Text("\(t.id) · \(t.type.capitalized)").font(.subheadline) }
                 }
             }
-            Section("ARTCC") {
+            Section {
                 if let a = airport?.artcc { Text(a.capitalized) }
-                ForEach(centers.filter { $0.type == "ARTCC" }) { c in
-                    HStack { Text("\(c.ident) – \(c.name.capitalized)"); Spacer(); Text(c.altitude.capitalized).foregroundStyle(.secondary) }
+                ForEach(centers.filter { $0.type == "ARTCC" && $0.altitude == "LOW" }) { c in
+                    HStack { Text("\(c.ident) – \(c.name.capitalized)"); Spacer(); Text("Low").foregroundStyle(.secondary) }
+                    CenterContactRows(agency: c.ident, at: coordinate, high: false)
                 }
+            } header: { Text("ARTCC (center)") } footer: {
+                Text("Nearest center radio sites and frequencies (FAA NASR). Use the sector frequency on the chart or from ATC when you have it.")
             }
             Section {
                 Text(String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)).font(.caption.monospaced())

@@ -96,6 +96,20 @@ struct SpecialAirspace: Identifiable {
     }
 }
 
+/// A center (ARTCC) remote radio site frequency.
+struct CenterFreq: Hashable {
+    let artcc, site: String
+    let lat, lon: Double
+    let freq, stratum: String          // LOW, HIGH, LOW/HIGH
+}
+
+/// "Boston Center 121.35 (Lake George, 18 NM)".
+struct CenterContact: Identifiable, Hashable {
+    let center, site, freqs: String
+    let nm: Double
+    var id: String { site + freqs }
+}
+
 /// A point the user created on the map.
 struct UserWaypoint: Codable, Identifiable, Hashable {
     var id = UUID()
@@ -167,7 +181,7 @@ struct PointGrid<T> {
 final class AeroStore: ObservableObject {
     static let shared = AeroStore()
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
-    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "aero-meta.json"]
+    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "centers.zlib", "aero-meta.json"]
 
     struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil; var sua: Int? = nil; var classE5: Int? = nil }
 
@@ -177,6 +191,8 @@ final class AeroStore: ObservableObject {
     @Published private(set) var artcc: [ArtccBoundary] = []
     @Published private(set) var airspace: [ClassAirspace] = []
     @Published private(set) var special: [SpecialAirspace] = []
+    private(set) var centerFreqs: [CenterFreq] = []
+    private(set) var centerNames: [String: String] = [:]      // ZBW → BOSTON
     @Published private(set) var loading = false
     @Published var status: String?
     @Published private(set) var version = 0
@@ -259,6 +275,7 @@ final class AeroStore: ObservableObject {
 
     private struct Decoded: @unchecked Sendable {
         var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []; var sua: [SpecialAirspace] = []
+        var rc: [CenterFreq] = []; var names: [String: String] = [:]
     }
 
     private func decode() async {
@@ -326,9 +343,17 @@ final class AeroStore: ObservableObject {
                                              comm: o["comm"] as? String, remarks: o["rmk"] as? String,
                                              rings: rings, bbox: rect(rings.flatMap { $0 })))
             }
+            if let o = json("centers.zlib") as? [String: Any] {
+                r.names = o["names"] as? [String: String] ?? [:]
+                for case let a as [Any] in (o["sites"] as? [Any]) ?? [] {
+                    guard let la = dbl(a, 2), let lo = dbl(a, 3) else { continue }
+                    r.rc.append(CenterFreq(artcc: str(a, 0), site: str(a, 1), lat: la, lon: lo, freq: str(a, 4), stratum: str(a, 5)))
+                }
+            }
             return r
         }.value
         navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls; special = d.sua
+        centerFreqs = d.rc; centerNames = d.names
         labelCache = [:]
         var ng = PointGrid<Navaid>(), fg = PointGrid<Fix>()
         var nb: [String: [Navaid]] = [:], fb: [String: [Fix]] = [:]
@@ -492,6 +517,33 @@ final class AeroStore: ObservableObject {
             }
         }
         return best?.0
+    }
+
+    // MARK: center frequencies
+
+    /// "FAA, BOSTON ARTCC" / "BOSTON" / "ZBW" → ZBW.
+    func artccID(forAgency agency: String?) -> String? {
+        guard let a = agency?.uppercased(), a.contains("ARTCC") || a.contains("CENTER") || centerNames[a] != nil else { return nil }
+        if centerNames[a] != nil { return a }
+        let name = a.replacingOccurrences(of: "FAA,", with: "").replacingOccurrences(of: "ARTCC", with: "")
+            .replacingOccurrences(of: "CENTER", with: "").trimmingCharacters(in: .whitespaces)
+        return centerNames.first { $0.value.uppercased() == name }?.key
+            ?? centerNames.first { $0.value.uppercased().hasPrefix(name) || name.hasPrefix($0.value.uppercased()) }?.key
+    }
+
+    /// Nearest radio sites of a center with their frequencies for the stratum (low below FL180, high above).
+    func centerContacts(_ id: String, near c: CLLocationCoordinate2D, high: Bool = false, limit: Int = 3) -> [CenterContact] {
+        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
+        let fits = { (f: CenterFreq) in f.stratum.contains(high ? "HIGH" : "LOW") || f.stratum.isEmpty }
+        var bySite: [String: [CenterFreq]] = [:]
+        for f in centerFreqs where f.artcc == id && fits(f) { bySite[f.site, default: []].append(f) }
+        let name = (centerNames[id] ?? id).capitalized + " Center"
+        return bySite.map { site, fs -> CenterContact in
+            let nm = here.distance(from: CLLocation(latitude: fs[0].lat, longitude: fs[0].lon)) / 1852
+            return CenterContact(center: name, site: site.capitalized, freqs: fs.map(\.freq).joined(separator: ", "), nm: nm)
+        }
+        .sorted { $0.nm < $1.nm }
+        .prefix(limit).map { $0 }
     }
 
     // MARK: airspace at a point
