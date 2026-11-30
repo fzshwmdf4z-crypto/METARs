@@ -382,9 +382,14 @@ final class AirspaceLabelAnnotation: NSObject, MKAnnotation {
         self.key = key; self.space = space; self.coordinate = coordinate
     }
 
+    /// Chart style: MSL in hundreds of feet ("70"), flight levels as is ("FL180"), AGL spelled out ("500 AGL").
     static func hundreds(_ v: String) -> String {
-        if let n = Int(v.filter(\.isNumber)), !v.uppercased().contains("SFC") { return "\(n / 100)" }
-        return v.uppercased().contains("SFC") ? "SFC" : v
+        let u = v.uppercased()
+        if u.contains("SFC") { return "SFC" }
+        if u.hasPrefix("FL") || u.hasPrefix("UNL") { return u }
+        guard let n = Int(u.filter(\.isNumber)) else { return v }
+        if u.contains("AGL") { return "\(n) AGL" }
+        return "\(n / 100)"
     }
 
     static func image(_ s: ClassAirspace) -> UIImage {
@@ -424,20 +429,28 @@ final class SpecialLabelAnnotation: NSObject, MKAnnotation {
     }
     static func image(_ s: SpecialAirspace) -> UIImage {
         let color = AeroColor.special(s.type)
-        // Always say what it is: "TUPPER SOUTH MOA", "R-5201 RESTRICTED", "W-105 WARNING".
+        // Always say what it is: "TUPPER SOUTH MOA", "R-5201 RESTRICTED"; then ceiling over floor.
         let upperName = s.name.uppercased()
         let typeWord = s.typeName.uppercased()
         let name = upperName.contains(typeWord) || (s.type == "MOA" && upperName.hasSuffix("MOA")) ? upperName : "\(upperName) \(typeWord)"
-        let alt = "\(AirspaceLabelAnnotation.hundreds(s.upper))/\(AirspaceLabelAnnotation.hundreds(s.lower))"
-        let font = UIFont.systemFont(ofSize: 10, weight: .heavy)
-        let w = max((name as NSString).size(withAttributes: [.font: font]).width,
-                    (alt as NSString).size(withAttributes: [.font: font]).width) + 8
-        return AeroSymbol.image("sua-\(s.type)-\(name)-\(alt)", size: max(w, 30)) { g, r in
+        let top = AirspaceLabelAnnotation.hundreds(s.upper), bottom = AirspaceLabelAnnotation.hundreds(s.lower)
+        let nameFont = UIFont.systemFont(ofSize: 10, weight: .heavy)
+        let altFont = UIFont.systemFont(ofSize: 13, weight: .heavy)
+        let w = max((name as NSString).size(withAttributes: [.font: nameFont]).width,
+                    (top as NSString).size(withAttributes: [.font: altFont]).width,
+                    (bottom as NSString).size(withAttributes: [.font: altFont]).width) + 8
+        return AeroSymbol.image("sua2-\(s.type)-\(name)-\(top)-\(bottom)", size: max(w, 56)) { g, r in
             g.setShadow(offset: .zero, blur: 2, color: UIColor.black.cgColor)
-            let a: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            let t = NSAttributedString(string: name, attributes: a), b = NSAttributedString(string: alt, attributes: a)
-            t.draw(at: CGPoint(x: r.midX - t.size().width / 2, y: r.midY - t.size().height))
-            b.draw(at: CGPoint(x: r.midX - b.size().width / 2, y: r.midY))
+            let na = NSAttributedString(string: name, attributes: [.font: nameFont, .foregroundColor: color])
+            let ta = NSAttributedString(string: top, attributes: [.font: altFont, .foregroundColor: color])
+            let ba = NSAttributedString(string: bottom, attributes: [.font: altFont, .foregroundColor: color])
+            let mid = r.midY + 6
+            na.draw(at: CGPoint(x: r.midX - na.size().width / 2, y: mid - ta.size().height - 2 - na.size().height))
+            ta.draw(at: CGPoint(x: r.midX - ta.size().width / 2, y: mid - ta.size().height - 1))
+            ba.draw(at: CGPoint(x: r.midX - ba.size().width / 2, y: mid + 1))
+            let lw = max(ta.size().width, ba.size().width) + 4
+            color.setFill()
+            UIBezierPath(rect: CGRect(x: r.midX - lw / 2, y: mid - 0.8, width: lw, height: 1.6)).fill()
         }
     }
 }
@@ -761,8 +774,8 @@ final class AeroLayerManager {
             v.image = SpecialLabelAnnotation.image(l.space)
             v.canShowCallout = false
             v.isEnabled = true
-            v.displayPriority = MKFeatureDisplayPriority(rawValue: 400)
-            v.collisionMode = .rectangle
+            v.displayPriority = .required        // floor and ceiling always visible
+            v.collisionMode = .none
             v.centerOffset = .zero
             return
         }

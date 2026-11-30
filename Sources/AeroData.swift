@@ -65,6 +65,8 @@ struct ClassAirspace: Identifiable {
     static func limit(_ val: Any?, _ code: String?, _ desc: String?) -> String {
         let v = (val as? Double).map { Int($0) } ?? (val as? Int) ?? Int("\(val ?? "")")
         let c = (code ?? "").uppercased()
+        if c == "UNLTD" { return "UNL" }
+        if c == "STD", let v { return "FL\(v >= 1000 ? v / 100 : v)" }      // FAA gives flight levels as "180 STD"
         if c == "SFC" || (v == 0 && c != "MSL") { return "SFC" }
         guard let v else { return desc ?? "?" }
         if (desc ?? "").uppercased() == "TNI" || (desc ?? "").uppercased() == "TI" { return "\(v)" }   // to and including
