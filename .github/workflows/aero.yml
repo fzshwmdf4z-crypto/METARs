@@ -1,0 +1,35 @@
+name: Publish aero map data
+on:
+  schedule:
+    - cron: "37 11 * * *"   # daily; republishes only when a new 28-day cycle appears
+  push:
+    paths: [tools/aero_build.py, .github/workflows/aero.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  aero:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip if this cycle is already published
+        id: check
+        run: |
+          EFF=$(python3 -c "import sys;sys.path.insert(0,'tools');from nasr_build import effective;print(effective().isoformat())")
+          CUR=$(gh release download aero-latest -p aero-meta.json -O - 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['effective'])" 2>/dev/null || true)
+          if [ "$CUR" = "$EFF" ] && [ "${{ github.event_name }}" = "schedule" ]; then echo "skip=1" >> $GITHUB_OUTPUT; fi
+      - name: Build
+        if: steps.check.outputs.skip != '1'
+        run: python3 tools/aero_build.py
+      - name: Publish to the aero-latest release
+        if: steps.check.outputs.skip != '1'
+        run: |
+          if ! gh release view aero-latest >/dev/null 2>&1; then
+            gh release create aero-latest --title "Aero map data" \
+              --notes "FAA navaids, fixes, ARTCC boundaries (NASR) and class airspace (FAA AIS), repackaged for the METARs app." --latest=false
+          fi
+          gh release upload aero-latest aero/*.zlib aero/aero-meta.json --clobber

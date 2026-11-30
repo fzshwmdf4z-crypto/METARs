@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Build map data for the METARs app: navaids, fixes, ARTCC boundaries, class B/C/D/E airspace.
+
+Sources (official FAA):
+  NASR 28-day subscription CSV  https://nfdc.faa.gov/webContent/28DaySub/extra/<DD_Mon_YYYY>_<GROUP>_CSV.zip
+      NAV (NAV_BASE)  FIX (FIX_BASE, FIX_CHRT)  ARB (ARB_BASE, ARB_SEG)
+  FAA AIS open data (ArcGIS)    https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0
+
+Outputs (./aero), JSON compressed with raw DEFLATE:
+  navaids.zlib   [[id, type, name, lat, lon, freq, chan, elev, magvar, status, artccLow, ndbClass], ...]
+  fixes.zlib     [[id, lat, lon, flags, mra], ...]   flags: 1 enroute low, 2 enroute high, 4 terminal (IAP/SID/STAR), 8 VFR, 16 compulsory
+  artcc.zlib     [{"id","name","alt","pts":[lat,lon,lat,lon,...]}, ...]
+  airspace.zlib  [{"c": class, "t": local type, "n": name, "id": ident, "lo","loc","hi","hic", "hrs", "rings": [[lat,lon,...], ...]}, ...]
+  aero-meta.json {"effective", "built", counts}
+"""
+import csv, io, json, os, sys, zipfile, zlib, datetime, urllib.request, urllib.parse, collections
+sys.path.insert(0, os.path.dirname(__file__))
+from nasr_build import effective
+
+UA = {"User-Agent": "METARs-iOS-aero/1.0"}
+OUT = "aero"
+
+def get(url, timeout=300):
+    print("GET", url[:160], flush=True)
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return r.read()
+
+def group(tag, g):
+    z = zipfile.ZipFile(io.BytesIO(get(f"https://nfdc.faa.gov/webContent/28DaySub/extra/{tag}_{g}_CSV.zip")))
+    t = {}
+    for n in z.namelist():
+        base = os.path.basename(n).rsplit(".", 1)[0]
+        if n.lower().endswith(".csv") and "STRUCTURE" not in base.upper():
+            t[base] = list(csv.DictReader(io.StringIO(z.read(n).decode("latin-1"), newline="")))
+    return t
+
+def f(v, nd=5):
+    try: return round(float(v), nd)
+    except (TypeError, ValueError): return None
+
+def i(v):
+    try: return int(float(v))
+    except (TypeError, ValueError): return None
+
+def pack(obj, name):
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    data = c.compress(raw) + c.flush()
+    open(os.path.join(OUT, name), "wb").write(data)
+    print(f"{name}: {len(raw)} bytes raw, {len(data)} compressed", flush=True)
+
+def navaids(tag):
+    rows = group(tag, "NAV")["NAV_BASE"]
+    out, types = [], collections.Counter()
+    for r in rows:
+        t = r["NAV_TYPE"].strip()
+        st = r["NAV_STATUS"].upper()
+        if t in ("VOT", "FAN MARKER", "MARINE NDB") or "SHUTDOWN" in st or "DECOMMISSION" in st:
+            continue
+        lat, lon = f(r["LAT_DECIMAL"]), f(r["LONG_DECIMAL"])
+        if lat is None or lon is None: continue
+        mv = i(r["MAG_VARN"])
+        if mv is not None and r["MAG_VARN_HEMIS"].strip() == "E": mv = -mv   # store as west-positive like charts? keep sign: W positive
+        types[t] += 1
+        out.append([r["NAV_ID"].strip(), t, r["NAME"].strip(), lat, lon, r["FREQ"].strip(), r["CHAN"].strip(),
+                    f(r["ELEV"], 0), mv, r["NAV_STATUS"].strip(), r["LOW_ALT_ARTCC_ID"].strip(), r["NDB_CLASS_CODE"].strip()])
+    print("navaid types", dict(types), flush=True)
+    return out
+
+def fixes(tag):
+    g = group(tag, "FIX")
+    charts = collections.defaultdict(set)
+    for r in g.get("FIX_CHRT", []):
+        charts[(r["FIX_ID"], r["STATE_CODE"])].add(r["CHARTING_TYPE_DESC"].upper())
+    out, kinds = [], collections.Counter()
+    for r in g["FIX_BASE"]:
+        lat, lon = f(r["LAT_DECIMAL"]), f(r["LONG_DECIMAL"])
+        if lat is None or lon is None: continue
+        c = set(x.strip().upper() for x in r.get("CHARTS", "").split(",") if x.strip()) | charts[(r["FIX_ID"], r["STATE_CODE"])]
+        kinds.update(c)
+        flags = 0
+        if any("ENROUTE LOW" in x or x == "LOW" for x in c): flags |= 1
+        if any("ENROUTE HIGH" in x or x == "HIGH" for x in c): flags |= 2
+        if any(k in x for x in c for k in ("IAP", "STAR", "SID", "DP", "APPROACH", "DEPARTURE", "ARRIVAL")): flags |= 4
+        if any("VFR" in x or "SECTIONAL" in x or "TAC" in x or "HELICOPTER" in x for x in c) or r["FIX_USE_CODE"].upper().startswith("VFR"): flags |= 8
+        if r.get("COMPULSORY", "").strip() not in ("", "N"): flags |= 16
+        if flags == 0: continue          # not on any chart
+        out.append([r["FIX_ID"].strip(), lat, lon, flags, i(r["MIN_RECEP_ALT"])])
+    print("fix chart kinds", kinds.most_common(30), flush=True)
+    print("fix use codes", collections.Counter(r["FIX_USE_CODE"] for r in g["FIX_BASE"]).most_common(15), flush=True)
+    return out
+
+def artcc(tag):
+    g = group(tag, "ARB")
+    names = {r["LOCATION_ID"]: r["LOCATION_NAME"] for r in g["ARB_BASE"]}
+    segs = collections.defaultdict(list)
+    print("ARB altitude/type", collections.Counter((r["ALTITUDE"], r["TYPE"]) for r in g["ARB_SEG"]).most_common(20), flush=True)
+    for r in g["ARB_SEG"]:
+        lat, lon = f(r["LAT_DECIMAL"], 4), f(r["LONG_DECIMAL"], 4)
+        if lat is None or lon is None: continue
+        segs[(r["LOCATION_ID"], r["ALTITUDE"].strip(), r["TYPE"].strip())].append((i(r["POINT_SEQ"]) or 0, lat, lon))
+    out = []
+    for (loc, alt, typ), pts in sorted(segs.items()):
+        pts.sort()
+        flat = []
+        for _, la, lo in pts: flat += [la, lo]
+        out.append({"id": loc, "name": names.get(loc, r.get("LOCATION_NAME", loc)), "alt": alt, "type": typ, "pts": flat})
+    return out
+
+def airspace():
+    base = "https://services6.arcgis.com/ssFJjBXIUyZDrSYZ/arcgis/rest/services/Class_Airspace/FeatureServer/0/query"
+    fields = "IDENT,NAME,CLASS,LOCAL_TYPE,TYPE_CODE,UPPER_VAL,UPPER_CODE,UPPER_DESC,LOWER_VAL,LOWER_CODE,LOWER_DESC,WKHR_RMK,SECTOR"
+    feats, offset = [], 0
+    print("classes:", get(base + "?" + urllib.parse.urlencode({"where": "1=1", "outFields": "CLASS,LOCAL_TYPE",
+          "returnDistinctValues": "true", "returnGeometry": "false", "f": "json"}), 120)[:2000].decode(errors="replace"), flush=True)
+    while True:
+        q = {"where": "CLASS IN ('B','C','D','E')", "outFields": fields, "outSR": "4326", "f": "geojson",
+             "geometryPrecision": "4", "maxAllowableOffset": "0.0003", "resultOffset": str(offset),
+             "resultRecordCount": "500", "orderByFields": "OBJECTID"}
+        page = json.loads(get(base + "?" + urllib.parse.urlencode(q), 300))
+        fs = page.get("features", [])
+        feats += fs
+        print("page", offset, len(fs), flush=True)
+        if len(fs) < 500 and not page.get("exceededTransferLimit"): break
+        if not fs: break
+        offset += len(fs)
+    out, kinds = [], collections.Counter()
+    for ft in feats:
+        p, geom = ft.get("properties") or {}, ft.get("geometry") or {}
+        cls, lt = (p.get("CLASS") or "").strip(), (p.get("LOCAL_TYPE") or "").strip()
+        kinds[(cls, lt)] += 1
+        # Class E: keep only surface areas (E2) and E4 extensions; E5 covers most of the country.
+        if cls == "E" and not any(k in lt.upper() for k in ("E2", "E3", "E4", "SURFACE", "EXTENSION")): continue
+        polys = geom.get("coordinates", [])
+        if geom.get("type") == "Polygon": polys = [polys]
+        elif geom.get("type") != "MultiPolygon": continue
+        rings = []
+        for poly in polys:
+            for ring in poly:
+                flat = []
+                for lon, lat, *_ in ring: flat += [round(lat, 4), round(lon, 4)]
+                rings.append(flat)
+        out.append({"c": cls, "t": lt, "n": (p.get("NAME") or "").strip(), "id": (p.get("IDENT") or "").strip(),
+                    "lo": p.get("LOWER_VAL"), "loc": p.get("LOWER_CODE"), "lod": p.get("LOWER_DESC"),
+                    "hi": p.get("UPPER_VAL"), "hic": p.get("UPPER_CODE"), "hid": p.get("UPPER_DESC"),
+                    "hrs": p.get("WKHR_RMK"), "rings": rings})
+    print("airspace kinds", kinds.most_common(), flush=True)
+    return out
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    eff = effective()
+    tag = eff.strftime("%d_%b_%Y")
+    n, fx, a, cls = navaids(tag), fixes(tag), artcc(tag), airspace()
+    pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
+    meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls)}
+    json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
+    print(meta)
+    # Spot checks
+    for nid in ("CAM", "ALB", "GDM", "TOP"):
+        print("navaid", [x for x in n if x[0] == nid][:2])
+    print("BOS class B", [(x["c"], x["n"], x["lo"], x["hi"]) for x in cls if x["id"] == "BOS"][:6])
+
+if __name__ == "__main__":
+    main()
