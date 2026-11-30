@@ -1,0 +1,11 @@
+name: Probe aero data
+on:
+  push:
+    paths: [tools/aero_probe.py, .github/workflows/aero-probe.yml]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/aero_probe.py
