@@ -293,8 +293,8 @@ VFR sectional, IFR enroute low and IFR enroute high are saved as PNG tiles from 
 
 | Area | Layer (default zoom) | Tiles (approx.) | Size (approx.) |
 |---|---|---|---|
-| Northeast 40–47.6°N, 80–66.8°W | VFR sectional (z11) | ~8,500 | ~300 MB |
-| | IFR low (z10) | ~2,200 | ~50 MB |
-| | IFR high (z9, full) | ~600 | ~10 MB |
+| Northeast 40–47.6°N, 80–66.8°W | VFR sectional (z11) | 6,246 | ~220 MB |
+| | IFR low (z10) | 1,610 | ~35 MB |
+| | IFR high (z9, full) | 432 | ~6 MB |
 
 Tile sizes are estimates and haven't been measured. The app shows real totals after a download. Saved tiles are tagged with the 56-day chart cycle (anchor 2026-11-26) and flagged expired after it ends. A download in a new cycle starts over.
