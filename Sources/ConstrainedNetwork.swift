@@ -41,7 +41,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .tpp: return "Chart index (d-TPP)"
         case .chartPDF: return "Approach plates / diagrams"
         case .kneeboard: return "AOPA kneeboard"
-        case .chartTiles: return "VFR sectional, IFR low, IFR high charts"
+        case .chartTiles: return "VFR sectional, TAC, IFR low, IFR high charts"
         case .obstacles: return "Obstacles (DOF)"
         case .terrain: return "Terrain (SRTM)"
         case .gairmet: return "G-AIRMETs"
@@ -70,7 +70,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .tpp: return "Saved index only"
         case .chartPDF: return "Offline airports only"
         case .kneeboard: return "Offline airports only"
-        case .chartTiles: return "Downloaded charts only (About → Constrained network → charts). TAC and Topo use whatever the browser cache kept"
+        case .chartTiles: return "Tiles saved while browsing or by area download; Topo uses whatever the web cache kept"
         case .obstacles: return "Saved file only; no download"
         case .terrain: return "Saved tiles only; no download"
         case .gairmet: return "Large national polygons (50–500 KB)"
@@ -315,7 +315,7 @@ final class ConstrainedPrepStore: ObservableObject {
         }
 
         if !ChartDownloadStore.shared.enabled.isEmpty {
-            step = "Charts (VFR / IFR low / IFR high)"
+            step = "Charts (area download)"
             await ChartDownloadStore.shared.downloadSelected()
             log.append("✓ " + (ChartDownloadStore.shared.status ?? "Charts done"))
         }
@@ -463,9 +463,10 @@ struct ConstrainedNetworkView: View {
         case .obstacles: return obstacles.meta == nil ? "Not saved" : (obstacles.isExpired ? "Saved, expired" : "Saved")
         case .terrain: return terrain.downloaded.isEmpty ? "Not saved" : "\(terrain.downloaded.count) tiles"
         case .chartTiles:
-            let m = ChartDownloadStore.shared.meta
-            let parts = ChartDownloadStore.layers.compactMap { l in
-                m[l.rawValue].map { "\(l.title) \(ByteCountFormatter.string(fromByteCount: Int64($0.bytes), countStyle: .file))\($0.expired ? " (expired)" : "")" }
+            let st = ChartDownloadStore.shared
+            let parts = ChartDownloadStore.layers.compactMap { l -> String? in
+                if let c = st.current(l) { return "\(l.title) \(ByteCountFormatter.string(fromByteCount: Int64(c.bytes), countStyle: .file))" }
+                return st.expiredCycles(l).isEmpty ? nil : "\(l.title) expired"
             }
             return parts.isEmpty ? "Not saved" : parts.joined(separator: " · ")
         default: return nil

@@ -30,6 +30,7 @@ struct RootView: View {
         }
         .task {
             _ = NetworkModeStore.shared   // start watching the network path
+            _ = ChartDownloadStore.shared // scan saved chart tiles
             await NASRStore.shared.loadIndex()
             await DATISStore.shared.refreshIfNeeded()
             await TPPStore.shared.load()

@@ -9,6 +9,7 @@ struct AboutView: View {
     @ObservedObject private var datis = DATISStore.shared
     @ObservedObject private var pilot = PilotStore.shared
     @ObservedObject private var netMode = NetworkModeStore.shared
+    @ObservedObject private var chartDL = ChartDownloadStore.shared
     @State private var refreshTick = 0
     @State private var confirmClearAll = false
 
@@ -78,7 +79,13 @@ struct AboutView: View {
                     NavigationLink {
                         ChartDownloadsView()
                     } label: {
-                        Label("Chart downloads (VFR / IFR)", systemImage: "map")
+                        HStack {
+                            Label("Chart downloads (VFR / IFR)", systemImage: "map")
+                            Spacer()
+                            if let e = chartDL.expirySummary {
+                                Text(e.text).font(.caption).foregroundStyle(e.warn ? .orange : .secondary)
+                            }
+                        }
                     }
                 } footer: {
                     Text("Satellite and other ultra-constrained links: which sources stay live, and saving data on Wi-Fi beforehand.")

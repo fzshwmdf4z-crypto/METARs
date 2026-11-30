@@ -101,8 +101,9 @@ final class ChartTileOverlay: MKTileOverlay {
                 var a = target
                 for _ in 0..<5 where a.z > 0 {
                     a.z -= 1; a.x /= 2; a.y /= 2
-                    if let d = ChartTileStore.read(key, z: a.z, x: a.x, y: a.y) {
-                        result(Self.crop(d, from: a, to: path), nil); return
+                    if let hit = ChartTileStore.read(key, z: a.z, x: a.x, y: a.y) {
+                        if hit.expired { ChartDownloadStore.noteExpiredServed(key) }
+                        result(Self.crop(hit.data, from: a, to: path), nil); return
                     }
                 }
             }
@@ -110,10 +111,21 @@ final class ChartTileOverlay: MKTileOverlay {
         }
     }
 
+    /// Saved tile for this cycle → network (saved as you browse) → expired saved tile.
     private func fetch(_ p: MKTileOverlayPath, _ done: @escaping (Data?) -> Void) {
-        if let key, let d = ChartTileStore.read(key, z: p.z, x: p.x, y: p.y) { done(d); return }
+        let hit = key.flatMap { ChartTileStore.read($0, z: p.z, x: p.x, y: p.y) }
+        if let hit, !hit.expired { done(hit.data); return }
+        let key = self.key
         Self.session.dataTask(with: Self.request(url(forTilePath: p))) { data, resp, _ in
-            done((resp as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
+            if (resp as? HTTPURLResponse)?.statusCode == 200, let data {
+                if let key { ChartTileStore.save(key, z: p.z, x: p.x, y: p.y, data: data) }
+                done(data)
+            } else if let hit, let key {
+                ChartDownloadStore.noteExpiredServed(key)
+                done(hit.data)
+            } else {
+                done(nil)
+            }
         }.resume()
     }
 
@@ -584,6 +596,7 @@ struct AviationMapView: UIViewRepresentable {
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             applyHeading(mapView)
             onRegion(mapView.region)
+            ChartAutoFill.shared.viewed(mapView, layer: layer)
         }
 
         init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void,
@@ -809,6 +822,7 @@ struct MapScreen: View {
     @AppStorage("mapLayer") private var layerRaw = ChartLayer.vfr.rawValue
     @AppStorage("mapRadar") private var radar = false
     @ObservedObject private var netMode = NetworkModeStore.shared
+    @ObservedObject private var chartDL = ChartDownloadStore.shared
     @AppStorage("mapShowUser") private var showUser = false
     @State private var panelOpen = true
     @State private var query = ""
@@ -849,12 +863,22 @@ struct MapScreen: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            Text(layer.tiles != nil && layer != .topo ? "Charts: FAA AIS" : layer == .topo ? "Topo: USGS" : "")
-                .font(.caption2)
-                .padding(4)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 4))
-                .padding(6)
-                .opacity(layer.tiles == nil ? 0 : 1)
+            VStack(alignment: .leading, spacing: 4) {
+                if chartDL.expiredInUse.contains(layer.rawValue) {
+                    Label("Some \(layer.title) tiles are from an expired chart cycle", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 5))
+                        .onTapGesture { chartDL.clearExpiredInUse() }
+                }
+                Text(layer.tiles != nil && layer != .topo ? "Charts: FAA AIS" : layer == .topo ? "Topo: USGS" : "")
+                    .font(.caption2)
+                    .padding(4)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 4))
+                    .opacity(layer.tiles == nil ? 0 : 1)
+            }
+            .padding(6)
         }
         .sheet(item: $selected) { entry in
             NavigationStack {

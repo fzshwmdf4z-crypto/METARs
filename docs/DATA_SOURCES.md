@@ -44,7 +44,7 @@ All repackaged files are served from:
 | 11 | Chart index (d-TPP) | aeronav.faa.gov | Cached per 28-day cycle | First use / new cycle | ~10–15 MB XML (approx.) | ~1–2 MB JSON |
 | 12 | Chart PDFs | aeronav.faa.gov | Live, or saved via "Download for offline" | When a chart is opened | 100–500 KB per chart (approx.) | Only offline airports |
 | 13 | AOPA kneeboard | aopa.org (your login) | Live, or saved offline | When opened | 200 KB–1 MB (approx.) | Only offline airports |
-| 14 | Map chart tiles (VFR/TAC/IFR) | FAA AIS ArcGIS tile services | Live tiles | As you pan/zoom | 15–60 KB per tile; ~0.5–1.5 MB per screenful (approx.) | URL cache up to 300 MB |
+| 14 | Map chart tiles (VFR/TAC/IFR low/IFR high) | FAA AIS ArcGIS tile services | Saved to disk per 56-day cycle: as you browse, fill-in around the view, or area download | As you pan/zoom; fill-in 2 s after the map stops (≤ 350 tiles); area download on demand | 15–60 KB per tile; ~0.5–1.5 MB per screenful; fill-in up to ~5–12 MB per view (approx.) | Application Support/ChartTiles, auto-save limit 2 GB (setting) |
 | 15 | Topo tiles | USGS National Map | Live tiles | As you pan/zoom | Similar to #14 | Same cache |
 | 16 | Radar tiles | Iowa Environmental Mesonet | Live tiles | As you pan/zoom while Radar is on | 5–40 KB per tile (approx.) | Same cache |
 | 17 | Obstacles (DOF) | GitHub release `dof-latest` (from FAA DOF) | Cached per 56-day cycle, manual | Download / Re-pull in About | **10.4 MB measured** | 10.4 MB file; ~25 MB in memory while shown |
@@ -156,8 +156,9 @@ All repackaged files are served from:
 
 * Tiles past the native zoom are produced by enlarging the parent tile, so there are no extra
   downloads there.
-* A dedicated URL cache (30 MB memory, **300 MB disk**) keeps viewed tiles; cached tiles
-  are reused before going to the network.
+* **VFR sectional, TAC, IFR low and IFR high** tiles are saved as files (see "Chart tiles on the
+  phone" below) and read before the network. Topo and radar use a URL cache (30 MB memory,
+  300 MB disk), which iOS may clear.
 
 ### 3.10 Garmin GDL 39 (local, Bluetooth)
 
@@ -231,7 +232,8 @@ and uploads the result to a release with `gh release upload --clobber`.
 | Offline airports (charts, kneeboard, airport data) | Application Support/Offline | 2–20 MB per airport | End of the 28-day cycle (shown as EXPIRED) |
 | Obstacles (DOF) | Application Support/Obstacles | 10.4 MB | Next FAA release (shown as EXPIRED) |
 | Terrain + pyramid | Application Support/Terrain | ~84 MB + ~23 MB | Never |
-| Map tile cache | URL cache | up to 300 MB | Managed by iOS |
+| VFR/TAC/IFR chart tiles | Application Support/ChartTiles/<layer>/c<cycle> | Grows as you browse; auto-save stops at 2 GB (setting); area downloads ~6–220 MB per chart for the Northeast | 56-day chart cycle (expiry shown in About); one expired cycle kept as offline fallback, older deleted |
+| Topo / radar tile cache | URL cache | up to 300 MB | Managed by iOS |
 | Settings, favorites, aircraft | UserDefaults | under 100 KB | n/a |
 | Pilot profile, NOTAM API keys | Keychain (this device only) | under 10 KB | n/a |
 
@@ -248,13 +250,14 @@ Application Support data is only removed from About or by deleting the app.
 | Opening an airport page (state file, METAR, NOTAMs, D-ATIS) | 0.05–0.8 MB (state file only once per cycle) |
 | Opening an approach chart | 0.1–0.5 MB |
 | One-time downloads in About: obstacles + Northeast terrain | ~95 MB (use Wi-Fi) |
-| Map, one hour, VFR chart + METAR + TFR, moderate panning | ~10–40 MB (fewer once tiles are cached) |
+| Map, one hour, VFR chart + METAR + TFR, moderate panning | ~10–40 MB, plus ~5–12 MB per settled view for fill-in (none for tiles already saved this cycle) |
+| Area download, Northeast, VFR z11 + IFR low z10 + IFR high z9 | ~260 MB (use Wi-Fi) |
 | Live traffic, 10 s polling, 40 nm, one hour | ~4–30 MB (360 polls × 10–80 KB) |
 | Winds for a route | ~0.05–0.15 MB |
 | GDL 39 in flight | No internet data |
 
 **Offline (no cell coverage):** airports saved with "Download for offline" (data, charts,
-kneeboard), obstacles, terrain, cached map tiles and GDL 39 GPS/traffic all keep working.
+kneeboard), obstacles, terrain, chart tiles saved this cycle (or the last, flagged expired) and GDL 39 GPS/traffic all keep working.
 METARs, map weather, TFRs, winds, D-ATIS, NOTAMs and adsb.fi need a connection.
 
 ---
@@ -279,22 +282,32 @@ Turns on automatically when iOS reports an ultra-constrained (carrier satellite)
 |---|---|
 | **Live** (small) | METARs (Route tab), map METAR/TAF (only when the view is ≤ 2°), PIREPs, SIGMET/AIRMET (every 15 min), D-ATIS text, NOTAMs, TFR list (~10 KB), winds aloft |
 | **Local** | GDL 39 over Bluetooth |
-| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), downloaded VFR sectional / IFR low / IFR high tiles, obstacles, terrain (TAC/Topo: whatever the URL cache kept) |
+| **Saved data only** | TFR shapes, NASR airport data, d-TPP index, chart PDFs and AOPA kneeboards (offline airports), saved VFR sectional / TAC / IFR low / IFR high tiles, obstacles, terrain (Topo: whatever the URL cache kept) |
 | **Off** | G-AIRMETs, NAVAID layer, adsb.fi traffic, radar tiles, embedded web pages |
 | **Not controlled** | Apple satellite/street base map (iOS manages it) |
 
-**Prepare on Wi-Fi** saves: the NASR index plus every state file (~7 MB), the d-TPP index, the D-ATIS list, TFR shapes, offline packages for route and favorite airports, chart tiles for the current map layer (zoom 5 to the chosen level, within the chosen radius of the route/favorite airports and your position), obstacles, and optionally terrain.
+**Prepare on Wi-Fi** saves: the NASR index plus every state file (~7 MB), the d-TPP index, the D-ATIS list, TFR shapes, offline packages for route and favorite airports, an area download of the charts selected in Chart downloads, obstacles, and optionally terrain.
 
 **Entitlement:** `com.apple.developer.networking.carrier-constrained.app-optimized = true` is declared in `project.yml` and embedded in the build by ad-hoc signing in CI. It only takes effect if the signing profile allows it. Free Apple ID profiles from SideStore usually don't, so it may be removed at install.
 
-### Chart downloads (About → Chart downloads)
+### Chart tiles on the phone (About → Chart downloads)
 
-VFR sectional, IFR enroute low and IFR enroute high are saved as PNG tiles from the same FAA AIS ArcGIS tile services the map uses (§3.9). They're stored in `Application Support/ChartTiles/<layer>/<z>/<x>_<y>.png`, excluded from iCloud backup, and `ChartTileOverlay` reads them before the network. When you zoom past the saved detail, the map enlarges the nearest saved coarser tile (up to 5 levels).
+VFR sectional, TAC, IFR enroute low and IFR enroute high come from the FAA AIS ArcGIS tile services (§3.9) and are saved as PNG files in `Application Support/ChartTiles/<layer>/c<yyyyMMdd>/<z>/<x>_<y>.png`. The middle folder is the 56-day chart cycle (anchor 2026-11-26). The folder is excluded from iCloud backup. They get there three ways:
 
-| Area | Layer (default zoom) | Tiles (approx.) | Size (approx.) |
+1. **Save as you browse** (on by default): every tile the map downloads is written to the current-cycle folder. Looking over a route before a flight caches exactly what you saw.
+2. **Fill in around the view** (on by default; optional Wi-Fi only): 2 s after the map stops moving, the app saves the visible area plus 15% margin from 3 zoom levels coarser to 2 finer. It goes no deeper than the chart's download detail + 1 and no more than 350 tiles per view, coarse levels first, 4 at a time at background priority. Tiles already saved are skipped. Panning again cancels it.
+3. **Area download** (button): every tile for Northeast or for a radius around route/favorite airports, from zoom 5 to the detail set per chart. It skips tiles already saved this cycle, ignores the auto-save limit, and retries failures once.
+
+Steps 1 and 2 stop when saved charts reach the auto-save limit (default 2 GB). Nothing is fetched in constrained mode.
+
+**Reading order on the map:** saved tile for this cycle → network (and save it) → saved tile from the expired cycle (the map shows an orange "expired chart cycle" note) → the nearest saved coarser tile, enlarged (up to 5 levels).
+
+**Expiry:** About shows each chart's tiles and size for this cycle and the cycle end date, in orange within 7 days. Expired cycles are listed separately. One expired cycle is kept as an offline fallback; older ones are deleted on the next scan.
+
+| Area download, Northeast 40–47.6°N, 80–66.8°W | Default zoom | Tiles | Size (approx.) |
 |---|---|---|---|
-| Northeast 40–47.6°N, 80–66.8°W | VFR sectional (z11) | 6,246 | ~220 MB |
-| | IFR low (z10) | 1,610 | ~35 MB |
-| | IFR high (z9, full) | 432 | ~6 MB |
+| VFR sectional | 11 | 6,246 | ~220 MB |
+| IFR low | 10 | 1,610 | ~35 MB |
+| IFR high | 9 (full) | 432 | ~6 MB |
 
-Tile sizes are estimates and haven't been measured. The app shows real totals after a download. Saved tiles are tagged with the 56-day chart cycle (anchor 2026-11-26) and flagged expired after it ends. A download in a new cycle starts over.
+Tile counts are exact for the box. Sizes are estimates until a download reports real totals.
