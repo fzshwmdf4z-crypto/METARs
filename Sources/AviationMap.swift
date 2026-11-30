@@ -323,6 +323,7 @@ struct AviationMapView: UIViewRepresentable {
     var onRegion: (MKCoordinateRegion) -> Void
     var aeroVersion: Int = 0
     var onAero: (AeroTarget) -> Void = { _ in }
+    var onAirspace: ([AirspaceItem]) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -351,6 +352,7 @@ struct AviationMapView: UIViewRepresentable {
         c.onSelect = onSelect
         c.onTFR = onTFR
         c.onAero = onAero
+        c.onAirspace = onAirspace
         c.onWx = onWx
         c.onRegion = onRegion
 
@@ -600,6 +602,7 @@ struct AviationMapView: UIViewRepresentable {
         var aeroVersion = -1
         var aeroLayer: ChartLayer?
         var onAero: (AeroTarget) -> Void = { _ in }
+        var onAirspace: ([AirspaceItem]) -> Void = { _ in }
         private enum Drag { case insert(after: Int), move(index: Int) }
         private var drag: Drag?
         private var band: RubberBandLine?
@@ -637,6 +640,16 @@ struct AviationMapView: UIViewRepresentable {
             if let a = view.annotation as? AeroPointAnnotation {
                 mapView.deselectAnnotation(a, animated: false)
                 onAero(.from(a, point: mapView.convert(a.coordinate, toPointTo: mapView)))
+                return
+            }
+            if let l = view.annotation as? AirspaceLabelAnnotation {
+                mapView.deselectAnnotation(l, animated: false)
+                onAirspace([.cls(l.space)])
+                return
+            }
+            if let l = view.annotation as? SpecialLabelAnnotation {
+                mapView.deselectAnnotation(l, animated: false)
+                onAirspace([.sua(l.space)])
                 return
             }
             if let f = view.annotation as? FocusAnnotation {
@@ -797,6 +810,20 @@ struct AviationMapView: UIViewRepresentable {
                     return
                 }
             }
+            // Airspace boundary lines (class, special use, ARTCC): tap the line for what it is.
+            let tolerance = 18 * map.visibleMapRect.width / Double(max(map.bounds.width, 1))
+            var hits: [AirspaceItem] = []
+            for o in map.overlays {
+                guard o is AirspacePolygon || o is SpecialPolygon || o is ArtccLine,
+                      o.boundingMapRect.insetBy(dx: -tolerance, dy: -tolerance).contains(mp),
+                      let r = map.renderer(for: o) as? MKOverlayPathRenderer, let path = r.path else { continue }
+                let stroke = path.copy(strokingWithWidth: CGFloat(tolerance * 2), lineCap: .round, lineJoin: .round, miterLimit: 1)
+                guard stroke.contains(r.point(for: mp)) else { continue }
+                if let p = o as? AirspacePolygon, let s = p.space, !hits.contains(where: { $0.id == "c\(s.index)" }) { hits.append(.cls(s)) }
+                if let p = o as? SpecialPolygon, let s = p.space, !hits.contains(where: { $0.id == "s\(s.index)" }) { hits.append(.sua(s)) }
+                if let l = o as? ArtccLine, let b = l.boundary, !hits.contains(where: { $0.id == b.id }) { hits.append(.artcc(b)) }
+            }
+            if !hits.isEmpty { onAirspace(hits); return }
             for o in map.overlays.reversed() {
                 guard let poly = o as? TFRPolygon, poly.boundingMapRect.contains(mp),
                       let r = map.renderer(for: poly) as? MKPolygonRenderer else { continue }
@@ -997,9 +1024,10 @@ struct MapScreen: View {
     private var aeroKey: Int { aeroSettings.version &+ aeroStore.version &* 7919 &+ userWpts.waypoints.count &* 104_729 }
 
     enum AeroSheet: Identifiable {
-        case info(AeroTarget), airspace(AeroTarget), weather(AeroTarget), editRoute
+        case info(AeroTarget), airspace(AeroTarget), weather(AeroTarget), editRoute, items([AirspaceItem])
         var id: String {
             switch self {
+            case .items(let i): return "x" + i.map(\.id).joined(separator: ",")
             case .info(let t): return "i\(t.id)"
             case .airspace(let t): return "a\(t.id)"
             case .weather(let t): return "w\(t.id)"
@@ -1049,7 +1077,8 @@ struct MapScreen: View {
                             onWx: { selectedWx = $0 },
                             onRegion: { r in region = r; scheduleWx() },
                             aeroVersion: aeroKey,
-                            onAero: { radial = $0 })
+                            onAero: { radial = $0 },
+                            onAirspace: { aeroSheet = .items($0) })
                 .ignoresSafeArea(edges: .top)
 
             GeometryReader { geo in
@@ -1082,6 +1111,7 @@ struct MapScreen: View {
                     case .airspace(let t): AirspaceAtPointView(coordinate: t.coordinate, title: t.isBarePoint ? "Point" : t.entry.id, airportEntry: t.entry.isAirport && !t.isBarePoint ? t.entry : nil)
                     case .weather(let t): StationWxView(entry: t.entry)
                     case .editRoute: RouteEditorView()
+                    case .items(let i): AirspaceItemsView(items: i)
                     }
                 }
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { aeroSheet = nil } } }

@@ -424,7 +424,10 @@ final class SpecialLabelAnnotation: NSObject, MKAnnotation {
     }
     static func image(_ s: SpecialAirspace) -> UIImage {
         let color = AeroColor.special(s.type)
-        let name = s.name.replacingOccurrences(of: " MOA", with: "")
+        // Always say what it is: "TUPPER SOUTH MOA", "R-5201 RESTRICTED", "W-105 WARNING".
+        let upperName = s.name.uppercased()
+        let typeWord = s.typeName.uppercased()
+        let name = upperName.contains(typeWord) || (s.type == "MOA" && upperName.hasSuffix("MOA")) ? upperName : "\(upperName) \(typeWord)"
         let alt = "\(AirspaceLabelAnnotation.hundreds(s.upper))/\(AirspaceLabelAnnotation.hundreds(s.lower))"
         let font = UIFont.systemFont(ofSize: 10, weight: .heavy)
         let w = max((name as NSString).size(withAttributes: [.font: font]).width,
@@ -748,7 +751,7 @@ final class AeroLayerManager {
         if let l = annotation as? AirspaceLabelAnnotation {
             v.image = AirspaceLabelAnnotation.image(l.space)
             v.canShowCallout = false
-            v.isEnabled = false          // taps go through to the map
+            v.isEnabled = true           // tap for details
             v.displayPriority = .required        // every section keeps its floor/ceiling
             v.collisionMode = .none
             v.centerOffset = .zero
@@ -757,7 +760,7 @@ final class AeroLayerManager {
         if let l = annotation as? SpecialLabelAnnotation {
             v.image = SpecialLabelAnnotation.image(l.space)
             v.canShowCallout = false
-            v.isEnabled = false
+            v.isEnabled = true
             v.displayPriority = MKFeatureDisplayPriority(rawValue: 400)
             v.collisionMode = .rectangle
             v.centerOffset = .zero
@@ -1032,6 +1035,88 @@ struct Sector: Shape {
 extension UIColor { var swiftUI: Color { Color(uiColor: self) } }
 
 // MARK: - Sheets
+
+/// Something tapped on the map: a label or a boundary line.
+enum AirspaceItem: Identifiable {
+    case cls(ClassAirspace), sua(SpecialAirspace), artcc(ArtccBoundary)
+    var id: String {
+        switch self {
+        case .cls(let a): return "c\(a.index)"
+        case .sua(let a): return "s\(a.index)"
+        case .artcc(let a): return a.id
+        }
+    }
+}
+
+struct AirspaceItemsView: View {
+    let items: [AirspaceItem]
+    var body: some View {
+        List {
+            ForEach(items) { item in
+                switch item {
+                case .cls(let a):
+                    Section {
+                        row("Floor", a.lower)
+                        row("Ceiling", a.upper)
+                        if let h = a.hours, !h.isEmpty { row("Hours", h) }
+                        if !a.ident.isEmpty { row("Airport", a.ident) }
+                        Text(explain(a)).font(.caption).foregroundStyle(.secondary)
+                    } header: {
+                        Text("\(a.title) · \(a.name.capitalized)").foregroundStyle(Color(uiColor: AeroColor.airspace(a.cls)))
+                    }
+                case .sua(let u):
+                    Section {
+                        row("Floor", u.lower)
+                        row("Ceiling", u.upper)
+                        if let t = u.times, !t.isEmpty { row("Times of use", t) }
+                        if let a = u.agency, !a.isEmpty { row("Controlling agency", a.capitalized) }
+                        if let c = u.comm, !c.isEmpty { row("Contact", c.capitalized) }
+                        if let r = u.remarks, !r.isEmpty { Text(r).font(.caption) }
+                        Text(explain(u)).font(.caption).foregroundStyle(.secondary)
+                    } header: {
+                        Text("\(u.typeName) · \(u.name)").foregroundStyle(Color(uiColor: AeroColor.special(u.type)))
+                    }
+                case .artcc(let c):
+                    Section {
+                        row("Center", "\(c.ident) – \(c.name.capitalized)")
+                        row("Stratum", c.altitude.capitalized)
+                        Text("Boundary between air route traffic control centers. Flight following hands you to the next center here.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } header: { Text("ARTCC boundary") }
+                }
+            }
+            Section {} footer: {
+                Text("Altitudes are MSL unless marked AGL. Shapes simplified slightly. Not for navigation; check the chart.")
+            }
+        }
+        .navigationTitle(items.count == 1 ? "Airspace" : "\(items.count) airspaces")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func explain(_ a: ClassAirspace) -> String {
+        switch a.cls {
+        case "B": return "Class B: ATC clearance required (\"cleared into the Class B\"); Mode C within 30 NM."
+        case "C": return "Class C: two-way radio contact with approach before entering; Mode C required."
+        case "D": return "Class D: two-way radio contact with the tower before entering."
+        default: return a.isE5 ? "Class E begins at the floor shown (often 700 ft AGL); Class G below." : "Class E to the surface: weather minimums for controlled airspace apply at the surface."
+        }
+    }
+
+    private func explain(_ u: SpecialAirspace) -> String {
+        switch u.type {
+        case "P": return "Prohibited: flight is not allowed."
+        case "R": return "Restricted: entry needs permission from the controlling agency when active."
+        case "MOA": return "Military operations area: VFR flight allowed but use caution when active; ask ATC."
+        case "W": return "Warning area: hazardous activity, usually offshore."
+        case "A": return "Alert area: high volume of pilot training or unusual activity."
+        default: return ""
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .top) { Text(k); Spacer(); Text(v).foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
+    }
+}
 
 struct AirspaceAtPointView: View {
     let coordinate: CLLocationCoordinate2D
