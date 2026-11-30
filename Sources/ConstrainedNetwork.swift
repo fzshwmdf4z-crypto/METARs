@@ -296,7 +296,7 @@ final class ConstrainedPrepStore: ObservableObject {
         let n = Double(1 << z)
         let x = Int((lon + 180) / 360 * n)
         let r = lat * .pi / 180
-        let y = Int((1 - log(tan(r) + 1 / cos(r)) / .pi) / 2 * n)
+        let y = Int((1 - Foundation.log(tan(r) + 1 / cos(r)) / .pi) / 2 * n)
         let m = (1 << z) - 1
         return (min(max(x, 0), m), min(max(y, 0), m))
     }
