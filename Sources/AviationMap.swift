@@ -769,7 +769,7 @@ struct MapScreen: View {
 
     private var referenceFt: Double {
         if terrainUseGPS, let loc = tracker.location, loc.verticalAccuracy >= 0 {
-            return (loc.altitude * 3.28084 / 100).rounded() * 100
+            return (loc.altitude * 3.28084 / 250).rounded() * 250
         }
         return terrainRefAlt
     }

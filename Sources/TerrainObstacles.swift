@@ -10,6 +10,7 @@ final class ObstacleData {
     let type: [UInt8], flags: [UInt8]
     let types: [String]
     let buckets: [Int: [Int32]]
+    let tallBuckets: [Int: [Int32]]      // ≥ 500 ft AGL, for zoomed-out views
 
     init(raw: Data, types: [String]) {
         let n = raw.count / 14
@@ -17,6 +18,7 @@ final class ObstacleData {
         var ag = [UInt16](repeating: 0, count: n), am = ag
         var ty = [UInt8](repeating: 0, count: n), fl = ty
         var b: [Int: [Int32]] = [:]
+        var tb: [Int: [Int32]] = [:]
         raw.withUnsafeBytes { p in
             for i in 0..<n {
                 let o = i * 14
@@ -28,22 +30,26 @@ final class ObstacleData {
                 am[i] = p.loadUnaligned(fromByteOffset: o + 10, as: UInt16.self)
                 ty[i] = p.load(fromByteOffset: o + 12, as: UInt8.self)
                 fl[i] = p.load(fromByteOffset: o + 13, as: UInt8.self)
-                b[Self.key(Double(la[i]), Double(lo[i])), default: []].append(Int32(i))
+                let k = Self.key(Double(la[i]), Double(lo[i]))
+                b[k, default: []].append(Int32(i))
+                if ag[i] >= 500 { tb[k, default: []].append(Int32(i)) }
             }
         }
         lat = la; lon = lo; agl = ag; amsl = am; type = ty; flags = fl
         self.types = types
         buckets = b
+        tallBuckets = tb
     }
 
     static func key(_ lat: Double, _ lon: Double) -> Int { Int(floor(lat) + 90) * 1000 + Int(floor(lon) + 180) }
 
-    func indices(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [Int32] {
+    func indices(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double, tallOnly: Bool = false) -> [Int32] {
         var out: [Int32] = []
         guard maxLat - minLat < 30, maxLon - minLon < 40 else { return out }
+        let src = tallOnly ? tallBuckets : buckets
         for la in Int(floor(minLat))...Int(floor(maxLat)) {
             for lo in Int(floor(minLon))...Int(floor(maxLon)) {
-                if let b = buckets[Self.key(Double(la), Double(lo))] { out += b }
+                if let b = src[Self.key(Double(la), Double(lo))] { out += b }
             }
         }
         return out
@@ -132,14 +138,18 @@ final class ObstacleStore: ObservableObject {
 
 // MARK: - Terrain (SRTM)
 
-/// Elevation tiles (1°x1°, 1200x1200 cells of 3″, metres). Thread-safe LRU cache.
+/// Elevation tiles (1°x1°) as a max-elevation pyramid: 1200² (3″), 600² (6″), 300² (12″), 150² (24″), 75² (48″).
+/// Each coarser cell holds the HIGHEST elevation inside it, so peaks are never lost when zoomed out.
+/// Coarse levels (12″–48″) stay in memory and are saved to disk; 3″/6″ are decoded on demand (small LRU).
 final class TerrainCache: @unchecked Sendable {
     static let shared = TerrainCache()
+    static let sizes = [1200, 600, 300, 150, 75]
+
     private let lock = NSLock()
-    private var tiles: [String: [Int16]] = [:]
-    private var order: [String] = []
-    private var missing = Set<String>()
-    private let size = 1200
+    private var fine: [Int: [[Int16]]] = [:]      // key -> [level0, level1]
+    private var fineOrder: [Int] = []
+    private var coarse: [Int: [[Int16]]] = [:]    // key -> [level2, level3, level4]
+    private var missing = Set<Int>()
 
     static var dir: URL {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Terrain")
@@ -150,48 +160,115 @@ final class TerrainCache: @unchecked Sendable {
     static func name(lat: Int, lon: Int) -> String {
         "\(lat >= 0 ? "N" : "S")\(String(format: "%02d", abs(lat)))\(lon < 0 ? "W" : "E")\(String(format: "%03d", abs(lon)))"
     }
+    static func key(lat: Int, lon: Int) -> Int { (lat + 90) * 1000 + (lon + 180) }
 
     func invalidate() {
-        lock.lock(); tiles = [:]; order = []; missing = []; lock.unlock()
+        lock.lock(); fine = [:]; fineOrder = []; coarse = [:]; missing = []; lock.unlock()
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: Self.dir.path)) ?? [] where f.hasSuffix(".pyr") {
+            try? FileManager.default.removeItem(at: Self.dir.appendingPathComponent(f))
+        }
     }
 
-    private func tile(_ name: String) -> [Int16]? {
+    /// Pick the coarsest level giving at least ~1 cell per screen pixel at this map zoom.
+    static func level(forZoom z: Int) -> Int {
+        let cellsPerDegree = Double(1 << z) * 256 / 360
+        for l in stride(from: sizes.count - 1, through: 0, by: -1) where Double(sizes[l]) >= cellsPerDegree { return l }
+        return 0
+    }
+
+    static func maxPool(_ g: [Int16], _ n: Int) -> [Int16] {
+        let m = n / 2
+        var out = [Int16](repeating: 0, count: m * m)
+        for r in 0..<m {
+            let a = 2 * r * n, b = (2 * r + 1) * n
+            for c in 0..<m {
+                out[r * m + c] = max(max(g[a + 2 * c], g[a + 2 * c + 1]), max(g[b + 2 * c], g[b + 2 * c + 1]))
+            }
+        }
+        return out
+    }
+
+    /// Grid for a 1° tile at a pyramid level, or nil when the tile isn't on the phone.
+    func grid(lat: Int, lon: Int, level: Int) -> [Int16]? {
+        let k = Self.key(lat: lat, lon: lon)
         lock.lock()
-        if let t = tiles[name] { lock.unlock(); return t }
-        if missing.contains(name) { lock.unlock(); return nil }
+        if missing.contains(k) { lock.unlock(); return nil }
+        if level >= 2, let c = coarse[k] { lock.unlock(); return c[level - 2] }
+        if level < 2, let f = fine[k] { lock.unlock(); return f[level] }
         lock.unlock()
-        guard let blob = try? Data(contentsOf: Self.dir.appendingPathComponent("\(name).ter")),
-              let raw = try? (blob as NSData).decompressed(using: .zlib) as Data,
-              raw.count == size * size * 2 else {
-            lock.lock(); missing.insert(name); lock.unlock()
+
+        let name = Self.name(lat: lat, lon: lon)
+        if level >= 2, let c = loadPyramid(name) {
+            lock.lock(); coarse[k] = c; lock.unlock()
+            return c[level - 2]
+        }
+        guard let full = decodeFull(name) else {
+            lock.lock(); missing.insert(k); lock.unlock()
             return nil
         }
+        var levels = [full]
+        var n = Self.sizes[0]
+        for _ in 1..<Self.sizes.count { levels.append(Self.maxPool(levels.last!, n)); n /= 2 }
+        let c = Array(levels[2...])
+        savePyramid(name, c)
+        lock.lock()
+        coarse[k] = c
+        fine[k] = [levels[0], levels[1]]
+        fineOrder.removeAll { $0 == k }
+        fineOrder.append(k)
+        if fineOrder.count > 6 { fine[fineOrder.removeFirst()] = nil }
+        lock.unlock()
+        return levels[level]
+    }
+
+    private func decodeFull(_ name: String) -> [Int16]? {
+        let size = Self.sizes[0]
+        guard let blob = try? Data(contentsOf: Self.dir.appendingPathComponent("\(name).ter")),
+              let raw = try? (blob as NSData).decompressed(using: .zlib) as Data,
+              raw.count == size * size * 2 else { return nil }
         var g = [Int16](repeating: 0, count: size * size)
         raw.withUnsafeBytes { p in
             for r in 0..<size {
-                var acc: Int32 = 0
+                var acc: Int16 = 0
                 for c in 0..<size {
-                    let v = Int32(p.loadUnaligned(fromByteOffset: (r * size + c) * 2, as: Int16.self))
-                    acc = c == 0 ? v : Int32(Int16(truncatingIfNeeded: acc + v))
-                    g[r * size + c] = Int16(truncatingIfNeeded: acc)
+                    let v = p.loadUnaligned(fromByteOffset: (r * size + c) * 2, as: Int16.self)
+                    acc = c == 0 ? v : acc &+ v
+                    g[r * size + c] = acc
                 }
             }
         }
-        lock.lock()
-        tiles[name] = g
-        order.append(name)
-        if order.count > 16 { tiles[order.removeFirst()] = nil }
-        lock.unlock()
         return g
     }
 
-    /// Elevation in metres at a coordinate, nil if no tile on the phone.
+    private func loadPyramid(_ name: String) -> [[Int16]]? {
+        guard let d = try? Data(contentsOf: Self.dir.appendingPathComponent("\(name).pyr")) else { return nil }
+        let counts = Self.sizes[2...].map { $0 * $0 }
+        guard d.count == counts.reduce(0, +) * 2 else { return nil }
+        var out: [[Int16]] = []
+        var off = 0
+        d.withUnsafeBytes { p in
+            for n in counts {
+                out.append((0..<n).map { p.loadUnaligned(fromByteOffset: off + $0 * 2, as: Int16.self) })
+                off += n * 2
+            }
+        }
+        return out
+    }
+
+    private func savePyramid(_ name: String, _ levels: [[Int16]]) {
+        var d = Data()
+        for l in levels { l.withUnsafeBufferPointer { d.append(Data(buffer: $0)) } }
+        try? d.write(to: Self.dir.appendingPathComponent("\(name).pyr"), options: .atomic)
+    }
+
+    /// Elevation (m) at a point using the finest level (used for spot lookups).
     func elevation(lat: Double, lon: Double) -> Int16? {
         let la = Int(floor(lat)), lo = Int(floor(lon))
-        guard let g = tile(Self.name(lat: la, lon: lo)) else { return nil }
-        let r = min(size - 1, max(0, Int((Double(la + 1) - lat) * Double(size))))
-        let c = min(size - 1, max(0, Int((lon - Double(lo)) * Double(size))))
-        return g[r * size + c]
+        guard let g = grid(lat: la, lon: lo, level: 0) else { return nil }
+        let n = Self.sizes[0]
+        let r = min(n - 1, max(0, Int((Double(la + 1) - lat) * Double(n))))
+        let c = min(n - 1, max(0, Int((lon - Double(lo)) * Double(n))))
+        return g[r * n + c]
     }
 }
 
@@ -286,18 +363,33 @@ final class TerrainOverlay: MKTileOverlay {
     private static func render(_ p: MKTileOverlayPath, _ s: TerrainSettings) -> Data? {
         let n = 256, z = Double(p.z)
         let scale = Double(1 << p.z)
-        // Elevation grid with a 1-pixel border for hillshade
+        let level = TerrainCache.level(forZoom: p.z)
+        let cells = TerrainCache.sizes[level]
+        // Precompute latitude per row and longitude per column (with a 1-pixel border for hillshade)
+        let lats = (-1...n).map { py -> Double in
+            let ty = (Double(p.y) + (Double(py) + 0.5) / Double(n)) / scale
+            return atan(sinh(.pi * (1 - 2 * ty))) * 180 / .pi
+        }
+        let lons = (-1...n).map { px in (Double(p.x) + (Double(px) + 0.5) / Double(n)) / scale * 360 - 180 }
         var e = [Double](repeating: .nan, count: (n + 2) * (n + 2))
         var any = false
-        for py in -1...n {
-            let ty = (Double(p.y) + (Double(py) + 0.5) / Double(n)) / scale
-            let lat = atan(sinh(.pi * (1 - 2 * ty))) * 180 / .pi
-            for px in -1...n {
-                let lon = (Double(p.x) + (Double(px) + 0.5) / Double(n)) / scale * 360 - 180
-                if let v = TerrainCache.shared.elevation(lat: lat, lon: lon) {
-                    e[(py + 1) * (n + 2) + (px + 1)] = Double(v)
-                    any = true
+        var lastKey = Int.min
+        var grid: [Int16]?
+        for (yi, lat) in lats.enumerated() {
+            let la = Int(floor(lat))
+            let rowF = (Double(la + 1) - lat) * Double(cells)
+            let r = min(cells - 1, max(0, Int(rowF)))
+            for (xi, lon) in lons.enumerated() {
+                let lo = Int(floor(lon))
+                let k = TerrainCache.key(lat: la, lon: lo)
+                if k != lastKey {
+                    grid = TerrainCache.shared.grid(lat: la, lon: lo, level: level)
+                    lastKey = k
                 }
+                guard let g = grid else { continue }
+                let c = min(cells - 1, max(0, Int((lon - Double(lo)) * Double(cells))))
+                e[yi * (n + 2) + xi] = Double(g[r * cells + c])
+                any = true
             }
         }
         guard any else { return nil }
@@ -382,7 +474,7 @@ final class ObstacleRenderer: MKOverlayRenderer {
         let refFt = o.settings.referenceFt
         ctx.setLineWidth(CGFloat(1.2 / Double(zoomScale)))
         ctx.setLineJoin(.round)
-        for i32 in d.indices(minLat: se.latitude, maxLat: nw.latitude, minLon: nw.longitude, maxLon: se.longitude) {
+        for i32 in d.indices(minLat: se.latitude, maxLat: nw.latitude, minLon: nw.longitude, maxLon: se.longitude, tallOnly: minAGL >= 500) {
             let i = Int(i32)
             guard d.agl[i] >= minAGL else { continue }
             let mp = MKMapPoint(CLLocationCoordinate2D(latitude: Double(d.lat[i]), longitude: Double(d.lon[i])))
