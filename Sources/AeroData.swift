@@ -422,13 +422,28 @@ final class AeroStore: ObservableObject {
         for (ri, ring) in rings.enumerated() where ring.count > 2 {
             let isHole = rings.enumerated().contains { $0.offset != ri && Self.inside(ring[0], $0.element) }
             if isHole { continue }
-            if let p = Self.pole(ring, rings: rings) { out.append(p) }
+            if let p = Self.pole(ring, rings: rings, avoid: symbols(near: ring)) { out.append(p) }
         }
         labelCache[key] = out
         return out
     }
 
-    private static func pole(_ ring: [CLLocationCoordinate2D], rings: [[CLLocationCoordinate2D]]) -> CLLocationCoordinate2D? {
+    /// Airports, navaids and charted fixes inside a ring's box: label spots keep clear of them.
+    private func symbols(near ring: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+        let minLat = ring.map(\.latitude).min()!, maxLat = ring.map(\.latitude).max()!
+        let minLon = ring.map(\.longitude).min()!, maxLon = ring.map(\.longitude).max()!
+        var out = airports(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+            .filter { $0.use == "PU" }.compactMap(\.coordinate)
+        out += navGrid.query(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon).map(\.coordinate)
+        out += fixGrid.query(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+            .filter { $0.flags & (1 | 8 | 16) != 0 }.map(\.coordinate)
+        return out.filter { $0.latitude >= minLat && $0.latitude <= maxLat && $0.longitude >= minLon && $0.longitude <= maxLon }
+    }
+
+    /// Best spot inside the area: as far as possible from both the edges and nearby symbols, so a
+    /// surface-area label sits beside the airport instead of on top of it.
+    private static func pole(_ ring: [CLLocationCoordinate2D], rings: [[CLLocationCoordinate2D]],
+                             avoid: [CLLocationCoordinate2D] = []) -> CLLocationCoordinate2D? {
         let minLat = ring.map(\.latitude).min()!, maxLat = ring.map(\.latitude).max()!
         let minLon = ring.map(\.longitude).min()!, maxLon = ring.map(\.longitude).max()!
         let k = cos((minLat + maxLat) / 2 * .pi / 180)
@@ -456,7 +471,12 @@ final class AeroStore: ObservableObject {
                 let p = CLLocationCoordinate2D(latitude: minLat + (maxLat - minLat) * Double(i) / Double(n),
                                                longitude: minLon + (maxLon - minLon) * Double(j) / Double(n))
                 guard inside(p, ring), inside(p, rings: rings) else { continue }
-                let d = edgeDist(p)
+                let edge = edgeDist(p)
+                // Symbols count a bit more than edges: the label is ~3 symbol-widths across.
+                let sym = avoid.reduce(Double.infinity) { m, s in
+                    min(m, hypot((s.longitude - p.longitude) * k, s.latitude - p.latitude) * 0.75)
+                }
+                let d = min(edge, sym)
                 if d > (best?.1 ?? -1) { best = (p, d) }
             }
         }
