@@ -3,7 +3,7 @@ on:
   schedule:
     - cron: "37 11 * * *"   # daily; republishes only when a new 28-day cycle appears
   push:
-    paths: [tools/aero_build.py, .github/workflows/aero.yml]
+    paths: [tools/aero_build.py, tools/cifp_build.py, .github/workflows/aero.yml]
   workflow_dispatch:
 
 permissions:
