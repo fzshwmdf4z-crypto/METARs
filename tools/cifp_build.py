@@ -160,7 +160,7 @@ def cifp(eff):
 
     out_awy = {}
     for rid, legs in airways.items():
-        legs.sort()
+        legs.sort(key=lambda t: t[0])
         segs, cur = [], []
         for seq, ident, c, mea, end in legs:
             cur.append([ident, c[0], c[1], mea])
