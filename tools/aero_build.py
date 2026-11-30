@@ -14,7 +14,7 @@ Outputs (./aero), JSON compressed with raw DEFLATE:
   airspace.zlib  [{"c": class, "t": local type, "n": name, "id": ident, "lo","loc","hi","hic", "hrs", "rings": [[lat,lon,...], ...]}, ...]
   aero-meta.json {"effective", "built", counts}
 """
-import csv, io, json, os, sys, zipfile, zlib, datetime, urllib.request, urllib.parse, collections
+import csv, io, json, math, os, sys, zipfile, zlib, datetime, urllib.request, urllib.parse, collections
 sys.path.insert(0, os.path.dirname(__file__))
 from nasr_build import effective
 
@@ -299,6 +299,25 @@ def main():
     pack(e5, "classe5.zlib"); pack(s, "sua.zlib"); pack(centers, "centers.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s), "classE5": len(e5), "rcag": len(centers["sites"])}
+    import cifp_build
+    try:
+        meta.update(cifp_build.main(eff))
+        # Cross-check CIFP coordinates against NASR fixes (catches column-offset mistakes).
+        appr = json.loads(zlib.decompress(open("aero/approaches.zlib", "rb").read(), -15))
+        nasr_fix = {}
+        for x in fx: nasr_fix.setdefault(x[0], (x[1], x[2]))
+        errs = []
+        for apt in ("KBED", "KALB", "KBOS", "KSCH"):
+            for p in appr.get(apt, []):
+                for leg in [l for t in p["trans"].values() for l in t] + p["final"]:
+                    if leg[0] in nasr_fix:
+                        la, lo = nasr_fix[leg[0]]
+                        errs.append(math.hypot((la - leg[1]) * 60, (lo - leg[2]) * 60 * math.cos(math.radians(la))))
+        errs.sort()
+        print("CIFP vs NASR fix distance (NM): n=%d median=%.3f max=%.3f" % (len(errs), errs[len(errs)//2] if errs else -1, errs[-1] if errs else -1), flush=True)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        print("CIFP step failed:", repr(e), flush=True)
     json.dump(meta, open(os.path.join(OUT, "aero-meta.json"), "w"))
     print(meta)
     # Spot checks
