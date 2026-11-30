@@ -33,6 +33,7 @@ struct RootView: View {
             _ = ChartDownloadStore.shared // scan saved chart tiles
             await NASRStore.shared.loadIndex()
             await DATISStore.shared.refreshIfNeeded()
+            await AeroStore.shared.loadIfNeeded()
             await TPPStore.shared.load()
         }
     }

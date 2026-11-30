@@ -252,6 +252,9 @@ struct RoutePlanSection: View {
                 Text("No VFR altitude fits this route (too short for the climb and descent).")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            NavigationLink {
+                RouteEditorView()
+            } label: { Label("Edit route", systemImage: "list.bullet.indent") }
             HStack {
                 Button { app.showRouteOnMap() } label: { Label("Map", systemImage: "map") }
                 Spacer()

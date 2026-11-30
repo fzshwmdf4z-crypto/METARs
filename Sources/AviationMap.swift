@@ -321,6 +321,8 @@ struct AviationMapView: UIViewRepresentable {
     var onTFR: (TFR) -> Void
     var onWx: (WxItem) -> Void
     var onRegion: (MKCoordinateRegion) -> Void
+    var aeroVersion: Int = 0
+    var onAero: (AeroTarget) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -333,6 +335,11 @@ struct AviationMapView: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
         tap.delegate = context.coordinator
         map.addGestureRecognizer(tap)
+        let press = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.longPressed(_:)))
+        press.minimumPressDuration = 0.35
+        press.allowableMovement = 12
+        press.delegate = context.coordinator
+        map.addGestureRecognizer(press)
         map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 42.9, longitude: -73.9),
                                          span: MKCoordinateSpan(latitudeDelta: 2.5, longitudeDelta: 2.5)),
                       animated: false)
@@ -343,6 +350,7 @@ struct AviationMapView: UIViewRepresentable {
         let c = context.coordinator
         c.onSelect = onSelect
         c.onTFR = onTFR
+        c.onAero = onAero
         c.onWx = onWx
         c.onRegion = onRegion
 
@@ -520,30 +528,33 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         // Airports and route
-        let ids = ([focus].compactMap { $0 } + route).map(\.id)
+        let ids = ([focus].compactMap { $0 } + route).map { "\($0.site)|\($0.id)|\($0.lat ?? 0)|\($0.lon ?? 0)" }
+        var aeroChanged = c.aeroVersion != aeroVersion || c.aeroLayer != layer
         if c.annotationIDs != ids {
             c.annotationIDs = ids
-            map.removeAnnotations(map.annotations.filter { $0 is AirportAnnotation })
-            map.removeOverlays(map.overlays.filter { $0 is MKPolyline })
-            var seen = Set<String>()
-            for (i, e) in route.enumerated() where e.lat != nil && seen.insert(e.id).inserted {
-                map.addAnnotation(AirportAnnotation(entry: e, role: i == 0 ? "dep" : (i == route.count - 1 ? "arr" : "via")))
+            map.removeAnnotations(map.annotations.filter { $0 is AirportAnnotation || $0 is RouteVertexAnnotation })
+            map.removeOverlays(map.overlays.filter { $0 is RoutePolyline })
+            for (i, e) in route.enumerated() where e.lat != nil {
+                map.addAnnotation(RouteVertexAnnotation(entry: e, index: i))
             }
-            if let f = focus, f.lat != nil, seen.insert(f.id).inserted {
+            if let f = focus, f.lat != nil, !route.contains(where: { $0.id == f.id }) {
                 map.addAnnotation(AirportAnnotation(entry: f, role: "focus"))
             }
-            let coords = route.compactMap { e -> CLLocationCoordinate2D? in
-                guard let la = e.lat, let lo = e.lon else { return nil }
-                return CLLocationCoordinate2D(latitude: la, longitude: lo)
-            }
+            let coords = route.compactMap(\.coordinate)
             if coords.count >= 2 {
-                map.addOverlay(MKGeodesicPolyline(coordinates: coords, count: coords.count), level: .aboveLabels)
+                map.addOverlay(RoutePolyline(coordinates: coords, count: coords.count), level: .aboveLabels)
             }
+            aeroChanged = true
+        }
+        if aeroChanged {
+            c.aeroVersion = aeroVersion
+            c.aeroLayer = layer
+            c.aero.update(map, layer: layer, routeIDs: Set(route.map(\.id)))
         }
 
         if c.focusToken != focusToken {
             c.focusToken = focusToken
-            if let line = map.overlays.first(where: { $0 is MKPolyline }) {
+            if let line = map.overlays.first(where: { $0 is RoutePolyline }) {
                 map.setVisibleMapRect(line.boundingMapRect, edgePadding: UIEdgeInsets(top: 80, left: 50, bottom: 80, right: 200), animated: true)
             } else if let f = focus, let la = f.lat, let lo = f.lon {
                 map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: la, longitude: lo),
@@ -578,6 +589,13 @@ struct AviationMapView: UIViewRepresentable {
         private let planeImage = PlaneIcon.image(size: 38)
 
         var ownAnn: OwnshipAnnotation?
+        let aero = AeroLayerManager()
+        var aeroVersion = -1
+        var aeroLayer: ChartLayer?
+        var onAero: (AeroTarget) -> Void = { _ in }
+        private enum Drag { case insert(after: Int), move(index: Int) }
+        private var drag: Drag?
+        private var band: RubberBandLine?
         var onNet: (NetAircraft) -> Void = { _ in }
         var onObstacle: (ObstacleInfo) -> Void = { _ in }
 
@@ -597,6 +615,7 @@ struct AviationMapView: UIViewRepresentable {
             applyHeading(mapView)
             onRegion(mapView.region)
             ChartAutoFill.shared.viewed(mapView, layer: layer)
+            aero.update(mapView, layer: layer, routeIDs: Set(AppState.shared.route.map(\.id)))
         }
 
         init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void,
@@ -608,6 +627,16 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            if let a = view.annotation as? AeroPointAnnotation {
+                mapView.deselectAnnotation(a, animated: false)
+                onAero(.from(a, point: mapView.convert(a.coordinate, toPointTo: mapView)))
+                return
+            }
+            if let v = view.annotation as? RouteVertexAnnotation {
+                mapView.deselectAnnotation(v, animated: false)
+                onAero(.vertex(v, point: mapView.convert(v.coordinate, toPointTo: mapView)))
+                return
+            }
             if let n = view.annotation as? NetTrafficAnnotation {
                 mapView.deselectAnnotation(n, animated: false)
                 onNet(n.aircraft)
@@ -619,7 +648,115 @@ struct AviationMapView: UIViewRepresentable {
             }
         }
 
-        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            !(g is UILongPressGestureRecognizer)
+        }
+
+        // MARK: Route rubber-banding and long-press point menu
+
+        private func screenPoints(_ map: MKMapView, _ route: [NASRIndexEntry]) -> [CGPoint?] {
+            route.map { $0.coordinate.map { map.convert($0, toPointTo: map) } }
+        }
+
+        private static func segmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len2 = dx * dx + dy * dy
+            guard len2 > 0 else { return hypot(p.x - a.x, p.y - a.y) }
+            let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+            return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+        }
+
+        @objc func longPressed(_ g: UILongPressGestureRecognizer) {
+            guard let map = g.view as? MKMapView else { return }
+            let pt = g.location(in: map)
+            let route = AppState.shared.route
+            switch g.state {
+            case .began:
+                let sp = screenPoints(map, route)
+                if let i = sp.indices.filter({ sp[$0] != nil }).min(by: { hypot(sp[$0]!.x - pt.x, sp[$0]!.y - pt.y) < hypot(sp[$1]!.x - pt.x, sp[$1]!.y - pt.y) }),
+                   hypot(sp[i]!.x - pt.x, sp[i]!.y - pt.y) < 26, route[i].site != "GPS" {
+                    drag = .move(index: i)
+                } else if route.count >= 2,
+                          let i = (0..<(route.count - 1)).filter({ sp[$0] != nil && sp[$0 + 1] != nil })
+                            .min(by: { Self.segmentDistance(pt, sp[$0]!, sp[$0 + 1]!) < Self.segmentDistance(pt, sp[$1]!, sp[$1 + 1]!) }),
+                          Self.segmentDistance(pt, sp[i]!, sp[i + 1]!) < 20 {
+                    drag = .insert(after: i)
+                } else {
+                    // Long-press on open map: menu for that spot.
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onAero(.bare(map.convert(pt, toCoordinateFrom: map), point: pt))
+                    return
+                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                map.isScrollEnabled = false
+                updateBand(map, pt)
+            case .changed:
+                if drag != nil { updateBand(map, pt) }
+            case .ended:
+                if drag != nil { finishDrag(map, pt) }
+                endDrag(map)
+            default:
+                endDrag(map)
+            }
+        }
+
+        private func updateBand(_ map: MKMapView, _ pt: CGPoint) {
+            guard let drag else { return }
+            let route = AppState.shared.route
+            let finger = map.convert(snapTarget(map, pt)?.coordinate ?? map.convert(pt, toCoordinateFrom: map), toPointTo: map)
+            let fc = map.convert(finger, toCoordinateFrom: map)
+            var cs: [CLLocationCoordinate2D] = []
+            switch drag {
+            case .insert(let i):
+                if let a = route[safe: i]?.coordinate { cs.append(a) }
+                cs.append(fc)
+                if let b = route[safe: i + 1]?.coordinate { cs.append(b) }
+            case .move(let i):
+                if let a = route[safe: i - 1]?.coordinate { cs.append(a) }
+                cs.append(fc)
+                if let b = route[safe: i + 1]?.coordinate { cs.append(b) }
+            }
+            if let band { map.removeOverlay(band) }
+            guard cs.count >= 2 else { band = nil; return }
+            let b = RubberBandLine(coordinates: cs, count: cs.count)
+            band = b
+            map.addOverlay(b, level: .aboveLabels)
+        }
+
+        /// Nearest symbol within ~30 pt of the finger.
+        private func snapTarget(_ map: MKMapView, _ pt: CGPoint) -> AeroPointAnnotation? {
+            var best: (AeroPointAnnotation, CGFloat)?
+            for case let a as AeroPointAnnotation in map.annotations {
+                let p = map.convert(a.coordinate, toPointTo: map)
+                let d = hypot(p.x - pt.x, p.y - pt.y)
+                if d < 30, d < (best?.1 ?? .infinity) { best = (a, d) }
+            }
+            return best?.0
+        }
+
+        private func finishDrag(_ map: MKMapView, _ pt: CGPoint) {
+            guard let drag else { return }
+            let entry: NASRIndexEntry
+            if let a = snapTarget(map, pt) {
+                entry = a.entry
+            } else {
+                entry = .user(UserWaypointStore.shared.add(map.convert(pt, toCoordinateFrom: map)))
+            }
+            var route = AppState.shared.route
+            switch drag {
+            case .insert(let i): if i + 1 <= route.count { route.insert(entry, at: i + 1) }
+            case .move(let i): if i < route.count { route[i] = entry }
+            }
+            AppState.shared.route = route
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+
+        private func endDrag(_ map: MKMapView) {
+            if let band { map.removeOverlay(band) }
+            band = nil
+            drag = nil
+            map.isScrollEnabled = true
+        }
 
         @objc func tapped(_ g: UITapGestureRecognizer) {
             guard let map = g.view as? MKMapView else { return }
@@ -672,6 +809,7 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let r = AeroColor.renderer(for: overlay) { return r }
             if overlay is ObstacleOverlay { return ObstacleRenderer(overlay: overlay) }
             if let terrain = overlay as? TerrainOverlay { return MKTileOverlayRenderer(tileOverlay: terrain) }
             if let plate = overlay as? PlateOverlay {
@@ -717,6 +855,7 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if let v = AeroLayerManager.view(for: annotation, in: mapView) { return v }
             if let n = annotation as? NetTrafficAnnotation {
                 let v = mapView.dequeueReusableAnnotationView(withIdentifier: "net") as? TrafficView
                     ?? TrafficView(annotation: n, reuseIdentifier: "net")
@@ -823,6 +962,14 @@ struct MapScreen: View {
     @AppStorage("mapRadar") private var radar = false
     @ObservedObject private var netMode = NetworkModeStore.shared
     @ObservedObject private var chartDL = ChartDownloadStore.shared
+    @ObservedObject private var aeroSettings = AeroLayerSettings.shared
+    @ObservedObject private var aeroStore = AeroStore.shared
+    @ObservedObject private var userWpts = UserWaypointStore.shared
+    @AppStorage("panelAeroOpen") private var aeroOpen = false
+    @State private var radial: AeroTarget?
+    @State private var aeroSheet: AeroSheet?
+    @State private var namingWaypoint: AeroTarget?
+    @State private var waypointName = ""
     @AppStorage("mapShowUser") private var showUser = false
     @State private var panelOpen = true
     @State private var query = ""
@@ -833,6 +980,41 @@ struct MapScreen: View {
     @State private var plateLoading = false
 
     private var layer: ChartLayer { ChartLayer(rawValue: layerRaw) ?? .vfr }
+
+    private var aeroKey: Int { aeroSettings.version &+ aeroStore.version &* 7919 &+ userWpts.waypoints.count &* 104_729 }
+
+    enum AeroSheet: Identifiable {
+        case info(AeroTarget), airspace(AeroTarget), weather(AeroTarget), editRoute
+        var id: String {
+            switch self {
+            case .info(let t): return "i\(t.id)"
+            case .airspace(let t): return "a\(t.id)"
+            case .weather(let t): return "w\(t.id)"
+            case .editRoute: return "route"
+            }
+        }
+    }
+
+    /// A bare map point becomes a user waypoint when it has to go into the route.
+    private func routable(_ t: AeroTarget) -> NASRIndexEntry {
+        t.isBarePoint ? .user(userWpts.add(t.coordinate)) : t.entry
+    }
+
+    private func handleRadial(_ a: RadialAction, _ t: AeroTarget) {
+        radial = nil
+        switch a {
+        case .direct: app.directTo(routable(t), from: region?.center)
+        case .info:
+            if t.entry.isAirport { selected = t.entry } else { aeroSheet = .info(t) }
+        case .airspace: aeroSheet = .airspace(t)
+        case .weather: aeroSheet = .weather(t)
+        case .route:
+            if let i = t.routeIndex, i < app.route.count { app.route.remove(at: i) } else { app.addToRoute(routable(t)) }
+        case .waypoint:
+            waypointName = userWpts.nextName()
+            namingWaypoint = t
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -852,7 +1034,9 @@ struct MapScreen: View {
                             onObstacle: { selectedObstacle = $0 },
                             onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
                             onWx: { selectedWx = $0 },
-                            onRegion: { r in region = r; scheduleWx() })
+                            onRegion: { r in region = r; scheduleWx() },
+                            aeroVersion: aeroKey,
+                            onAero: { radial = $0 })
                 .ignoresSafeArea(edges: .top)
 
             GeometryReader { geo in
@@ -861,6 +1045,48 @@ struct MapScreen: View {
                     .padding(.top, 8)
                     .padding(.trailing, 8)
             }
+
+            if let t = radial {
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black.opacity(0.001)
+                            .contentShape(Rectangle())
+                            .onTapGesture { radial = nil }
+                        RadialMenu(target: t) { act in handleRadial(act, t) }
+                            .position(x: min(max(t.point.x, 116), geo.size.width - 116),
+                                      y: min(max(t.point.y, 116), geo.size.height - 116))
+                    }
+                }
+                .ignoresSafeArea(edges: .top)
+                .transition(.opacity)
+            }
+        }
+        .sheet(item: $aeroSheet) { s in
+            NavigationStack {
+                Group {
+                    switch s {
+                    case .info(let t): AeroInfoView(target: t)
+                    case .airspace(let t): AirspaceAtPointView(coordinate: t.coordinate, title: t.isBarePoint ? "Point" : t.entry.id)
+                    case .weather(let t): StationWxView(entry: t.entry)
+                    case .editRoute: RouteEditorView()
+                    }
+                }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { aeroSheet = nil } } }
+            }
+        }
+        .alert("New waypoint", isPresented: Binding(get: { namingWaypoint != nil }, set: { if !$0 { namingWaypoint = nil } })) {
+            TextField("Name", text: $waypointName).textInputAutocapitalization(.characters)
+            Button("Save") {
+                if let t = namingWaypoint { userWpts.add(t.coordinate, name: waypointName) }
+                namingWaypoint = nil
+            }
+            Button("Save & add to route") {
+                if let t = namingWaypoint { app.addToRoute(.user(userWpts.add(t.coordinate, name: waypointName))) }
+                namingWaypoint = nil
+            }
+            Button("Cancel", role: .cancel) { namingWaypoint = nil }
+        } message: {
+            Text(namingWaypoint.map { String(format: "%.4f, %.4f", $0.coordinate.latitude, $0.coordinate.longitude) } ?? "")
         }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1039,6 +1265,8 @@ struct MapScreen: View {
                     }
                 }
 
+                AeroPanelSection(layer: layer, expanded: $aeroOpen)
+
                 PanelSection(title: "Terrain", summary: terrainSummary, expanded: $terrainOpen) {
                     Toggle(isOn: $showTerrain) { Label("Terrain", systemImage: "mountain.2.fill") }.font(.subheadline)
                     Toggle(isOn: $showObstacles) { Label("Obstacles", systemImage: "antenna.radiowaves.left.and.right") }.font(.subheadline)
@@ -1135,12 +1363,15 @@ struct MapScreen: View {
                     }
                 }
 
-                if app.route.count >= 2 {
+                if !app.route.isEmpty {
                     PanelSection(title: "Route", summary: app.route.map(\.id).joined(separator: "→"), expanded: $routeOpen) {
                         Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced())
+                            .foregroundStyle(Color(uiColor: AeroColor.route))
                         Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
                         HStack {
                             Button("Fit") { app.mapFocusToken += 1 }
+                            Spacer()
+                            Button("Edit") { aeroSheet = .editRoute }
                             Spacer()
                             Button("Clear", role: .destructive) { app.route = [] }
                         }

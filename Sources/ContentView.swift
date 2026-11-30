@@ -38,6 +38,15 @@ struct ContentView: View {
 
                 if app.route.count >= 2 {
                     RoutePlanSection()
+                } else {
+                    Section {
+                        NavigationLink {
+                            RouteEditorView()
+                        } label: {
+                            Label(app.route.isEmpty ? "Build a route (airports, navaids, fixes)" : "Continue route: \(app.route.map(\.id).joined(separator: " "))",
+                                  systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                        }
+                    }
                 }
 
                 if !favorites.routes.isEmpty {
@@ -148,8 +157,16 @@ struct ContentView: View {
             errorMessage = "Enter station IDs like KGFL, 5B2 or BED."
             return
         }
-        let entries = tokens.compactMap { nasr.resolve($0) }
-        let ids = tokens.map { t in nasr.resolve(t).map(NASRStore.metarID) ?? NASRStore.guessMetarID(t) }
+        // Airports, navaids, fixes and user waypoints all work in a route; only airports get METARs.
+        var entries: [NASRIndexEntry] = []
+        for t in tokens {
+            if let e = AeroStore.shared.resolveAny(t, near: entries.last?.coordinate) { entries.append(e) }
+        }
+        let ids = tokens.compactMap { t -> String? in
+            if let a = nasr.resolve(t) { return NASRStore.metarID(a) }
+            if let e = AeroStore.shared.resolveAny(t), !e.isAirport { return nil }
+            return NASRStore.guessMetarID(t)
+        }
 
         var list = stations
         for id in ids where !list.contains(id) { list.insert(id, at: 0) }
@@ -157,7 +174,7 @@ struct ContentView: View {
         list = ids + list.filter { !ids.contains($0) }
         stationsRaw = list.joined(separator: ",")
 
-        if let first = entries.first { app.setFocus(first) }
+        if let first = entries.first(where: \.isAirport) { app.setFocus(first) }
         app.route = entries.count >= 2 && entries.count == tokens.count ? entries : []
         errorMessage = nil
         Task { await load() }

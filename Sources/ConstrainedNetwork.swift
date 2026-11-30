@@ -8,7 +8,7 @@ import CoreLocation
 /// Everything the app pulls from the network (see docs/DATA_SOURCES.md), with what happens in constrained mode.
 enum DataSource: String, CaseIterable, Identifiable {
     case metar, mapMetarTaf, pirep, sigmet, datis, notams, tfrList, winds, gdl39
-    case tfrShapes, nasr, tpp, chartPDF, kneeboard, chartTiles, obstacles, terrain
+    case tfrShapes, nasr, aero, tpp, chartPDF, kneeboard, chartTiles, obstacles, terrain
     case gairmet, navaid, traffic, radar, webPages, appleMap
 
     var id: String { rawValue }
@@ -19,7 +19,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         switch self {
         case .metar, .mapMetarTaf, .pirep, .sigmet, .datis, .notams, .tfrList, .winds: return .live
         case .gdl39: return .local
-        case .tfrShapes, .nasr, .tpp, .chartPDF, .kneeboard, .chartTiles, .obstacles, .terrain: return .cached
+        case .tfrShapes, .nasr, .aero, .tpp, .chartPDF, .kneeboard, .chartTiles, .obstacles, .terrain: return .cached
         case .gairmet, .navaid, .traffic, .radar, .webPages: return .blocked
         case .appleMap: return .apple
         }
@@ -38,6 +38,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .gdl39: return "GDL 39 (GPS, traffic, FIS-B)"
         case .tfrShapes: return "TFR shapes"
         case .nasr: return "Airport data (NASR)"
+        case .aero: return "Navaids, fixes, airspace, ARTCC"
         case .tpp: return "Chart index (d-TPP)"
         case .chartPDF: return "Approach plates / diagrams"
         case .kneeboard: return "AOPA kneeboard"
@@ -67,6 +68,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .gdl39: return "Bluetooth, no internet needed"
         case .tfrShapes: return "Uses shapes from the last Wi-Fi refresh (new TFRs appear in the list only)"
         case .nasr: return "Saved index and state files only"
+        case .aero: return "Saved 28-day data only (1.6 MB)"
         case .tpp: return "Saved index only"
         case .chartPDF: return "Offline airports only"
         case .kneeboard: return "Offline airports only"
@@ -239,7 +241,7 @@ final class ConstrainedPrepStore: ObservableObject {
     /// Airports from favorite routes and the current route.
     func plannedAirports() -> [NASRIndexEntry] {
         let nasr = NASRStore.shared
-        var ids = AppState.shared.route.map(\.id)
+        var ids = AppState.shared.route.filter(\.isAirport).map(\.id)
         for r in FavoritesStore.shared.routes { ids += r.ids }
         var seen = Set<String>()
         var out: [NASRIndexEntry] = []
@@ -286,6 +288,10 @@ final class ConstrainedPrepStore: ObservableObject {
         }
         progress = nil
         log.append(failed == 0 ? "✓ Airport data: \(states.count) states saved (\(got) new)" : "⚠︎ Airport data: \(failed) states failed")
+
+        step = "Navaids, fixes and airspace"
+        await AeroStore.shared.download()
+        log.append(AeroStore.shared.meta != nil ? "✓ Navaids, fixes, airspace: cycle \(AeroStore.shared.meta!.effective)" : "✗ \(AeroStore.shared.status ?? "Aero data failed")")
 
         step = "Chart index (d-TPP)"
         await tpp.load()
@@ -458,6 +464,9 @@ struct ConstrainedNetworkView: View {
             let c = nasr.cacheInfo()
             return nasr.index.isEmpty ? "Not saved" : "\(c.states.count) states, \(ByteCountFormatter.string(fromByteCount: Int64(c.bytes), countStyle: .file))"
         case .tpp: return tpp.airports.isEmpty ? "Not saved" : "Cycle \(tpp.cycle ?? "?")"
+        case .aero:
+            let a = AeroStore.shared
+            return a.meta == nil ? "Not saved" : "Cycle \(a.meta!.effective)" + (a.isExpired ? " (expired)" : "")
         case .chartPDF, .kneeboard: return "\(offline.packages.count) offline airports"
         case .tfrShapes: return TFRStore.savedShapesDate.map { "Saved \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "Not saved"
         case .obstacles: return obstacles.meta == nil ? "Not saved" : (obstacles.isExpired ? "Saved, expired" : "Saved")

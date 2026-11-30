@@ -1,0 +1,432 @@
+import SwiftUI
+import MapKit
+import CoreLocation
+
+// MARK: - Models (tools/aero_build.py → release aero-latest)
+
+struct Navaid: Identifiable, Hashable {
+    let ident, type, name: String
+    let lat, lon: Double
+    let freq, chan: String
+    let elev: Double?
+    let magVar: Int?        // degrees, west positive
+    let status, artcc, ndbClass: String
+    var id: String { "N|\(ident)|\(type)|\(lat)" }
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+    var isNDB: Bool { type.hasPrefix("NDB") }
+    var freqText: String {
+        guard !freq.isEmpty else { return "" }
+        if isNDB { return "\(freq) kHz" }
+        if let f = Double(freq) { return String(format: "%.2f", f).replacingOccurrences(of: #"0$"#, with: "", options: .regularExpression) }
+        return freq
+    }
+}
+
+struct Fix: Identifiable, Hashable {
+    let ident: String
+    let lat, lon: Double
+    let flags: Int          // 1 enroute low, 2 enroute high, 4 terminal, 8 VFR, 16 compulsory
+    let mra: Int?
+    var id: String { "F|\(ident)|\(lat)|\(lon)" }
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+    var isVFR: Bool { flags & 8 != 0 && flags & 7 == 0 }
+    var usage: String {
+        var u: [String] = []
+        if flags & 1 != 0 { u.append("Enroute low") }
+        if flags & 2 != 0 { u.append("Enroute high") }
+        if flags & 4 != 0 { u.append("Terminal (IAP/SID/STAR)") }
+        if flags & 8 != 0 { u.append("VFR") }
+        if flags & 16 != 0 { u.append("Compulsory reporting") }
+        return u.joined(separator: ", ")
+    }
+}
+
+struct ArtccBoundary: Identifiable {
+    let ident, name, altitude, type: String
+    let coords: [CLLocationCoordinate2D]
+    let bbox: MKMapRect
+    var id: String { "A|\(ident)|\(altitude)|\(type)" }
+}
+
+struct ClassAirspace: Identifiable {
+    let index: Int
+    let cls, localType, name, ident: String
+    let lower: String, upper: String
+    let hours: String?
+    let rings: [[CLLocationCoordinate2D]]
+    let bbox: MKMapRect
+    var id: Int { index }
+    var title: String { "Class \(cls)" + (localType.contains("E4") ? " extension" : localType.contains("E2") ? " surface" : "") }
+
+    static func limit(_ val: Any?, _ code: String?, _ desc: String?) -> String {
+        let v = (val as? Double).map { Int($0) } ?? (val as? Int) ?? Int("\(val ?? "")")
+        let c = (code ?? "").uppercased()
+        if c == "SFC" || (v == 0 && c != "MSL") { return "SFC" }
+        guard let v else { return desc ?? "?" }
+        if (desc ?? "").uppercased() == "TNI" || (desc ?? "").uppercased() == "TI" { return "\(v)" }   // to and including
+        return c == "MSL" || c.isEmpty ? "\(v)" : "\(v) \(c)"
+    }
+}
+
+/// A point the user created on the map.
+struct UserWaypoint: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name: String
+    var lat, lon: Double
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+}
+
+// MARK: - Route entries for non-airport points
+
+extension NASRIndexEntry {
+    init(id: String, icao: String = "", name: String, city: String = "", state: String = "",
+         lat: Double?, lon: Double?, site: String, use: String = "", tower: String = "") {
+        self.id = id; self.icao = icao; self.name = name; self.city = city; self.state = state
+        self.lat = lat; self.lon = lon; self.site = site; self.use = use; self.tower = tower
+    }
+
+    /// site: "NAV" navaid, "FIX" fix, "USR" user waypoint, "GPS" present position; anything else is an airport.
+    var isAirport: Bool { !["NAV", "FIX", "USR", "GPS"].contains(site) }
+    var coordinate: CLLocationCoordinate2D? {
+        guard let lat, let lon else { return nil }
+        return .init(latitude: lat, longitude: lon)
+    }
+    var kindIcon: String {
+        switch site {
+        case "NAV": return "hexagon"
+        case "FIX": return "triangle"
+        case "USR": return "flag.fill"
+        case "GPS": return "location.fill"
+        default: return tower == "Y" ? "airplane.circle.fill" : "airplane.circle"
+        }
+    }
+
+    static func navaid(_ n: Navaid) -> NASRIndexEntry {
+        NASRIndexEntry(id: n.ident, name: "\(n.name) \(n.type)", lat: n.lat, lon: n.lon, site: "NAV", use: n.type)
+    }
+    static func fix(_ f: Fix) -> NASRIndexEntry {
+        NASRIndexEntry(id: f.ident, name: f.isVFR ? "VFR waypoint" : "Fix", lat: f.lat, lon: f.lon, site: "FIX")
+    }
+    static func user(_ w: UserWaypoint) -> NASRIndexEntry {
+        NASRIndexEntry(id: w.name, name: "User waypoint", lat: w.lat, lon: w.lon, site: "USR", use: w.id.uuidString)
+    }
+    static func gps(_ c: CLLocationCoordinate2D) -> NASRIndexEntry {
+        NASRIndexEntry(id: "GPS", name: "Present position", lat: c.latitude, lon: c.longitude, site: "GPS")
+    }
+}
+
+// MARK: - Simple 1° grid for point lookups
+
+struct PointGrid<T> {
+    private var cells: [Int: [T]] = [:]
+    private static func key(_ lat: Double, _ lon: Double) -> Int { Int(floor(lat + 90)) * 1000 + Int(floor(lon + 180)) }
+    mutating func insert(_ v: T, lat: Double, lon: Double) { cells[Self.key(lat, lon), default: []].append(v) }
+    func query(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [T] {
+        var out: [T] = []
+        let la0 = Int(floor(max(minLat, -89.9) + 90)), la1 = Int(floor(min(maxLat, 89.9) + 90))
+        let lo0 = Int(floor(minLon + 180)), lo1 = Int(floor(maxLon + 180))
+        guard la1 >= la0, lo1 >= lo0, (la1 - la0 + 1) * (lo1 - lo0 + 1) < 2500 else { return [] }
+        for a in la0...la1 { for o in lo0...lo1 { if let c = cells[a * 1000 + o] { out += c } } }
+        return out
+    }
+}
+
+// MARK: - Store
+
+@MainActor
+final class AeroStore: ObservableObject {
+    static let shared = AeroStore()
+    static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
+    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "aero-meta.json"]
+
+    struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int? }
+
+    @Published private(set) var meta: Meta?
+    @Published private(set) var navaids: [Navaid] = []
+    @Published private(set) var fixes: [Fix] = []
+    @Published private(set) var artcc: [ArtccBoundary] = []
+    @Published private(set) var airspace: [ClassAirspace] = []
+    @Published private(set) var loading = false
+    @Published var status: String?
+    @Published private(set) var version = 0
+
+    private(set) var navGrid = PointGrid<Navaid>()
+    private(set) var fixGrid = PointGrid<Fix>()
+    private(set) var airportGrid = PointGrid<NASRIndexEntry>()
+    private var airportGridCount = -1
+    private var navByID: [String: [Navaid]] = [:]
+    private var fixByID: [String: [Fix]] = [:]
+
+    static var dir: URL {
+        let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Aero", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+
+    var expires: Date? {
+        guard let e = meta?.effective else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: e)?.addingTimeInterval(28 * 86_400 + 9 * 3600 + 60)
+    }
+    var isExpired: Bool { expires.map { Date() >= $0 } ?? false }
+    var bytesOnPhone: Int {
+        Self.files.reduce(0) { $0 + (((try? FileManager.default.attributesOfItem(atPath: Self.dir.appendingPathComponent($1).path))?[.size] as? Int) ?? 0) }
+    }
+
+    /// Load from disk; download when missing or a new cycle is out.
+    func loadIfNeeded() async {
+        if navaids.isEmpty, let m = Self.readMeta() {
+            meta = m
+            await decode()
+        }
+        if meta == nil || isExpired { await download() }
+    }
+
+    func download() async {
+        guard !loading else { return }
+        guard NetGate.allows(.aero) else { status = NetGate.message(.aero); return }
+        loading = true
+        defer { loading = false }
+        status = "Downloading navaids, fixes and airspace…"
+        do {
+            var got: [String: Data] = [:]
+            for f in Self.files {
+                var req = URLRequest(url: Self.base.appendingPathComponent(f), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+                req.setValue("METARs-iOS", forHTTPHeaderField: "User-Agent")
+                let (d, r) = try await URLSession.shared.data(for: req)
+                guard (r as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                got[f] = d
+            }
+            for (f, d) in got { try d.write(to: Self.dir.appendingPathComponent(f), options: .atomic) }
+            meta = Self.readMeta()
+            await decode()
+            status = nil
+        } catch {
+            status = "Aero data download failed: \(error.localizedDescription)"
+        }
+    }
+
+    func delete() {
+        for f in Self.files { try? FileManager.default.removeItem(at: Self.dir.appendingPathComponent(f)) }
+        meta = nil; navaids = []; fixes = []; artcc = []; airspace = []
+        navGrid = .init(); fixGrid = .init(); navByID = [:]; fixByID = [:]
+        version += 1
+    }
+
+    private static func readMeta() -> Meta? {
+        (try? Data(contentsOf: dir.appendingPathComponent("aero-meta.json"))).flatMap { try? JSONDecoder().decode(Meta.self, from: $0) }
+    }
+
+    private struct Decoded: @unchecked Sendable {
+        var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []
+    }
+
+    private func decode() async {
+        let dir = Self.dir
+        let d = await Task.detached(priority: .userInitiated) { () -> Decoded in
+            func json(_ name: String) -> Any? {
+                guard let z = try? Data(contentsOf: dir.appendingPathComponent(name)),
+                      let raw = try? (z as NSData).decompressed(using: .zlib) as Data else { return nil }
+                return try? JSONSerialization.jsonObject(with: raw)
+            }
+            func str(_ a: [Any], _ i: Int) -> String { i < a.count ? (a[i] as? String ?? "") : "" }
+            func dbl(_ a: [Any], _ i: Int) -> Double? { i < a.count ? (a[i] as? NSNumber)?.doubleValue : nil }
+            func coords(_ flat: [Any]) -> [CLLocationCoordinate2D] {
+                var out: [CLLocationCoordinate2D] = []
+                out.reserveCapacity(flat.count / 2)
+                var k = 0
+                while k + 1 < flat.count {
+                    if let la = (flat[k] as? NSNumber)?.doubleValue, let lo = (flat[k + 1] as? NSNumber)?.doubleValue {
+                        out.append(.init(latitude: la, longitude: lo))
+                    }
+                    k += 2
+                }
+                return out
+            }
+            func rect(_ cs: [CLLocationCoordinate2D]) -> MKMapRect {
+                cs.reduce(MKMapRect.null) { $0.union(MKMapRect(origin: MKMapPoint($1), size: MKMapSize(width: 0.1, height: 0.1))) }
+            }
+            var r = Decoded()
+            for case let a as [Any] in (json("navaids.zlib") as? [Any]) ?? [] {
+                guard let la = dbl(a, 3), let lo = dbl(a, 4) else { continue }
+                r.nav.append(Navaid(ident: str(a, 0), type: str(a, 1), name: str(a, 2), lat: la, lon: lo,
+                                    freq: str(a, 5), chan: str(a, 6), elev: dbl(a, 7), magVar: dbl(a, 8).map { Int($0) },
+                                    status: str(a, 9), artcc: str(a, 10), ndbClass: str(a, 11)))
+            }
+            for case let a as [Any] in (json("fixes.zlib") as? [Any]) ?? [] {
+                guard let la = dbl(a, 1), let lo = dbl(a, 2) else { continue }
+                r.fix.append(Fix(ident: str(a, 0), lat: la, lon: lo, flags: Int(dbl(a, 3) ?? 0), mra: dbl(a, 4).map { Int($0) }))
+            }
+            for case let o as [String: Any] in (json("artcc.zlib") as? [Any]) ?? [] {
+                let cs = coords(o["pts"] as? [Any] ?? [])
+                guard cs.count > 2 else { continue }
+                r.art.append(ArtccBoundary(ident: o["id"] as? String ?? "", name: o["name"] as? String ?? "",
+                                           altitude: o["alt"] as? String ?? "", type: o["type"] as? String ?? "",
+                                           coords: cs, bbox: rect(cs)))
+            }
+            for (i, any) in ((json("airspace.zlib") as? [Any]) ?? []).enumerated() {
+                guard let o = any as? [String: Any] else { continue }
+                let rings = (o["rings"] as? [[Any]] ?? []).map(coords).filter { $0.count > 2 }
+                guard !rings.isEmpty else { continue }
+                r.cls.append(ClassAirspace(index: i, cls: o["c"] as? String ?? "", localType: o["t"] as? String ?? "",
+                                           name: o["n"] as? String ?? "", ident: o["id"] as? String ?? "",
+                                           lower: ClassAirspace.limit(o["lo"], o["loc"] as? String, o["lod"] as? String),
+                                           upper: ClassAirspace.limit(o["hi"], o["hic"] as? String, o["hid"] as? String),
+                                           hours: o["hrs"] as? String, rings: rings, bbox: rect(rings.flatMap { $0 })))
+            }
+            return r
+        }.value
+        navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls
+        var ng = PointGrid<Navaid>(), fg = PointGrid<Fix>()
+        var nb: [String: [Navaid]] = [:], fb: [String: [Fix]] = [:]
+        for n in d.nav { ng.insert(n, lat: n.lat, lon: n.lon); nb[n.ident, default: []].append(n) }
+        for f in d.fix { fg.insert(f, lat: f.lat, lon: f.lon); fb[f.ident, default: []].append(f) }
+        navGrid = ng; fixGrid = fg; navByID = nb; fixByID = fb
+        version += 1
+    }
+
+    /// Airports from the NASR index, gridded on first use.
+    func airports(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [NASRIndexEntry] {
+        let idx = NASRStore.shared.index
+        if airportGridCount != idx.count {
+            var g = PointGrid<NASRIndexEntry>()
+            for e in idx { if let la = e.lat, let lo = e.lon { g.insert(e, lat: la, lon: lo) } }
+            airportGrid = g
+            airportGridCount = idx.count
+        }
+        return airportGrid.query(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+    }
+
+    // MARK: lookups
+
+    private func nearest<T>(_ items: [T], to ref: CLLocationCoordinate2D?, _ c: (T) -> CLLocationCoordinate2D) -> T? {
+        guard let ref else { return items.first }
+        let r = CLLocation(latitude: ref.latitude, longitude: ref.longitude)
+        return items.min { r.distance(from: CLLocation(latitude: c($0).latitude, longitude: c($0).longitude))
+                         < r.distance(from: CLLocation(latitude: c($1).latitude, longitude: c($1).longitude)) }
+    }
+
+    func navaid(_ id: String, near: CLLocationCoordinate2D? = nil) -> Navaid? { nearest(navByID[id.uppercased()] ?? [], to: near) { $0.coordinate } }
+    func fix(_ id: String, near: CLLocationCoordinate2D? = nil) -> Fix? { nearest(fixByID[id.uppercased()] ?? [], to: near) { $0.coordinate } }
+
+    /// Airport, then user waypoint, then navaid, then fix (nearest to `near` when an ident repeats).
+    func resolveAny(_ token: String, near: CLLocationCoordinate2D? = nil) -> NASRIndexEntry? {
+        let q = token.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !q.isEmpty else { return nil }
+        if q == "GPS", let c = LocationTracker.shared.location?.coordinate { return .gps(c) }
+        if let a = NASRStore.shared.resolve(q) { return a }
+        if let w = UserWaypointStore.shared.waypoints.first(where: { $0.name.uppercased() == q }) { return .user(w) }
+        if let n = navaid(q, near: near) { return .navaid(n) }
+        if let f = fix(q, near: near) { return .fix(f) }
+        return nil
+    }
+
+    /// Search across airports, navaids, fixes and user waypoints (for the route editor).
+    func search(_ raw: String, near: CLLocationCoordinate2D?) -> [NASRIndexEntry] {
+        let q = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        guard q.count >= 2 else { return [] }
+        var out: [NASRIndexEntry] = []
+        out += UserWaypointStore.shared.waypoints.filter { $0.name.uppercased().hasPrefix(q) }.map(NASRIndexEntry.user)
+        out += Array(NASRStore.shared.search(q).prefix(15))
+        out += navByID.filter { $0.key.hasPrefix(q) }.sorted { $0.key < $1.key }.prefix(10).compactMap { nearest($0.value, to: near) { $0.coordinate } }.map(NASRIndexEntry.navaid)
+        if q.count >= 3 {
+            out += fixByID.filter { $0.key.hasPrefix(q) }.sorted { $0.key < $1.key }.prefix(10).compactMap { nearest($0.value, to: near) { $0.coordinate } }.map(NASRIndexEntry.fix)
+        }
+        return out
+    }
+
+    /// Nearest navaid's magnetic variation (west positive), for °M readouts.
+    func magVar(near c: CLLocationCoordinate2D) -> Int? {
+        let list = navGrid.query(minLat: c.latitude - 2, maxLat: c.latitude + 2, minLon: c.longitude - 2, maxLon: c.longitude + 2)
+            .filter { $0.magVar != nil }
+        return nearest(list, to: c) { $0.coordinate }?.magVar
+    }
+
+    // MARK: airspace at a point
+
+    func airspaces(at c: CLLocationCoordinate2D) -> [ClassAirspace] {
+        let p = MKMapPoint(c)
+        return airspace.filter { $0.bbox.contains(p) && $0.rings.contains { Self.inside(c, $0) } }
+            .sorted { ($0.cls, $0.lower) < ($1.cls, $1.lower) }
+    }
+
+    func centers(at c: CLLocationCoordinate2D) -> [ArtccBoundary] {
+        let p = MKMapPoint(c)
+        return artcc.filter { $0.bbox.contains(p) && Self.inside(c, $0.coords) }
+    }
+
+    static func inside(_ c: CLLocationCoordinate2D, _ ring: [CLLocationCoordinate2D]) -> Bool {
+        var result = false
+        var j = ring.count - 1
+        for i in 0..<ring.count {
+            let a = ring[i], b = ring[j]
+            if (a.latitude > c.latitude) != (b.latitude > c.latitude),
+               c.longitude < (b.longitude - a.longitude) * (c.latitude - a.latitude) / (b.latitude - a.latitude) + a.longitude {
+                result.toggle()
+            }
+            j = i
+        }
+        return result
+    }
+}
+
+// MARK: - User waypoints
+
+@MainActor
+final class UserWaypointStore: ObservableObject {
+    static let shared = UserWaypointStore()
+    @Published var waypoints: [UserWaypoint] = [] {
+        didSet { if let d = try? JSONEncoder().encode(waypoints) { UserDefaults.standard.set(d, forKey: "userWaypoints") } }
+    }
+    init() {
+        if let d = UserDefaults.standard.data(forKey: "userWaypoints"),
+           let w = try? JSONDecoder().decode([UserWaypoint].self, from: d) { waypoints = w }
+    }
+    func nextName() -> String {
+        var n = 1
+        while waypoints.contains(where: { $0.name == String(format: "WP%02d", n) }) { n += 1 }
+        return String(format: "WP%02d", n)
+    }
+    @discardableResult
+    func add(_ c: CLLocationCoordinate2D, name: String? = nil) -> UserWaypoint {
+        let raw = (name ?? "").trimmingCharacters(in: .whitespaces).uppercased()
+        let w = UserWaypoint(name: raw.isEmpty ? nextName() : String(raw.prefix(10)), lat: c.latitude, lon: c.longitude)
+        waypoints.append(w)
+        return w
+    }
+    func remove(_ w: UserWaypoint) { waypoints.removeAll { $0.id == w.id } }
+}
+
+// MARK: - Route editing helpers
+
+extension AppState {
+    /// Insert where it adds the least distance (or append / start a route).
+    func addToRoute(_ e: NASRIndexEntry) {
+        guard e.lat != nil else { return }
+        if route.isEmpty {
+            if let c = LocationTracker.shared.location?.coordinate { route = [.gps(c), e] } else { route = [e] }
+            return
+        }
+        if route.count == 1 { route.append(e); return }
+        var best = route.count - 1, bestCost = Double.infinity
+        for i in 0..<(route.count - 1) {
+            let cost = (RouteMath.distanceNM(route[i], e) ?? 0) + (RouteMath.distanceNM(e, route[i + 1]) ?? 0)
+                - (RouteMath.distanceNM(route[i], route[i + 1]) ?? 0)
+            if cost < bestCost { bestCost = cost; best = i }
+        }
+        route.insert(e, at: best + 1)
+    }
+
+    /// Direct-To from present position (or from the map's reference point when there's no GPS fix).
+    func directTo(_ e: NASRIndexEntry, from origin: CLLocationCoordinate2D?) {
+        if let c = LocationTracker.shared.location?.coordinate ?? origin { route = [.gps(c), e] } else { route = [e] }
+        showRouteOnMap()
+    }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
