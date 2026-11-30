@@ -21,6 +21,34 @@ final class AppState: ObservableObject {
     @Published var airportsQuery = ""
     @Published var mapPlate: MapPlate?
     @Published var plateOpacity: Double = 0.85
+    /// "VFR" or "IFR": decides cardinal altitudes and whether 91.177 minimums apply.
+    @Published var flightRules = UserDefaults.standard.string(forKey: "flightRules") ?? "VFR" {
+        didSet { UserDefaults.standard.set(flightRules, forKey: "flightRules") }
+    }
+    @Published var approach: SelectedApproach?
+
+    struct SelectedApproach: Equatable {
+        let airport: String, id: String, name: String
+        let transition: String?
+        let legs: [ApproachLeg]
+    }
+
+    /// Put the approach's fixes (IAF/transition → IF → FAF) in front of the destination; replaces any earlier one.
+    func setApproach(_ a: SelectedApproach?, airport: NASRIndexEntry) {
+        route.removeAll { $0.city.hasPrefix("APP:") }
+        approach = a
+        guard let a else { return }
+        if route.last?.id != airport.id { route.append(airport) }
+        var seen = Set(route.map(\.id))
+        let pts = a.legs.filter { !$0.fix.hasPrefix("RW") && $0.role != "M" }.compactMap { l -> NASRIndexEntry? in
+            guard seen.insert(l.fix).inserted else { return nil }
+            let isNav = AeroStore.shared.navaid(l.fix, near: l.coordinate).map { abs($0.lat - l.lat) < 0.02 } ?? false
+            let role = l.roleName.isEmpty ? "" : "\(l.roleName) · "
+            return NASRIndexEntry(id: l.fix, name: "\(role)\(a.name)", city: "APP:\(a.id)", lat: l.lat, lon: l.lon,
+                                  site: isNav ? "NAV" : "FIX", use: l.altitude.map(String.init) ?? "")
+        }
+        route.insert(contentsOf: pts, at: max(route.count - 1, 0))
+    }
 
     func overlayOnMap(_ plate: MapPlate) {
         mapPlate = plate

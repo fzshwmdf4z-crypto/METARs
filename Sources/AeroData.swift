@@ -96,6 +96,47 @@ struct SpecialAirspace: Identifiable {
     }
 }
 
+/// One leg of an instrument approach from the FAA CIFP. role: A = IAF, B = IF, F = FAF, M = MAP, I = FACF.
+struct ApproachLeg: Hashable {
+    let fix: String
+    let lat, lon: Double
+    let role: String
+    let altitude: Int?
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+    var roleName: String {
+        switch role { case "A": return "IAF"; case "B": return "IF"; case "F": return "FAF"; case "M": return "MAP"; case "I": return "IF/FACF"; default: return "" }
+    }
+}
+
+struct Approach: Identifiable, Hashable {
+    let id: String              // CIFP id, e.g. I11, R29
+    let name: String            // ILS RWY 11
+    let transitions: [(name: String, legs: [ApproachLeg])]
+    let final: [ApproachLeg]
+    static func == (a: Approach, b: Approach) -> Bool { a.id == b.id && a.name == b.name }
+    func hash(into h: inout Hasher) { h.combine(id); h.combine(name) }
+}
+
+struct AirwayPoint: Hashable { let fix: String; let lat, lon: Double; let mea: Int? }
+
+/// A row of the FAA preferred route database.
+struct PreferredRoute: Identifiable, Hashable {
+    let orig, route, dest, type, area, altitude, aircraft, direction: String
+    var id: String { orig + route + dest + type + altitude }
+    var typeName: String {
+        switch type {
+        case "TEC": return "Tower enroute (TEC)"
+        case "L": return "Low altitude"
+        case "H": return "High altitude"
+        case "LSD": return "Low, single direction"
+        case "HSD": return "High, single direction"
+        case "SLD": return "Special low"
+        case "SHD": return "Special high"
+        default: return type
+        }
+    }
+}
+
 /// A center (ARTCC) remote radio site frequency.
 struct CenterFreq: Hashable {
     let artcc, site: String
@@ -181,7 +222,8 @@ struct PointGrid<T> {
 final class AeroStore: ObservableObject {
     static let shared = AeroStore()
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
-    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "centers.zlib", "aero-meta.json"]
+    static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "centers.zlib",
+                        "approaches.zlib", "airways.zlib", "oroca.zlib", "prefroutes.zlib", "aero-meta.json"]
 
     struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil; var sua: Int? = nil; var classE5: Int? = nil }
 
@@ -192,6 +234,11 @@ final class AeroStore: ObservableObject {
     @Published private(set) var airspace: [ClassAirspace] = []
     @Published private(set) var special: [SpecialAirspace] = []
     private(set) var centerFreqs: [CenterFreq] = []
+    private(set) var approaches: [String: [Approach]] = [:]       // CIFP airport id (KBED, 5B2)
+    private(set) var airways: [String: [[AirwayPoint]]] = [:]
+    private(set) var oroca: [String: Int] = [:]                    // "N42W074" → hundreds of feet
+    private(set) var preferred: [PreferredRoute] = []
+    private(set) var airwayIndex: [String: [(awy: String, seg: Int, pos: Int)]] = [:]
     private(set) var centerNames: [String: String] = [:]      // ZBW → BOSTON
     @Published private(set) var loading = false
     @Published var status: String?
@@ -276,6 +323,7 @@ final class AeroStore: ObservableObject {
     private struct Decoded: @unchecked Sendable {
         var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []; var sua: [SpecialAirspace] = []
         var rc: [CenterFreq] = []; var names: [String: String] = [:]
+        var appr: [String: [Approach]] = [:]; var awy: [String: [[AirwayPoint]]] = [:]; var oro: [String: Int] = [:]; var pref: [PreferredRoute] = []
     }
 
     private func decode() async {
@@ -343,6 +391,36 @@ final class AeroStore: ObservableObject {
                                              comm: o["comm"] as? String, remarks: o["rmk"] as? String,
                                              rings: rings, bbox: rect(rings.flatMap { $0 })))
             }
+            var appr: [String: [Approach]] = [:], awy: [String: [[AirwayPoint]]] = [:], oro: [String: Int] = [:], pref: [PreferredRoute] = []
+            func legs(_ a: Any?) -> [ApproachLeg] {
+                ((a as? [Any]) ?? []).compactMap { any -> ApproachLeg? in
+                    guard let l = any as? [Any], let la = dbl(l, 1), let lo = dbl(l, 2) else { return nil }
+                    return ApproachLeg(fix: str(l, 0), lat: la, lon: lo, role: str(l, 3), altitude: dbl(l, 4).map { Int($0) })
+                }
+            }
+            for (apt, list) in (json("approaches.zlib") as? [String: Any]) ?? [:] {
+                appr[apt] = ((list as? [Any]) ?? []).compactMap { any -> Approach? in
+                    guard let o = any as? [String: Any] else { return nil }
+                    // JSON objects lose order; CIFP transitions are named, so sort by name for a stable list.
+                    let trans = ((o["trans"] as? [String: Any]) ?? [:]).map { (name: $0.key, legs: legs($0.value)) }
+                        .filter { !$0.legs.isEmpty }.sorted { $0.name < $1.name }
+                    return Approach(id: o["id"] as? String ?? "", name: o["name"] as? String ?? "", transitions: trans, final: legs(o["final"]))
+                }.sorted { $0.name < $1.name }
+            }
+            for (id, segs) in (json("airways.zlib") as? [String: Any]) ?? [:] {
+                awy[id] = ((segs as? [Any]) ?? []).map { seg in
+                    ((seg as? [Any]) ?? []).compactMap { any -> AirwayPoint? in
+                        guard let p = any as? [Any], let la = dbl(p, 1), let lo = dbl(p, 2) else { return nil }
+                        return AirwayPoint(fix: str(p, 0), lat: la, lon: lo, mea: dbl(p, 3).map { Int($0) })
+                    }
+                }
+            }
+            for (k, v) in (json("oroca.zlib") as? [String: Any]) ?? [:] { if let n = v as? NSNumber { oro[k] = n.intValue } }
+            for case let a as [Any] in (json("prefroutes.zlib") as? [Any]) ?? [] {
+                pref.append(PreferredRoute(orig: str(a, 0), route: str(a, 1), dest: str(a, 2), type: str(a, 3), area: str(a, 4),
+                                           altitude: str(a, 5), aircraft: str(a, 6), direction: str(a, 7)))
+            }
+            r.appr = appr; r.awy = awy; r.oro = oro; r.pref = pref
             if let o = json("centers.zlib") as? [String: Any] {
                 r.names = o["names"] as? [String: String] ?? [:]
                 for case let a as [Any] in (o["sites"] as? [Any]) ?? [] {
@@ -354,6 +432,12 @@ final class AeroStore: ObservableObject {
         }.value
         navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls; special = d.sua
         centerFreqs = d.rc; centerNames = d.names
+        approaches = d.appr; airways = d.awy; oroca = d.oro; preferred = d.pref
+        var idx: [String: [(awy: String, seg: Int, pos: Int)]] = [:]
+        for (id, segs) in d.awy {
+            for (si, seg) in segs.enumerated() { for (pi, p) in seg.enumerated() { idx[p.fix, default: []].append((id, si, pi)) } }
+        }
+        airwayIndex = idx
         labelCache = [:]
         var ng = PointGrid<Navaid>(), fg = PointGrid<Fix>()
         var nb: [String: [Navaid]] = [:], fb: [String: [Fix]] = [:]

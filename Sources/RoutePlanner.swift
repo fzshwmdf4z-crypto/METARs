@@ -33,6 +33,7 @@ struct AltitudeOption: Identifiable {
     let descent: PhaseCalc
     let taxiFuel: Double
     let feasible: Bool
+    var belowMinimum = false        // IFR: under the 14 CFR 91.177 route minimum
     var id: Double { altitude }
     var cruiseMinutes: Double { cruiseLegs.reduce(0) { $0 + $1.minutes } }
     var cruiseDistance: Double { cruiseLegs.reduce(0) { $0 + $1.distance } }
@@ -64,6 +65,14 @@ struct RoutePlan {
 }
 
 enum RoutePlanner {
+    /// IFR: odd thousands eastbound (000–179° magnetic), even thousands westbound.
+    static func ifrAltitudes(magCourse: Double, ceiling: Double) -> [Double] {
+        var alts: [Double] = []
+        var a = magCourse < 180 ? 3000.0 : 2000.0
+        while a <= ceiling + 1 { alts.append(a); a += 2000 }
+        return alts
+    }
+
     static func vfrAltitudes(magCourse: Double, ceiling: Double) -> [Double] {
         var alts: [Double] = []
         var a = magCourse < 180 ? 3500.0 : 4500.0
@@ -107,7 +116,7 @@ enum RoutePlanner {
 
     @MainActor
     static func plan(route: [NASRIndexEntry], depElev: Double, destElev: Double, magVarText: String?,
-                     profile p: AircraftProfile, winds: WindsStore) -> RoutePlan? {
+                     profile p: AircraftProfile, winds: WindsStore, ifr: Bool = false, ifrMinimum: Int? = nil) -> RoutePlan? {
         let pts = route.compactMap { e -> (String, CLLocationCoordinate2D)? in
             guard let la = e.lat, let lo = e.lon else { return nil }
             return (e.id, CLLocationCoordinate2D(latitude: la, longitude: lo))
@@ -127,7 +136,8 @@ enum RoutePlanner {
         let mc = (tc + mv + 360).truncatingRemainder(dividingBy: 360)
 
         var options: [AltitudeOption] = []
-        for alt in vfrAltitudes(magCourse: mc, ceiling: p.ceiling) where alt >= depElev + 1000 {
+        let candidates = ifr ? ifrAltitudes(magCourse: mc, ceiling: p.ceiling) : vfrAltitudes(magCourse: mc, ceiling: p.ceiling)
+        for alt in candidates where alt >= depElev + 1000 {
             // Climb
             let climbMin = p.climbMinutes(from: depElev, to: alt)
             let climbAlt = (depElev + alt) / 2
@@ -161,9 +171,10 @@ enum RoutePlanner {
             options.append(AltitudeOption(altitude: alt, climb: climb, cruiseLegs: cruiseLegs,
                                           cruiseFuel: p.cruiseGPH * cruiseMin / 60, descent: descent,
                                           taxiFuel: p.taxiFuel,
-                                          feasible: front <= 0.01 && back <= 0.01 && climbMin.isFinite))
+                                          feasible: front <= 0.01 && back <= 0.01 && climbMin.isFinite,
+                                          belowMinimum: ifr && ifrMinimum.map { alt < Double($0) } == true))
         }
-        let ok = options.filter(\.feasible)
+        let ok = options.filter { $0.feasible && !$0.belowMinimum }
         return RoutePlan(distanceNM: total, trueCourse: tc, magCourse: mc, magVar: mv, options: options,
                          best: ok.min { ($0.fuel, $0.minutes) < ($1.fuel, $1.minutes) },
                          fastest: ok.min { $0.minutes < $1.minutes },
@@ -192,6 +203,7 @@ struct RoutePlanSection: View {
     @ObservedObject private var aircraft = AircraftStore.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @AppStorage("routeAltitude") private var selectedAlt = 0.0
+    @ObservedObject private var ifrMin = IFRMinimumStore.shared
     @State private var depElev = 0.0
     @State private var destElev = 0.0
     @State private var magVarText: String?
@@ -200,12 +212,16 @@ struct RoutePlanSection: View {
 
     private var plan: RoutePlan? {
         RoutePlanner.plan(route: app.route, depElev: depElev, destElev: destElev, magVarText: magVarText,
-                          profile: aircraft.profile, winds: winds)
+                          profile: aircraft.profile, winds: winds, ifr: app.flightRules == "IFR", ifrMinimum: ifrMin.routeMinimum)
     }
     private var isFavorite: Bool { favorites.contains(app.route.map(\.id)) }
 
     var body: some View {
         Section {
+            Picker("Flight rules", selection: $app.flightRules) {
+                Text("VFR").tag("VFR"); Text("IFR").tag("IFR")
+            }
+            .pickerStyle(.segmented)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(app.route.map(\.id).joined(separator: " → ")).font(.headline.monospaced())
@@ -221,11 +237,16 @@ struct RoutePlanSection: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
+            if app.flightRules == "IFR" { ifrRows(plan) }
             if let p = plan, let opt = chosen(p) {
                 HStack(alignment: .top) {
                     stat("Altitude", "\(Int(opt.altitude).formatted()) ft")
                     stat("Time", RoutePlanner.hm(opt.minutes))
                     stat("Fuel", String(format: "%.1f gal", opt.fuel))
+                }
+                if opt.belowMinimum, let m = ifrMin.routeMinimum {
+                    Label("Below the 91.177 minimum for this route (\(m.formatted()) ft)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.red)
                 }
                 if p.hasWinds {
                     Text("Wind \(RoutePlanner.windText(opt.avgWind)) · GS \(Int(opt.avgGS.rounded())) kt")
@@ -269,14 +290,46 @@ struct RoutePlanSection: View {
         } footer: {
             Text(winds.status ?? winds.header ?? "Winds aloft not loaded")
         }
-        .task(id: app.route.map(\.id).joined()) {
+        .task(id: app.route.map(\.id).joined() + app.flightRules) {
             await loadEndpoints()
+            if app.flightRules == "IFR" { await ifrMin.compute(app.route) }
             await pullWinds(force: false)
         }
         .alert("Save favorite route", isPresented: $showSave) {
             TextField("Name", text: $favName)
             Button("Save") { favorites.add(name: favName, ids: app.route.map(\.id)) }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private func ifrRows(_ plan: RoutePlan?) -> some View {
+        if ifrMin.computing {
+            HStack { ProgressView(); Text("Checking 91.177 minimums…").font(.caption) }
+        } else if let m = ifrMin.routeMinimum, let p = plan {
+            NavigationLink {
+                IFRMinimumView(magCourse: p.magCourse)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("IFR minimum \(m.formatted()) ft · lowest legal \(IFRMinimumStore.lowestIFRAltitude(atLeast: m, magCourse: p.magCourse).formatted()) ft")
+                        .font(.subheadline.bold())
+                    Text("14 CFR 91.177 (MEA on airways, 1,000/2,000 ft over obstacles within 4 NM off airways)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        if let dep = app.route.first, let dest = app.route.last, dep.isAirport, dest.isAirport {
+            let n = AeroStore.shared.preferredRoutes(from: dep, to: dest).count
+            if n > 0 {
+                NavigationLink {
+                    PreferredRoutesView(dep: dep, dest: dest)
+                } label: { Label("FAA preferred routes (\(n))", systemImage: "point.topleft.down.curvedto.point.bottomright.up") }
+            }
+            NavigationLink {
+                ApproachPickerView(airport: dest)
+            } label: {
+                Label(app.approach.map { "\($0.name)\($0.transition.map { " via \($0)" } ?? "")" } ?? "Choose approach at \(dest.id)",
+                      systemImage: "airplane.arrival")
+            }
         }
     }
 
@@ -318,8 +371,9 @@ struct AltitudeOptimizerView: View {
     @ObservedObject private var aircraft = AircraftStore.shared
 
     var body: some View {
+        let ifr = app.flightRules == "IFR"
         let plan = RoutePlanner.plan(route: app.route, depElev: depElev, destElev: destElev, magVarText: magVarText,
-                                     profile: aircraft.profile, winds: winds)
+                                     profile: aircraft.profile, winds: winds, ifr: ifr, ifrMinimum: IFRMinimumStore.shared.routeMinimum)
         List {
             Section {
                 Picker("Departure", selection: $winds.departureOffset) {
@@ -358,6 +412,7 @@ struct AltitudeOptimizerView: View {
                                         if o.altitude == p.best?.altitude { tag("LEAST FUEL", .green) }
                                         if o.altitude == p.fastest?.altitude { tag("FASTEST", .blue) }
                                         if o.altitude == selectedAlt { tag("SELECTED", .orange) }
+                                        if o.belowMinimum { tag("BELOW 91.177 MIN", .red) }
                                     }
                                     Text(o.feasible ? "Wind \(RoutePlanner.windText(o.avgWind)) · GS \(Int(o.avgGS.rounded())) kt"
                                                     : "Route too short to reach this altitude")
@@ -374,9 +429,14 @@ struct AltitudeOptimizerView: View {
                         }
                     }
                 } header: {
-                    Text(String(format: "VFR altitudes · %03.0f° magnetic (%@)", p.magCourse, p.magCourse < 180 ? "odd + 500" : "even + 500"))
+                    Text(ifr ? String(format: "IFR altitudes · %03.0f° magnetic (%@)", p.magCourse, p.magCourse < 180 ? "odd thousands" : "even thousands")
+                             : String(format: "VFR altitudes · %03.0f° magnetic (%@)", p.magCourse, p.magCourse < 180 ? "odd + 500" : "even + 500"))
                 } footer: {
-                    Text("Tap an altitude to see the climb, cruise and descent calculation, then choose it.")
+                    if ifr, let m = IFRMinimumStore.shared.routeMinimum {
+                        Text("Route minimum under 14 CFR 91.177: \(m.formatted()) ft. Altitudes below it are marked; you can still pick any, but they don't comply off published routes. Least fuel / fastest only consider compliant altitudes.")
+                    } else {
+                        Text("Tap an altitude to see the climb, cruise and descent calculation, then choose it.")
+                    }
                 }
             } else {
                 Text("Add at least two airports to the route.")

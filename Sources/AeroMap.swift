@@ -1466,6 +1466,7 @@ struct RouteEditorView: View {
     @ObservedObject private var app = AppState.shared
     @ObservedObject private var aero = AeroStore.shared
     @State private var query = ""
+    @State private var approachFor: NASRIndexEntry?
     @Environment(\.dismiss) private var dismiss
 
     private var near: CLLocationCoordinate2D? { app.route.last?.coordinate ?? LocationTracker.shared.location?.coordinate }
@@ -1476,6 +1477,26 @@ struct RouteEditorView: View {
                 Section {
                     Text(app.route.map(\.id).joined(separator: " ")).font(.subheadline.monospaced())
                     Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                Picker("Flight rules", selection: $app.flightRules) { Text("VFR").tag("VFR"); Text("IFR").tag("IFR") }
+                    .pickerStyle(.segmented)
+                if let dest = app.route.last, app.route.count >= 2, dest.isAirport {
+                    NavigationLink {
+                        ApproachPickerView(airport: dest)
+                    } label: {
+                        Label(app.approach.map { "\($0.name)\($0.transition.map { " via \($0)" } ?? "")" } ?? "Approach at \(dest.icao.isEmpty ? dest.id : dest.icao)…",
+                              systemImage: "airplane.arrival")
+                    }
+                    if let dep = app.route.first, dep.isAirport {
+                        let n = AeroStore.shared.preferredRoutes(from: dep, to: dest).count
+                        if n > 0 {
+                            NavigationLink { PreferredRoutesView(dep: dep, dest: dest) } label: {
+                                Label("FAA preferred routes (\(n))", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                            }
+                        }
+                    }
                 }
             }
             // One list: drag any point anywhere (first = departure, last = destination).
@@ -1516,6 +1537,9 @@ struct RouteEditorView: View {
             }
         }
         .environment(\.editMode, .constant(.active))
+        .navigationDestination(isPresented: Binding(get: { approachFor != nil }, set: { if !$0 { approachFor = nil } })) {
+            if let a = approachFor { ApproachPickerView(airport: a) }
+        }
         .navigationTitle(app.route.count >= 2 ? "\(app.route.first!.id) → \(app.route.last!.id)" : "Route")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -1551,6 +1575,16 @@ struct RouteEditorView: View {
             if index > 0, index < app.route.count, let d = RouteMath.distanceNM(app.route[index - 1], e) {
                 Text("\(Int(d.rounded())) nm").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
+            if index == app.route.count - 1, index > 0, e.isAirport, !AeroStore.shared.approaches(for: e).isEmpty {
+                Button { approachFor = e } label: {
+                    Label("Approaches", systemImage: "airplane.arrival").labelStyle(.iconOnly).font(.title3)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if index == app.route.count - 1, index > 0, e.isAirport { approachFor = e }
         }
     }
 
@@ -1572,7 +1606,7 @@ struct AeroPanelSection: View {
         PanelSection(title: "Map data", summary: s.active(on: layer) ? s.summary : "Off on this chart", expanded: $expanded) {
             if aero.meta == nil {
                 if aero.loading { ProgressView().controlSize(.small) }
-                Button("Download navaids & airspace (4.9 MB)") { Task { await aero.download() } }.font(.subheadline)
+                Button("Download navaids & airspace (6.3 MB)") { Task { await aero.download() } }.font(.subheadline)
                 if let st = aero.status { Text(st).font(.caption2).foregroundStyle(.secondary) }
             }
             Group {
@@ -1628,7 +1662,7 @@ struct AeroDataSection: View {
                 Text("Not downloaded").foregroundStyle(.secondary)
             }
             if let s = aero.status { Text(s).font(.caption).foregroundStyle(.secondary) }
-            Button(aero.meta == nil ? "Download (4.9 MB)" : "Re-pull") { Task { await aero.download() } }
+            Button(aero.meta == nil ? "Download (6.3 MB)" : "Re-pull") { Task { await aero.download() } }
                 .disabled(aero.loading)
             if aero.meta != nil { Button("Delete", role: .destructive) { aero.delete() } }
             if !wpts.waypoints.isEmpty {
