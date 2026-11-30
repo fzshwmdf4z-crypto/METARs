@@ -65,15 +65,50 @@ enum AeroColor {
 enum AeroSymbol {
     private static var cache: [String: UIImage] = [:]
 
+    /// Symbol size multiplier for the current zoom (1× zoomed out … 2× zoomed in). Images are
+    /// re-rendered at each step so they stay sharp.
+    static var scale: CGFloat = 1
+
     static func image(_ key: String, size: CGFloat = 22, draw: (CGContext, CGRect) -> Void) -> UIImage {
-        if let i = cache[key] { return i }
+        let s = scale
+        let k = "\(key)@\(s)"
+        if let i = cache[k] { return i }
         let f = UIGraphicsImageRendererFormat()
         f.scale = UIScreen.main.scale
-        let img = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: f).image { ctx in
+        let img = UIGraphicsImageRenderer(size: CGSize(width: size * s, height: size * s), format: f).image { ctx in
+            ctx.cgContext.scaleBy(x: s, y: s)
             draw(ctx.cgContext, CGRect(x: 0, y: 0, width: size, height: size))
         }
-        cache[key] = img
+        cache[k] = img
         return img
+    }
+
+    /// 1.0 up to zoom 8.5 (sectional-wide view), +0.25 per zoom level, capped at 2.0.
+    static func scale(forZoom z: Double) -> CGFloat {
+        CGFloat((min(2, max(1, 1 + (z - 8.5) * 0.25)) * 4).rounded() / 4)
+    }
+
+    /// Searched-for airport: the normal symbol on a white halo.
+    static func focused(_ e: NASRIndexEntry) -> UIImage {
+        let base = airport(e)
+        return image("focus-\(e.id)-\(e.isTowered)-\(e.runwayHeading ?? -1)-\(e.use)-\(e.site)", size: 32) { _, r in
+            let halo = UIBezierPath(ovalIn: r.insetBy(dx: 1.5, dy: 1.5))
+            UIColor.white.withAlphaComponent(0.35).setFill(); halo.fill()
+            UIColor.white.setStroke(); halo.lineWidth = 2; halo.stroke()
+            let w = base.size.width / scale, h = base.size.height / scale
+            base.draw(in: CGRect(x: r.midX - w / 2, y: r.midY - h / 2, width: w, height: h))
+        }
+    }
+
+    /// METAR flight-category dot that sits at the airport symbol's upper left.
+    static func categoryDot(_ color: UIColor) -> UIImage {
+        var rgb: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        color.getRed(&rgb.0, green: &rgb.1, blue: &rgb.2, alpha: &rgb.3)
+        return image(String(format: "cat-%.2f-%.2f-%.2f", rgb.0, rgb.1, rgb.2), size: 11) { _, r in
+            let p = UIBezierPath(ovalIn: r.insetBy(dx: 1, dy: 1))
+            color.setFill(); p.fill()
+            UIColor.black.withAlphaComponent(0.75).setStroke(); p.lineWidth = 1.2; p.stroke()
+        }
     }
 
     static func hexagon(_ c: CGPoint, _ r: CGFloat) -> UIBezierPath {
@@ -271,6 +306,7 @@ final class AeroPointView: MKAnnotationView {
 
     func configure(image: UIImage, text: String, priority: MKFeatureDisplayPriority, color: UIColor = .white) {
         self.image = image
+        label.font = .systemFont(ofSize: 10 * AeroSymbol.scale, weight: .bold)
         label.text = text
         label.textColor = color
         label.sizeToFit()
@@ -314,12 +350,35 @@ final class AirspaceLabelAnnotation: NSObject, MKAnnotation {
     }
 }
 
+/// The airport you searched for (drawn with our symbol plus a halo, not a map pin).
+final class FocusAnnotation: NSObject, MKAnnotation {
+    let entry: NASRIndexEntry
+    let coordinate: CLLocationCoordinate2D
+    init(entry: NASRIndexEntry) { self.entry = entry; coordinate = entry.coordinate ?? .init() }
+}
+
 final class RoutePolyline: MKGeodesicPolyline {}
 final class RubberBandLine: MKPolyline {}
 final class ArtccLine: MKPolyline { var boundary: ArtccBoundary? }
 final class AirspacePolygon: MKPolygon { var space: ClassAirspace? }
 
 extension AeroColor {
+    /// Line width and dashes for airspace/ARTCC at the current zoom (up to 2× when zoomed in).
+    static func styleWidth(_ v: MKOverlayPathRenderer, overlay: MKOverlay) {
+        let s = AeroSymbol.scale
+        var w: CGFloat = 1.5, dash: [CGFloat]? = nil
+        if overlay is ArtccLine { w = 2.5; dash = [14, 4, 2, 4] }
+        else if let p = overlay as? AirspacePolygon, let sp = p.space {
+            switch sp.cls {
+            case "B", "C": w = 2.5
+            case "D": w = 2; dash = [7, 5]
+            default: w = 1.5; dash = [2, 4]
+            }
+        }
+        v.lineWidth = w * s
+        v.lineDashPattern = dash?.map { NSNumber(value: Double($0 * s)) }
+    }
+
     static func renderer(for overlay: MKOverlay) -> MKOverlayRenderer? {
         if let r = overlay as? RoutePolyline {
             let v = MKPolylineRenderer(polyline: r)
@@ -337,8 +396,7 @@ extension AeroColor {
         if let a = overlay as? ArtccLine {
             let v = MKPolylineRenderer(polyline: a)
             v.strokeColor = AeroColor.artcc.withAlphaComponent(0.85)
-            v.lineWidth = 2.5
-            v.lineDashPattern = [14, 4, 2, 4]
+            styleWidth(v, overlay: a)
             return v
         }
         if let p = overlay as? AirspacePolygon, let s = p.space {
@@ -346,11 +404,11 @@ extension AeroColor {
             let color = AeroColor.airspace(s.cls)
             v.strokeColor = color
             switch s.cls {
-            case "B": v.lineWidth = 2.5; v.fillColor = color.withAlphaComponent(0.05)
-            case "C": v.lineWidth = 2.5; v.fillColor = color.withAlphaComponent(0.04)
-            case "D": v.lineWidth = 2; v.lineDashPattern = [7, 5]
-            default: v.lineWidth = 1.5; v.lineDashPattern = [2, 4]
+            case "B": v.fillColor = color.withAlphaComponent(0.05)
+            case "C": v.fillColor = color.withAlphaComponent(0.04)
+            default: break
             }
+            styleWidth(v, overlay: p)
             return v
         }
         return nil
@@ -371,7 +429,26 @@ final class AeroLayerManager {
         map.removeOverlays(Array(overlays.values)); overlays = [:]
     }
 
+    /// Re-render visible symbols and re-stroke shapes when the zoom crosses a size step.
+    private func applyScale(_ map: MKMapView) {
+        guard map.bounds.width > 0, map.region.span.longitudeDelta > 0 else { return }
+        let z = Foundation.log2(360 * Double(map.bounds.width) / 256 / map.region.span.longitudeDelta)
+        let s = AeroSymbol.scale(forZoom: z)
+        guard s != AeroSymbol.scale else { return }
+        AeroSymbol.scale = s
+        for a in map.annotations {
+            if let v = map.view(for: a) { Self.apply(v, a) }
+        }
+        for o in map.overlays where o is AirspacePolygon || o is ArtccLine {
+            if let r = map.renderer(for: o) as? MKOverlayPathRenderer {
+                AeroColor.styleWidth(r, overlay: o)
+                r.setNeedsDisplay()
+            }
+        }
+    }
+
     func update(_ map: MKMapView, layer: ChartLayer?, routeIDs: Set<String>) {
+        applyScale(map)
         let s = AeroLayerSettings.shared, store = AeroStore.shared
         guard let layer, s.active(on: layer), map.bounds.width > 0 else { clear(map); return }
         let r = map.region
@@ -500,29 +577,57 @@ final class AeroLayerManager {
     }
 
     static func view(for annotation: MKAnnotation, in map: MKMapView) -> MKAnnotationView? {
+        let id: String
+        switch annotation {
+        case is AirspaceLabelAnnotation: id = "aslbl"
+        case is RouteVertexAnnotation: id = "vertex"
+        case is AeroPointAnnotation, is FocusAnnotation: id = "aero"
+        case let w as WxAnnotation where w.item.kind == .metar: id = "metardot"
+        default: return nil
+        }
+        let v = map.dequeueReusableAnnotationView(withIdentifier: id)
+            ?? (id == "aslbl" || id == "metardot" ? MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                                                  : AeroPointView(annotation: annotation, reuseIdentifier: id))
+        v.annotation = annotation
+        apply(v, annotation)
+        return v
+    }
+
+    /// Image, label and priority for one of our annotations at the current symbol scale.
+    static func apply(_ v: MKAnnotationView, _ annotation: MKAnnotation) {
+        let s = AeroSymbol.scale
         if let l = annotation as? AirspaceLabelAnnotation {
-            let v = map.dequeueReusableAnnotationView(withIdentifier: "aslbl") ?? MKAnnotationView(annotation: l, reuseIdentifier: "aslbl")
-            v.annotation = l
             v.image = AirspaceLabelAnnotation.image(l.space)
             v.canShowCallout = false
             v.isEnabled = false          // taps go through to the map
             v.displayPriority = l.space.cls == "B" || l.space.cls == "C" ? MKFeatureDisplayPriority(rawValue: 450) : MKFeatureDisplayPriority(rawValue: 350)
             v.collisionMode = .rectangle
-            return v
+            return
         }
-        if let v = annotation as? RouteVertexAnnotation {
-            let view = map.dequeueReusableAnnotationView(withIdentifier: "vertex") as? AeroPointView
-                ?? AeroPointView(annotation: v, reuseIdentifier: "vertex")
-            view.annotation = v
-            view.configure(image: AeroSymbol.vertex(), text: v.entry.icao.isEmpty || !v.entry.isAirport ? v.entry.id : v.entry.icao,
+        if let w = annotation as? WxAnnotation, w.item.kind == .metar {
+            v.image = AeroSymbol.categoryDot(w.item.color)
+            v.canShowCallout = false
+            v.centerOffset = CGPoint(x: -11 * s, y: -11 * s)
+            v.displayPriority = .defaultHigh
+            v.collisionMode = .none
+            v.clusteringIdentifier = nil
+            v.zPriority = .max
+            return
+        }
+        guard let view = v as? AeroPointView else { return }
+        if let f = annotation as? FocusAnnotation {
+            view.configure(image: AeroSymbol.focused(f.entry), text: f.entry.icao.isEmpty ? f.entry.id : f.entry.icao,
+                           priority: .required)
+            view.zPriority = .defaultSelected
+            return
+        }
+        if let r = annotation as? RouteVertexAnnotation {
+            view.configure(image: AeroSymbol.vertex(), text: r.entry.icao.isEmpty || !r.entry.isAirport ? r.entry.id : r.entry.icao,
                            priority: .required, color: AeroColor.route)
             view.zPriority = .defaultSelected
-            return view
+            return
         }
-        guard let a = annotation as? AeroPointAnnotation else { return nil }
-        let view = map.dequeueReusableAnnotationView(withIdentifier: "aero") as? AeroPointView
-            ?? AeroPointView(annotation: a, reuseIdentifier: "aero")
-        view.annotation = a
+        guard let a = annotation as? AeroPointAnnotation else { return }
         switch a.kind {
         case .airport(let e):
             view.configure(image: AeroSymbol.airport(e), text: a.label, priority: e.isTowered ? .defaultHigh : (e.use == "PU" ? MKFeatureDisplayPriority(rawValue: 600) : .defaultLow))
@@ -534,7 +639,6 @@ final class AeroLayerManager {
         case .user(let w):
             view.configure(image: AeroSymbol.user(), text: w.name, priority: .defaultHigh, color: .systemOrange)
         }
-        return view
     }
 }
 

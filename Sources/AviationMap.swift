@@ -532,13 +532,13 @@ struct AviationMapView: UIViewRepresentable {
         var aeroChanged = c.aeroVersion != aeroVersion || c.aeroLayer != layer
         if c.annotationIDs != ids {
             c.annotationIDs = ids
-            map.removeAnnotations(map.annotations.filter { $0 is AirportAnnotation || $0 is RouteVertexAnnotation })
+            map.removeAnnotations(map.annotations.filter { $0 is AirportAnnotation || $0 is RouteVertexAnnotation || $0 is FocusAnnotation })
             map.removeOverlays(map.overlays.filter { $0 is RoutePolyline })
             for (i, e) in route.enumerated() where e.lat != nil {
                 map.addAnnotation(RouteVertexAnnotation(entry: e, index: i))
             }
             if let f = focus, f.lat != nil, !route.contains(where: { $0.id == f.id }) {
-                map.addAnnotation(AirportAnnotation(entry: f, role: "focus"))
+                map.addAnnotation(FocusAnnotation(entry: f))
             }
             let coords = route.compactMap(\.coordinate)
             if coords.count >= 2 {
@@ -549,7 +549,7 @@ struct AviationMapView: UIViewRepresentable {
         if aeroChanged {
             c.aeroVersion = aeroVersion
             c.aeroLayer = layer
-            c.aero.update(map, layer: layer, routeIDs: Set(route.map(\.id)))
+            c.aero.update(map, layer: layer, routeIDs: Set(route.map(\.id) + [focus?.id].compactMap { $0 }))
         }
 
         if c.focusToken != focusToken {
@@ -615,7 +615,7 @@ struct AviationMapView: UIViewRepresentable {
             applyHeading(mapView)
             onRegion(mapView.region)
             ChartAutoFill.shared.viewed(mapView, layer: layer)
-            aero.update(mapView, layer: layer, routeIDs: Set(AppState.shared.route.map(\.id)))
+            aero.update(mapView, layer: layer, routeIDs: Set(AppState.shared.route.map(\.id) + [AppState.shared.focus?.id].compactMap { $0 }))
         }
 
         init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void,
@@ -630,6 +630,12 @@ struct AviationMapView: UIViewRepresentable {
             if let a = view.annotation as? AeroPointAnnotation {
                 mapView.deselectAnnotation(a, animated: false)
                 onAero(.from(a, point: mapView.convert(a.coordinate, toPointTo: mapView)))
+                return
+            }
+            if let f = view.annotation as? FocusAnnotation {
+                mapView.deselectAnnotation(f, animated: false)
+                let p = mapView.convert(f.coordinate, toPointTo: mapView)
+                onAero(AeroTarget(entry: f.entry, navaid: nil, fix: nil, point: p, routeIndex: nil))
                 return
             }
             if let v = view.annotation as? RouteVertexAnnotation {
