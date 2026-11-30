@@ -361,15 +361,29 @@ final class AeroStore: ObservableObject {
     func fix(_ id: String, near: CLLocationCoordinate2D? = nil) -> Fix? { nearest(fixByID[id.uppercased()] ?? [], to: near) { $0.coordinate } }
 
     /// Airport, then user waypoint, then navaid, then fix (nearest to `near` when an ident repeats).
-    func resolveAny(_ token: String, near: CLLocationCoordinate2D? = nil) -> NASRIndexEntry? {
+    /// `enroute`: a 3-letter token that is both an airport and a navaid means the navaid (ForeFlight-style),
+    /// unless it is written with the K prefix.
+    func resolveAny(_ token: String, near: CLLocationCoordinate2D? = nil, enroute: Bool = false) -> NASRIndexEntry? {
         let q = token.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !q.isEmpty else { return nil }
         if q == "GPS", let c = LocationTracker.shared.location?.coordinate { return .gps(c) }
+        if enroute, q.count == 3, let n = navaid(q, near: near) { return .navaid(n) }
         if let a = NASRStore.shared.resolve(q) { return a }
         if let w = UserWaypointStore.shared.waypoints.first(where: { $0.name.uppercased() == q }) { return .user(w) }
         if let n = navaid(q, near: near) { return .navaid(n) }
         if let f = fix(q, near: near) { return .fix(f) }
         return nil
+    }
+
+    /// A whole typed route ("5B2 CAM KBED", "K5B2 CAM BED"): ends prefer airports, middle prefers
+    /// navaids/fixes; each point is resolved near the previous one so repeated idents pick the right one.
+    func resolveRoute(_ tokens: [String], near: CLLocationCoordinate2D? = nil) -> [NASRIndexEntry] {
+        var out: [NASRIndexEntry] = []
+        for (i, t) in tokens.enumerated() {
+            let middle = i > 0 && i < tokens.count - 1
+            if let e = resolveAny(t, near: out.last?.coordinate ?? near, enroute: middle) { out.append(e) }
+        }
+        return out
     }
 
     /// Search across airports, navaids, fixes and user waypoints (for the route editor).

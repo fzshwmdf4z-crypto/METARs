@@ -53,7 +53,8 @@ enum AeroColor {
     static let magenta = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)
     static let towered = UIColor(red: 0.35, green: 0.75, blue: 1.00, alpha: 1)
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
-    static let route = UIColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1)
+    static let route = UIColor(red: 0.95, green: 0.94, blue: 0.88, alpha: 1)      // off-white
+    static let routeEdge = UIColor(white: 0.15, alpha: 1)
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
     static let classB = UIColor(red: 0.45, green: 0.78, blue: 1.00, alpha: 1)    // light blue, solid
     static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
@@ -269,8 +270,8 @@ enum AeroSymbol {
     static func vertex() -> UIImage {
         image("vertex", size: 16) { _, r in
             let p = UIBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
-            UIColor.white.setFill(); p.fill()
-            AeroColor.route.setStroke(); p.lineWidth = 3; p.stroke()
+            AeroColor.route.setFill(); p.fill()
+            AeroColor.routeEdge.setStroke(); p.lineWidth = 2.5; p.stroke()
         }
     }
 }
@@ -411,7 +412,12 @@ final class SpecialLabelAnnotation: NSObject, MKAnnotation {
     }
 }
 
-final class RoutePolyline: MKGeodesicPolyline {}
+/// The drawn route. MKGeodesicPolyline's initializer returns its own class (not a subclass), so the
+/// route line is tracked by identity in `current` rather than by type.
+enum RouteLine {
+    static weak var current: MKPolyline?
+    static func isRoute(_ o: MKOverlay) -> Bool { current != nil && (o as AnyObject) === current }
+}
 final class RubberBandLine: MKPolyline {}
 final class ArtccLine: MKPolyline { var boundary: ArtccBoundary? }
 final class AirspacePolygon: MKPolygon { var space: ClassAirspace? }
@@ -443,7 +449,7 @@ extension AeroColor {
     }
 
     static func renderer(for overlay: MKOverlay) -> MKOverlayRenderer? {
-        if let r = overlay as? RoutePolyline {
+        if RouteLine.isRoute(overlay), let r = overlay as? MKPolyline {
             let v = MKPolylineRenderer(polyline: r)
             v.strokeColor = AeroColor.route
             v.lineWidth = 4
@@ -684,7 +690,7 @@ final class AeroLayerManager {
         for (k, make) in suaLabels where suaAnns[k] == nil { let a = make(); suaAnns[k] = a; addS.append(a) }
         if !addS.isEmpty { map.addAnnotations(addS) }
 
-        let below = map.overlays.first { $0 is RoutePolyline }
+        let below = map.overlays.first { RouteLine.isRoute($0) }
         for (k, make) in wantO where overlays[k] == nil {
             let o = make()
             overlays[k] = o
@@ -1316,27 +1322,22 @@ struct RouteEditorView: View {
                     Text(RouteMath.summary(app.route)).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if let dep = app.route.first {
-                Section("Departure") { row(dep, index: 0) }
+            // One list: drag any point anywhere (first = departure, last = destination).
+            Section {
+                ForEach(Array(app.route.enumerated()), id: \.offset) { i, e in row(e, index: i) }
+                    .onMove { app.route.move(fromOffsets: $0, toOffset: $1) }
+                    .onDelete { app.route.remove(atOffsets: $0) }
+            } header: {
+                Text(app.route.isEmpty ? "Route" : "Departure → Destination (drag to reorder)")
             }
             Section {
-                ForEach(Array(enroute.enumerated()), id: \.offset) { i, e in row(e, index: i + 1) }
-                    .onMove { from, to in
-                        var mid = enroute
-                        mid.move(fromOffsets: from, toOffset: to)
-                        app.route = [app.route.first!] + mid + [app.route.last!]
-                    }
-                    .onDelete { set in
-                        var mid = enroute
-                        mid.remove(atOffsets: set)
-                        app.route = [app.route.first!] + mid + [app.route.last!]
-                    }
                 HStack {
                     Image(systemName: "plus.circle.fill").foregroundStyle(.green)
-                    TextField(app.route.isEmpty ? "Add departure (airport, navaid, fix)" : "Add enroute waypoint", text: $query)
+                    TextField(app.route.isEmpty ? "Add departure (airport, navaid, fix)" : app.route.count == 1 ? "Add destination" : "Add enroute waypoint",
+                              text: $query)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
-                        .onSubmit { if let e = aero.resolveAny(query, near: near) { add(e) } }
+                        .onSubmit { addTyped() }
                 }
                 ForEach(Array(aero.search(query, near: near).prefix(20).enumerated()), id: \.offset) { _, e in
                     Button { add(e) } label: {
@@ -1347,9 +1348,8 @@ struct RouteEditorView: View {
                         }
                     }
                 }
-            } header: { Text("Enroute") }
-            if app.route.count >= 2, let dest = app.route.last {
-                Section("Destination") { row(dest, index: app.route.count - 1) }
+            } footer: {
+                Text("Type one point, or a whole route like 5B2 CAM KBED. New points go before the destination.")
             }
             if !app.route.isEmpty {
                 Section {
@@ -1359,12 +1359,22 @@ struct RouteEditorView: View {
                 }
             }
         }
+        .environment(\.editMode, .constant(.active))
         .navigationTitle(app.route.count >= 2 ? "\(app.route.first!.id) → \(app.route.last!.id)" : "Route")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { EditButton() }
     }
 
-    private var enroute: [NASRIndexEntry] { app.route.count > 2 ? Array(app.route[1..<(app.route.count - 1)]) : [] }
+    /// Several tokens → parse as a route and append; one token → add.
+    private func addTyped() {
+        let parts = query.uppercased().split(whereSeparator: { " ,>".contains($0) }).map(String.init)
+        if parts.count > 1 {
+            let entries = aero.resolveRoute(parts, near: near)
+            query = ""
+            if app.route.count < 2 { app.route += entries } else { app.route.insert(contentsOf: entries, at: app.route.count - 1) }
+        } else if let e = aero.resolveAny(query, near: near) {
+            add(e)
+        }
+    }
 
     private func add(_ e: NASRIndexEntry) {
         query = ""
@@ -1375,7 +1385,10 @@ struct RouteEditorView: View {
         HStack {
             Image(systemName: e.kindIcon).foregroundStyle(e.isAirport ? .blue : Color(uiColor: AeroColor.cyan)).frame(width: 26)
             VStack(alignment: .leading) {
-                Text(e.id).font(.body.monospaced().bold())
+                HStack(spacing: 6) {
+                    Text(e.isAirport && !e.icao.isEmpty ? e.icao : e.id).font(.body.monospaced().bold())
+                    if index == 0 { tag("DEP", .green) } else if index == app.route.count - 1 { tag("DEST", .red) }
+                }
                 Text(e.name.capitalized).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
@@ -1383,9 +1396,11 @@ struct RouteEditorView: View {
                 Text("\(Int(d.rounded())) nm").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
         }
-        .swipeActions {
-            Button("Remove", role: .destructive) { if index < app.route.count { app.route.remove(at: index) } }
-        }
+    }
+
+    private func tag(_ t: String, _ c: Color) -> some View {
+        Text(t).font(.caption2.weight(.heavy)).padding(.horizontal, 5).padding(.vertical, 1)
+            .background(c.opacity(0.2), in: Capsule()).foregroundStyle(c)
     }
 }
 

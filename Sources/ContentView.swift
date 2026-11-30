@@ -96,6 +96,13 @@ struct ContentView: View {
             }
             .refreshable { await load() }
             .task { await load() }
+            // Same route everywhere: edits on the map or in the editor bring their airports' METARs here too.
+            .onChange(of: app.route.map(\.id)) { _ in
+                let ids = app.route.filter(\.isAirport).map(NASRStore.metarID)
+                guard !ids.isEmpty, ids.contains(where: { !stations.contains($0) }) else { return }
+                stationsRaw = (ids + stations.filter { !ids.contains($0) }).joined(separator: ",")
+                Task { await load() }
+            }
             .sheet(item: $datisStation) { s in
                 NavigationStack {
                     DATISView(station: s.id)
@@ -158,14 +165,12 @@ struct ContentView: View {
             return
         }
         // Airports, navaids, fixes and user waypoints all work in a route; only airports get METARs.
-        var entries: [NASRIndexEntry] = []
-        for t in tokens {
-            if let e = AeroStore.shared.resolveAny(t, near: entries.last?.coordinate) { entries.append(e) }
-        }
+        let entries = AeroStore.shared.resolveRoute(tokens)
         let ids = tokens.compactMap { t -> String? in
-            if let a = nasr.resolve(t) { return NASRStore.metarID(a) }
-            if let e = AeroStore.shared.resolveAny(t), !e.isAirport { return nil }
-            return NASRStore.guessMetarID(t)
+            if let e = entries.first(where: { $0.id == t || $0.icao == t || "K\($0.id)" == t }) {
+                return e.isAirport ? NASRStore.metarID(e) : nil
+            }
+            return nasr.resolve(t).map(NASRStore.metarID) ?? NASRStore.guessMetarID(t)
         }
 
         var list = stations

@@ -533,7 +533,10 @@ struct AviationMapView: UIViewRepresentable {
         if c.annotationIDs != ids {
             c.annotationIDs = ids
             map.removeAnnotations(map.annotations.filter { $0 is AirportAnnotation || $0 is RouteVertexAnnotation || $0 is FocusAnnotation })
-            map.removeOverlays(map.overlays.filter { $0 is RoutePolyline })
+            // Remove every earlier route line (by identity, plus any stray geodesic lines from older builds).
+            map.removeOverlays(map.overlays.filter { RouteLine.isRoute($0) || $0 is MKGeodesicPolyline })
+            RouteLine.current = nil
+            c.routeLine = nil
             for (i, e) in route.enumerated() where e.lat != nil {
                 map.addAnnotation(RouteVertexAnnotation(entry: e, index: i))
             }
@@ -542,7 +545,10 @@ struct AviationMapView: UIViewRepresentable {
             }
             let coords = route.compactMap(\.coordinate)
             if coords.count >= 2 {
-                map.addOverlay(RoutePolyline(coordinates: coords, count: coords.count), level: .aboveLabels)
+                let line = MKGeodesicPolyline(coordinates: coords, count: coords.count)
+                RouteLine.current = line
+                c.routeLine = line            // keeps it alive while drawn
+                map.addOverlay(line, level: .aboveLabels)
             }
             aeroChanged = true
         }
@@ -554,7 +560,7 @@ struct AviationMapView: UIViewRepresentable {
 
         if c.focusToken != focusToken {
             c.focusToken = focusToken
-            if let line = map.overlays.first(where: { $0 is RoutePolyline }) {
+            if let line = map.overlays.first(where: { RouteLine.isRoute($0) }) {
                 map.setVisibleMapRect(line.boundingMapRect, edgePadding: UIEdgeInsets(top: 80, left: 50, bottom: 80, right: 200), animated: true)
             } else if let f = focus, let la = f.lat, let lo = f.lon {
                 map.setRegion(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: la, longitude: lo),
@@ -589,6 +595,7 @@ struct AviationMapView: UIViewRepresentable {
         private let planeImage = PlaneIcon.image(size: 38)
 
         var ownAnn: OwnshipAnnotation?
+        var routeLine: MKPolyline?
         let aero = AeroLayerManager()
         var aeroVersion = -1
         var aeroLayer: ChartLayer?
