@@ -234,7 +234,7 @@ final class IFRMinimumStore: ObservableObject {
     }
 
     // Geometry in a local flat frame (NM), fine for 4 NM corridors.
-    static func distanceToLegNM(_ p: CLLocationCoordinate2D, _ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+    nonisolated static func distanceToLegNM(_ p: CLLocationCoordinate2D, _ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
         let k = cos((a.latitude + b.latitude) / 2 * .pi / 180)
         let ax = a.longitude * 60 * k, ay = a.latitude * 60, bx = b.longitude * 60 * k, by = b.latitude * 60
         let px = p.longitude * 60 * k, py = p.latitude * 60
@@ -244,7 +244,7 @@ final class IFRMinimumStore: ObservableObject {
         return hypot(px - (ax + t * dx), py - (ay + t * dy))
     }
 
-    static func samples(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D, step nm: Double) -> [CLLocationCoordinate2D] {
+    nonisolated static func samples(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D, step nm: Double) -> [CLLocationCoordinate2D] {
         let d = CLLocation(latitude: a.latitude, longitude: a.longitude).distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude)) / 1852
         let n = max(1, Int(d / nm))
         return (0...n).map { i in

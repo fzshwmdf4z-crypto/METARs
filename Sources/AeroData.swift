@@ -646,7 +646,7 @@ final class AeroStore: ObservableObject {
     }
 
     /// Even-odd rule across all rings (outer rings and holes, e.g. a Class B shelf around its core).
-    static func inside(_ c: CLLocationCoordinate2D, rings: [[CLLocationCoordinate2D]]) -> Bool {
+    nonisolated static func inside(_ c: CLLocationCoordinate2D, rings: [[CLLocationCoordinate2D]]) -> Bool {
         rings.reduce(false) { $0 != inside(c, $1) }
     }
 
@@ -655,7 +655,7 @@ final class AeroStore: ObservableObject {
         return artcc.filter { $0.bbox.contains(p) && Self.inside(c, $0.coords) }
     }
 
-    static func inside(_ c: CLLocationCoordinate2D, _ ring: [CLLocationCoordinate2D]) -> Bool {
+    nonisolated static func inside(_ c: CLLocationCoordinate2D, _ ring: [CLLocationCoordinate2D]) -> Bool {
         var result = false
         var j = ring.count - 1
         for i in 0..<ring.count {
