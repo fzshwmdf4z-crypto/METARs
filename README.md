@@ -1,5 +1,7 @@
 # METARs (iOS)
 
+See [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) for every external data source, how and how often it is pulled, sizes, and what is cached on the phone.
+
 A simple SwiftUI app that shows current METARs from aviationweather.gov.
 You can add or remove stations, pull to refresh, and see a VFR/MVFR/IFR/LIFR badge.
 
