@@ -171,8 +171,8 @@ def cifp(eff):
     return out_appr, out_awy, oroca
 
 def prefroutes():
-    text = get("https://www.fly.faa.gov/rmt/data_file/prefroutes_db.csv").decode("latin-1")
-    rows = list(csv.DictReader(io.StringIO(text)))
+    text = get("https://www.fly.faa.gov/rmt/data_file/prefroutes_db.csv").decode("utf-8-sig", errors="replace")
+    rows = [{(k or "").strip().lstrip("\ufeff"): (v or "") for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
     out = [[r["Orig"].strip(), r["Route String"].strip(), r["Dest"].strip(), r["Type"].strip(), r["Area"].strip(),
             r["Altitude"].strip(), r["Aircraft"].strip(), r["Direction"].strip()] for r in rows]
     print("preferred routes:", len(out), flush=True)
