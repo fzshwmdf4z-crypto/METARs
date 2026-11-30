@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""AeroPulse app icon: the app's own map symbol for W57 (Round Lake, NY) — non-towered (magenta),
-runways 140° and 129° true (drawn rounded to 10°, as on the map) — on a dark sky background."""
+"""AeroPulse app icon: the app's own map symbol for KLKP (Lake Placid, NY) — non-towered (magenta),
+one runway, 126° true (drawn rounded to 10°, as on the map) — on a dark sky background."""
 import math, sys
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -8,7 +8,7 @@ S = 4096                       # supersample, downscaled to 1024
 unit = S * 0.80 / 27           # symbol is drawn in a 27-point box in the app
 cx = cy = S / 2
 MAGENTA = (237, 26, 217)
-HDGS = [140, 130]              # W57 runways rounded to 10° like AeroSymbol.airport
+HDGS = [130]                   # KLKP runway 14/32 (126° true) rounded to 10° like AeroSymbol.airport
 
 def rot(pts, ang, ox, oy):
     c, s = math.cos(ang), math.sin(ang)
@@ -35,7 +35,10 @@ def symbol_layer(color, grow=0.0):
     for k in range(4):
         ang = k * math.pi / 2 + math.pi / 4
         ox, oy = cx + 8.7 * unit * math.cos(ang), cy + 8.7 * unit * math.sin(ang)
-        d.polygon(rot([(-h, -h), (h, -h), (h, h), (-h, h)], ang, ox, oy), fill=255)
+        lug = Image.new("L", (int(4 * h), int(4 * h)), 0)
+        ImageDraw.Draw(lug).rounded_rectangle([h, h, 3 * h, 3 * h], radius=1.1 * unit, fill=255)
+        lug = lug.rotate(-math.degrees(ang), resample=Image.BICUBIC)
+        im.paste(255, (int(ox - 2 * h), int(oy - 2 * h)), mask=lug)
     return im
 
 # Soft shadow, then the magenta badge
@@ -43,15 +46,13 @@ shadow = symbol_layer(255, grow=0.6).filter(ImageFilter.GaussianBlur(S * 0.012))
 bg.paste((0, 0, 0), mask=shadow.point(lambda v: int(v * 0.8)))
 bg.paste(MAGENTA, mask=symbol_layer(255))
 
-# White runway bars (13 x 3 points, rounded ends), true headings, north up
-d = ImageDraw.Draw(bg)
+# White runway bar(s): one rounded rectangle (13 x 3 points, like the map), rotated to the true heading
 for hdg in HDGS:
-    a = math.radians(hdg)
-    w, L = 3.0 * unit / 2, 6.5 * unit
-    d.polygon(rot([(-w, -L), (w, -L), (w, L), (-w, L)], a, cx, cy), fill=(255, 255, 255))
-    for sgn in (-1, 1):
-        ex, ey = cx + sgn * L * math.sin(a), cy - sgn * L * math.cos(a)
-        d.ellipse([ex - w, ey - w, ex + w, ey + w], fill=(255, 255, 255))
+    w, L = 3.0 * unit, 13 * unit
+    layer = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(layer).rounded_rectangle([cx - w / 2, cy - L / 2, cx + w / 2, cy + L / 2], radius=0.8 * unit * 1.9, fill=255)
+    layer = layer.rotate(-hdg, center=(cx, cy), resample=Image.BICUBIC)
+    bg.paste((255, 255, 255), mask=layer)
 
 out = sys.argv[1] if len(sys.argv) > 1 else "Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 bg.resize((1024, 1024), Image.LANCZOS).save(out)
