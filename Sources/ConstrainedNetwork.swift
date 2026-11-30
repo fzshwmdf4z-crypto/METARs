@@ -68,7 +68,7 @@ enum DataSource: String, CaseIterable, Identifiable {
         case .gdl39: return "Bluetooth, no internet needed"
         case .tfrShapes: return "Uses shapes from the last Wi-Fi refresh (new TFRs appear in the list only)"
         case .nasr: return "Saved index and state files only"
-        case .aero: return "Saved 28-day data only (2.3 MB)"
+        case .aero: return "Saved 28-day data only (4.9 MB)"
         case .tpp: return "Saved index only"
         case .chartPDF: return "Offline airports only"
         case .kneeboard: return "Offline airports only"

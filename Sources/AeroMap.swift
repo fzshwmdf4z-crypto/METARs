@@ -1401,7 +1401,7 @@ struct AeroPanelSection: View {
         PanelSection(title: "Map data", summary: s.active(on: layer) ? s.summary : "Off on this chart", expanded: $expanded) {
             if aero.meta == nil {
                 if aero.loading { ProgressView().controlSize(.small) }
-                Button("Download navaids & airspace (2.3 MB)") { Task { await aero.download() } }.font(.subheadline)
+                Button("Download navaids & airspace (4.9 MB)") { Task { await aero.download() } }.font(.subheadline)
                 if let st = aero.status { Text(st).font(.caption2).foregroundStyle(.secondary) }
             }
             Group {
@@ -1457,7 +1457,7 @@ struct AeroDataSection: View {
                 Text("Not downloaded").foregroundStyle(.secondary)
             }
             if let s = aero.status { Text(s).font(.caption).foregroundStyle(.secondary) }
-            Button(aero.meta == nil ? "Download (2.3 MB)" : "Re-pull") { Task { await aero.download() } }
+            Button(aero.meta == nil ? "Download (4.9 MB)" : "Re-pull") { Task { await aero.download() } }
                 .disabled(aero.loading)
             if aero.meta != nil { Button("Delete", role: .destructive) { aero.delete() } }
             if !wpts.waypoints.isEmpty {
