@@ -525,8 +525,9 @@ final class AeroStore: ObservableObject {
     func artccID(forAgency agency: String?) -> String? {
         guard let a = agency?.uppercased(), a.contains("ARTCC") || a.contains("CENTER") || centerNames[a] != nil else { return nil }
         if centerNames[a] != nil { return a }
-        let name = a.replacingOccurrences(of: "FAA,", with: "").replacingOccurrences(of: "ARTCC", with: "")
+        var name = a.replacingOccurrences(of: "FAA,", with: "").replacingOccurrences(of: "ARTCC", with: "")
             .replacingOccurrences(of: "CENTER", with: "").trimmingCharacters(in: .whitespaces)
+        if name.hasPrefix("FAA ") { name = String(name.dropFirst(4)) }          // "FAA JACKSONVILLE ARTCC"
         return centerNames.first { $0.value.uppercased() == name }?.key
             ?? centerNames.first { $0.value.uppercased().hasPrefix(name) || name.hasPrefix($0.value.uppercased()) }?.key
     }
