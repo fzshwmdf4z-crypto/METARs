@@ -108,6 +108,40 @@ def artcc(tag):
         out.append({"id": loc, "name": names.get(loc, r.get("LOCATION_NAME", loc)), "alt": alt, "type": typ, "pts": flat})
     return out
 
+TOL = float(os.environ.get("AIRSPACE_TOL_DEG", "0.00005"))   # ~5 m: the FAA densifies arcs to thousands of points
+stats = [0, 0]
+
+def simplify(points, tol):
+    """Douglas-Peucker on (lon, lat) with longitude scaled by cos(lat); keeps the ring closed."""
+    n = len(points)
+    if n < 5: return list(points)
+    import math
+    k = math.cos(math.radians(points[0][1]))
+    xs = [p[0] * k for p in points]; ys = [p[1] for p in points]
+    keep = bytearray(n); keep[0] = keep[-1] = 1
+    stack = [(0, n - 1)]
+    while stack:
+        a, b = stack.pop()
+        ax, ay, bx, by = xs[a], ys[a], xs[b], ys[b]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        best, idx = -1.0, -1
+        for i in range(a + 1, b):
+            px, py = xs[i] - ax, ys[i] - ay
+            if l2 > 0:
+                t = max(0.0, min(1.0, (px * dx + py * dy) / l2))
+                ex, ey = px - t * dx, py - t * dy
+            else:
+                ex, ey = px, py
+            d = ex * ex + ey * ey
+            if d > best: best, idx = d, i
+        if idx >= 0 and best > tol * tol:
+            keep[idx] = 1
+            stack.append((a, idx)); stack.append((idx, b))
+    # A closed ring starts and ends at the same point; split once so DP works on both halves.
+    out = [points[i] for i in range(n) if keep[i]]
+    return out if len(out) >= 4 else list(points)
+
 def airspace_nasr(eff):
     """Official NASR shapefile: https://nfdc.faa.gov/webContent/28DaySub/<YYYY-MM-DD>/class_airspace_shape_files.zip"""
     import shapefile   # pyshp
@@ -132,15 +166,18 @@ def airspace_nasr(eff):
         pts, parts = sr.shape.points, list(sr.shape.parts) + [len(sr.shape.points)]
         rings = []
         for a, b in zip(parts[:-1], parts[1:]):
+            ring = simplify(pts[a:b], TOL)
             flat = []
-            for lon, lat in pts[a:b]: flat += [round(lat, 5), round(lon, 5)]
+            for lon, lat in ring: flat += [round(lat, 5), round(lon, 5)]
             if len(flat) >= 6: rings.append(flat)
+            stats[0] += b - a; stats[1] += len(ring)
         if not rings: continue
         out.append({"c": cls, "t": lt, "n": g("NAME") or "", "id": g("IDENT") or "",
                     "lo": g("LOWER_VAL"), "loc": g("LOWER_CODE"), "lod": g("LOWER_DESC"),
                     "hi": g("UPPER_VAL"), "hic": g("UPPER_CODE"), "hid": g("UPPER_DESC"),
                     "hrs": g("WKHR_RMK"), "rings": rings})
     print("NASR airspace kinds", kinds.most_common(), flush=True)
+    print(f"points: {stats[0]} in the shapefile, {stats[1]} after simplifying to {TOL} deg", flush=True)
     return out
 
 def airspace():
