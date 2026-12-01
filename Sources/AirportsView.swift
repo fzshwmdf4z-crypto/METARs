@@ -68,6 +68,7 @@ struct AirportsView: View {
             .textInputAutocapitalization(.characters)
             .navigationTitle("Airports")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { AboutButton() }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         Task {

@@ -21,13 +21,15 @@ struct RootView: View {
             NavigationStack { MapScreen().toolbar(.hidden, for: .navigationBar) }
                 .tabItem { Label("Map", systemImage: "globe.americas") }
                 .tag(AppState.Tab.map)
+            TerrainProfileView()
+                .tabItem { Label("Terrain", systemImage: "mountain.2") }
+                .tag(AppState.Tab.terrain)
             AirportsView()
                 .tabItem { Label("Airports", systemImage: "doc.text.magnifyingglass") }
                 .tag(AppState.Tab.airports)
-            AboutView()
-                .tabItem { Label("About", systemImage: "info.circle") }
-                .tag(AppState.Tab.about)
         }
+        .sheet(isPresented: $app.showAbout) { AboutView() }
+        .onChange(of: app.tab) { t in if t == .about { app.tab = .metars; app.showAbout = true } }
         .task {
             _ = NetworkModeStore.shared   // start watching the network path
             _ = ChartDownloadStore.shared // scan saved chart tiles

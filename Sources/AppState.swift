@@ -12,7 +12,9 @@ struct MapPlate: Identifiable {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    enum Tab: Hashable { case metars, charts, map, airports, about }
+    enum Tab: Hashable { case metars, charts, map, terrain, airports, about }
+    /// About is a sheet now (five tabs max on iPhone), opened from the gear buttons.
+    @Published var showAbout = false
 
     @Published var tab: Tab = .metars
     @Published var focus: NASRIndexEntry?

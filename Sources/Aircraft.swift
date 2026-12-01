@@ -23,6 +23,12 @@ struct AircraftProfile: Codable, Equatable, Identifiable {
     var usableFuel = 48.0
     var taxiFuel = 1.0
     var reserveMinutes = 45.0
+    /// Engine-out glide (PA-28-161 POH: best glide 73 KIAS; ~1.5 NM per 1,000 ft ≈ 9:1).
+    var bestGlideKIAS = 73.0
+    var glideRatio = 9.0
+    /// Shortest runway you'd accept for "nearest airport".
+    var minRunwayFt = 2000.0
+    var needsHardSurface = false
 
     init() {}
 
@@ -39,6 +45,8 @@ struct AircraftProfile: Codable, Equatable, Identifiable {
         climbGPH = v(.climbGPH, d.climbGPH); descentTAS = v(.descentTAS, d.descentTAS); descentFPM = v(.descentFPM, d.descentFPM)
         descentGPH = v(.descentGPH, d.descentGPH); ceiling = v(.ceiling, d.ceiling); usableFuel = v(.usableFuel, d.usableFuel)
         taxiFuel = v(.taxiFuel, d.taxiFuel); reserveMinutes = v(.reserveMinutes, d.reserveMinutes)
+        bestGlideKIAS = v(.bestGlideKIAS, d.bestGlideKIAS); glideRatio = v(.glideRatio, d.glideRatio)
+        minRunwayFt = v(.minRunwayFt, d.minRunwayFt); needsHardSurface = v(.needsHardSurface, d.needsHardSurface)
     }
 
     func cruiseTAS(at alt: Double) -> Double { cruiseTASSeaLevel + tasGainPer1000 * alt / 1000 }
@@ -182,6 +190,14 @@ struct AircraftEditor: View {
                     num("Reserve", $store.aircraft[i].reserveMinutes, "min")
                 } header: { Text("Limits & fuel") } footer: {
                     Text("Defaults are typical PA-28-161 numbers; replace them with your POH and your own logs.")
+                }
+                Section {
+                    num("Best glide", $store.aircraft[i].bestGlideKIAS, "KIAS")
+                    num("Glide ratio", $store.aircraft[i].glideRatio, ": 1")
+                    num("Shortest runway", $store.aircraft[i].minRunwayFt, "ft")
+                    Toggle("Paved runway only", isOn: $store.aircraft[i].needsHardSurface)
+                } header: { Text("Engine out / nearest airport") } footer: {
+                    Text("Used for the glide ring and the nearest-airport button on the map. Glide ratio 9:1 ≈ 1.5 NM per 1,000 ft.")
                 }
                 Section {
                     Button("Reset performance to PA-28-161 defaults") {

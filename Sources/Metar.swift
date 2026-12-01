@@ -39,6 +39,9 @@ struct Metar: Decodable, Identifiable {
     let altim: Flex?
     let fltCat: String?
     let clouds: [Cloud]?
+    /// Station elevation (m) and present weather ("-RA BR", "TSRA", "FZDZ").
+    let elev: Flex?
+    let wxString: String?
 
     var id: String { icaoId }
 

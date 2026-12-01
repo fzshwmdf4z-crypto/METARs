@@ -324,6 +324,8 @@ struct AviationMapView: UIViewRepresentable {
     var aeroVersion: Int = 0
     var onAero: (AeroTarget) -> Void = { _ in }
     var onAirspace: ([AirspaceItem]) -> Void = { _ in }
+    var glideRing: [CLLocationCoordinate2D]? = nil
+    var glideVersion: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -530,6 +532,17 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         // Airports and route
+        // Route color follows the base map: off-white on imagery, magenta on charts. A change redraws the route.
+        let onChart = ![ChartLayer.satellite, .street].contains(layer)
+        if RouteLine.onChart != onChart { RouteLine.onChart = onChart; c.annotationIDs = [] }
+        // Glide ring
+        if c.glideVersion != glideVersion {
+            c.glideVersion = glideVersion
+            map.removeOverlays(map.overlays.filter { $0 is GlidePolygon })
+            if let ring = glideRing, ring.count > 2 {
+                map.addOverlay(GlidePolygon(coordinates: ring, count: ring.count), level: .aboveLabels)
+            }
+        }
         let ids = ([focus].compactMap { $0 } + route).map { "\($0.site)|\($0.id)|\($0.lat ?? 0)|\($0.lon ?? 0)" }
         var aeroChanged = c.aeroVersion != aeroVersion || c.aeroLayer != layer
         if c.annotationIDs != ids {
@@ -598,6 +611,7 @@ struct AviationMapView: UIViewRepresentable {
 
         var ownAnn: OwnshipAnnotation?
         var routeLine: MKPolyline?
+        var glideVersion = -1
         let aero = AeroLayerManager()
         var aeroVersion = -1
         var aeroLayer: ChartLayer?
@@ -1007,6 +1021,8 @@ struct MapScreen: View {
     @ObservedObject private var userWpts = UserWaypointStore.shared
     @AppStorage("panelAeroOpen") private var aeroOpen = false
     @State private var radial: AeroTarget?
+    @ObservedObject private var glide = GlideRingStore.shared
+    @State private var showNearest = false
     @State private var aeroSheet: AeroSheet?
     @State private var namingWaypoint: AeroTarget?
     @State private var waypointName = ""
@@ -1078,8 +1094,46 @@ struct MapScreen: View {
                             onRegion: { r in region = r; scheduleWx() },
                             aeroVersion: aeroKey,
                             onAero: { radial = $0 },
-                            onAirspace: { aeroSheet = .items($0) })
+                            onAirspace: { aeroSheet = .items($0) },
+                            glideRing: glide.enabled ? glide.ring : nil,
+                            glideVersion: glide.enabled ? glide.version : -2)
                 .ignoresSafeArea(edges: .top)
+
+            // Top-left: nearest suitable airport and the glide ring (opposite the ☰ menu).
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button { showNearest = true } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: "airplane.arrival").font(.system(size: 16, weight: .bold))
+                            Text("NRST").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    Button {
+                        glide.enabled.toggle()
+                        if glide.enabled { tracker.start(); glide.update(tracker.location, force: true) }
+                    } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: "circle.dashed").font(.system(size: 18, weight: .bold))
+                            Text("GLIDE").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .foregroundStyle(glide.enabled ? Color.white : Color.primary)
+                        .background(glide.enabled ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.ultraThinMaterial),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                if glide.enabled, let info = glide.info {
+                    Text(info).font(.caption2).padding(6)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .frame(maxWidth: 230, alignment: .leading)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 8)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             GeometryReader { geo in
                 panel(maxHeight: geo.size.height - 16)
@@ -1224,7 +1278,14 @@ struct MapScreen: View {
                 try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
             }
         }
-        .onAppear { if showUser { tracker.start() } }
+        .onAppear { if showUser || glide.enabled { tracker.start() } }
+        .onReceive(tracker.$location) { glide.update($0) }
+        .sheet(isPresented: $showNearest) {
+            NavigationStack {
+                NearestAirportsView(from: tracker.location?.coordinate ?? region?.center ?? CLLocationCoordinate2D(latitude: 43.05, longitude: -73.86),
+                                    usingGPS: tracker.location != nil)
+            }
+        }
         .onDisappear { if showUser { tracker.stop() } }
     }
 

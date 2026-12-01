@@ -121,6 +121,13 @@ def main():
                 hdgs.append(((r.get("len") or 0), int(hdg) % 180))
         hdgs.sort(reverse=True)
         row.append([h for _, h in hdgs[:4]] or None)
+        # 12th/13th: longest runway and longest hard-surfaced runway (ft), for "nearest suitable airport".
+        hard = ("ASPH", "CONC", "BIT", "PEM", "TRTD")
+        lens = [(r.get("len") or 0) for r in runways if not (r.get("id") or "").upper().startswith("H")]
+        hlens = [(r.get("len") or 0) for r in runways
+                 if any(h in (r.get("surf") or "").upper() for h in hard) and not (r.get("id") or "").upper().startswith("H")]
+        row.append(max(lens) if lens else 0)
+        row.append(max(hlens) if hlens else 0)
 
         a = atc_base.get(aid, {})
         detail = clean({
@@ -200,7 +207,7 @@ def main():
     print("D-ATIS airports:", len(datis))
     for st, d in states.items():
         sizes[st] = write(f"out/state-{st}.zlib", d)
-    json.dump({"effective": eff.isoformat(), "count": len(index), "states": sorted(states), "indexVersion": 3},
+    json.dump({"effective": eff.isoformat(), "count": len(index), "states": sorted(states), "indexVersion": 4},
               open("out/meta.json", "w"))
     biggest = sorted(sizes.items(), key=lambda kv: -kv[1][0])[:5]
     print("airports:", len(index), "biggest (raw, deflated):", biggest)

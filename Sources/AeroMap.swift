@@ -53,8 +53,9 @@ enum AeroColor {
     static let magenta = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)
     static let towered = UIColor(red: 0.35, green: 0.75, blue: 1.00, alpha: 1)
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
-    static let route = UIColor(red: 0.95, green: 0.94, blue: 0.88, alpha: 1)      // off-white
-    static let routeEdge = UIColor(white: 0.15, alpha: 1)
+    /// Off-white over satellite/street imagery; magenta over VFR/TAC/Topo/IFR charts (high contrast on both).
+    static var route: UIColor { RouteLine.onChart ? UIColor(red: 1.0, green: 0.0, blue: 0.85, alpha: 1) : UIColor(red: 0.95, green: 0.94, blue: 0.88, alpha: 1) }
+    static var routeEdge: UIColor { RouteLine.onChart ? .black : UIColor(white: 0.15, alpha: 1) }
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
     static let classB = UIColor(red: 0.45, green: 0.78, blue: 1.00, alpha: 1)    // light blue, solid
     static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
@@ -278,7 +279,7 @@ enum AeroSymbol {
         case "GPS", "PT": base = nil
         default: base = airport(e)
         }
-        let key = "rte-\(e.site)-\(e.id)-\(e.isTowered)-\((e.runwayHeadings ?? []).map(String.init).joined(separator: ","))"
+        let key = "rte\(RouteLine.onChart)-\(e.site)-\(e.id)-\(e.isTowered)-\((e.runwayHeadings ?? []).map(String.init).joined(separator: ","))"
         return image(key, size: 38) { _, r in
             let c = CGPoint(x: r.midX, y: r.midY)
             if let base {
@@ -493,9 +494,18 @@ extension AeroColor {
 
     static func renderer(for overlay: MKOverlay) -> MKOverlayRenderer? {
         if RouteLine.isRoute(overlay), let r = overlay as? MKPolyline {
-            let v = MKPolylineRenderer(polyline: r)
+            let v = CasedPolylineRenderer(polyline: r)
             v.strokeColor = AeroColor.route
+            v.casingColor = AeroColor.routeEdge
+            v.casingExtra = RouteLine.onChart ? 3 : 2
             v.lineWidth = 4
+            return v
+        }
+        if let g = overlay as? GlidePolygon {
+            let v = MKPolygonRenderer(polygon: g)
+            v.strokeColor = UIColor.systemOrange
+            v.fillColor = UIColor.systemOrange.withAlphaComponent(0.08)
+            v.lineWidth = 3
             return v
         }
         if let b = overlay as? RubberBandLine {

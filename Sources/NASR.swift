@@ -11,6 +11,9 @@ struct NASRIndexEntry: Codable, Identifiable, Hashable {
     /// True headings (0–179) of up to 4 runways, longest first, for the map symbol.
     var runwayHeadings: [Int]? = nil
     var runwayHeading: Int? { runwayHeadings?.first }
+    /// Longest runway and longest hard-surfaced runway, feet (index v4; 0 if unknown).
+    var longestRunway = 0
+    var longestHardRunway = 0
 
     init(from decoder: Decoder) throws {
         var c = try decoder.unkeyedContainer()
@@ -28,6 +31,8 @@ struct NASRIndexEntry: Codable, Identifiable, Hashable {
             if let list = try? c.decodeIfPresent([Int].self) { runwayHeadings = list }
             else if let one = try? c.decodeIfPresent(Int.self) { runwayHeadings = [one] }   // index v2
         }
+        if !c.isAtEnd { longestRunway = (try? c.decode(Int.self)) ?? 0 }
+        if !c.isAtEnd { longestHardRunway = (try? c.decode(Int.self)) ?? 0 }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -35,6 +40,8 @@ struct NASRIndexEntry: Codable, Identifiable, Hashable {
         try c.encode(id); try c.encode(icao); try c.encode(name); try c.encode(city); try c.encode(state)
         try c.encode(lat); try c.encode(lon); try c.encode(site); try c.encode(use); try c.encode(tower)
         try c.encode(runwayHeadings)
+        try c.encode(longestRunway)
+        try c.encode(longestHardRunway)
     }
 }
 

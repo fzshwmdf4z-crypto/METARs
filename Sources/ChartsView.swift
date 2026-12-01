@@ -55,6 +55,7 @@ struct ChartsView: View {
                 }
             }
             .navigationTitle("Charts")
+            .toolbar { ToolbarItem(placement: .topBarLeading) { AboutButton() } }
         }
     }
 

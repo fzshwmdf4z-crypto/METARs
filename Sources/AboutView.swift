@@ -128,6 +128,8 @@ struct AboutView: View {
             }
             .id(refreshTick)
             .navigationTitle("About")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { AppState.shared.showAbout = false } } }
+            
             .confirmationDialog("Delete all cached and offline data?", isPresented: $confirmClearAll, titleVisibility: .visible) {
                 Button("Delete everything", role: .destructive) {
                     nasr.clearCache()

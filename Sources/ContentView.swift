@@ -87,6 +87,7 @@ struct ContentView: View {
             }
             .navigationTitle("Route")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { AboutButton() }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { Task { await load() } } label: {
                         Image(systemName: "arrow.clockwise")
