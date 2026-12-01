@@ -146,7 +146,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
-        manager.headingFilter = 2
+        manager.headingFilter = 1          // 1° steps (the HSI shows whole degrees)
         manager.headingOrientation = .portrait
     }
 
