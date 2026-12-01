@@ -901,25 +901,49 @@ struct ProfileChart: View {
     private func render(_ ctx: inout GraphicsContext, _ size: CGSize) {
             let lo = window.lowerBound, span = max(window.upperBound - window.lowerBound, 0.1)
             let yMax: Double = topOfChart()
-            let left: CGFloat = 44, bottom: CGFloat = 22, top: CGFloat = 8, right: CGFloat = 8
+            let left: CGFloat = 46, bottom: CGFloat = 36, top: CGFloat = 16, right: CGFloat = 10
             let w = size.width - left - right, h = size.height - top - bottom
             func x(_ d: Double) -> CGFloat { left + CGFloat((d - lo) / span) * w }
-            ctx.clip(to: Path(CGRect(x: left, y: 0, width: w, height: size.height)))
             func y(_ a: Double) -> CGFloat { top + h - CGFloat(max(a, 0) / yMax) * h }
 
-            // Grid
-            let stepFt: Double = yMax > 12000 ? 2000 : 1000
+            // Height scale (ft MSL) on the left, with grid lines.
+            let stepFt: Double = yMax > 24000 ? 5000 : yMax > 12000 ? 2000 : 1000
             for a in stride(from: 0.0, through: yMax, by: stepFt) {
                 var p = Path(); p.move(to: CGPoint(x: left, y: y(a))); p.addLine(to: CGPoint(x: left + w, y: y(a)))
                 ctx.stroke(p, with: .color(.white.opacity(0.08)), lineWidth: 1)
-                ctx.draw(Text("\(Int(a / 1000))k").font(.system(size: 9)).foregroundColor(.gray), at: CGPoint(x: left - 16, y: y(a)))
+                var tick = Path(); tick.move(to: CGPoint(x: left - 4, y: y(a))); tick.addLine(to: CGPoint(x: left, y: y(a)))
+                ctx.stroke(tick, with: .color(.gray), lineWidth: 1)
+                ctx.draw(Text(Int(a).formatted()).font(.system(size: 9).monospacedDigit()).foregroundColor(.gray),
+                         at: CGPoint(x: left - 6, y: y(a)), anchor: .trailing)
             }
-            // Waypoints
+            ctx.draw(Text("ft MSL").font(.system(size: 8, weight: .bold)).foregroundColor(.gray), at: CGPoint(x: 4, y: 6), anchor: .leading)
+            var yAxis = Path(); yAxis.move(to: CGPoint(x: left, y: top)); yAxis.addLine(to: CGPoint(x: left, y: top + h))
+            ctx.stroke(yAxis, with: .color(.gray.opacity(0.6)), lineWidth: 1)
+
+            // Distance scale (NM along the route) on the bottom: a "nice" step for the visible stretch.
+            let steps: [Double] = [0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200]
+            let stepNM = steps.first { span / $0 <= 7 } ?? 500
+            var xAxis = Path(); xAxis.move(to: CGPoint(x: left, y: top + h)); xAxis.addLine(to: CGPoint(x: left + w, y: top + h))
+            ctx.stroke(xAxis, with: .color(.gray.opacity(0.6)), lineWidth: 1)
+            var d0 = (lo / stepNM).rounded(.up) * stepNM
+            while d0 <= lo + span + 0.0001 {
+                var tick = Path(); tick.move(to: CGPoint(x: x(d0), y: top + h)); tick.addLine(to: CGPoint(x: x(d0), y: top + h + 4))
+                ctx.stroke(tick, with: .color(.gray), lineWidth: 1)
+                let label = stepNM < 1 ? String(format: "%.1f", d0) : String(Int(d0.rounded()))
+                ctx.draw(Text(label).font(.system(size: 9).monospacedDigit()).foregroundColor(.gray), at: CGPoint(x: x(d0), y: top + h + 11))
+                d0 += stepNM
+            }
+            ctx.draw(Text("NM").font(.system(size: 8, weight: .bold)).foregroundColor(.gray), at: CGPoint(x: left + w, y: top + h + 22), anchor: .trailing)
+
+            // Everything below stays inside the plot horizontally (pinch-zoomed content is cut at the axes).
+            ctx.clip(to: Path(CGRect(x: left, y: 0, width: w, height: size.height)))
+
+            // Waypoints: dotted line and name under the distance scale.
             for wp in store.waypoints {
                 var p = Path(); p.move(to: CGPoint(x: x(wp.distance), y: top)); p.addLine(to: CGPoint(x: x(wp.distance), y: top + h))
                 ctx.stroke(p, with: .color(.white.opacity(0.25)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 ctx.draw(Text(wp.name).font(.system(size: 9, weight: .bold)).foregroundColor(.white),
-                         at: CGPoint(x: min(max(x(wp.distance), left + 14), left + w - 14), y: top + h + 11))
+                         at: CGPoint(x: min(max(x(wp.distance), left + 14), left + w - 24), y: top + h + 25))
             }
             // Terrain: corridor (light) then track (dark)
             func area(_ vals: [Double?], _ color: Color) {
@@ -1013,7 +1037,7 @@ struct ProfileChart: View {
                 ctx.draw(Text("\(Int(pl.1).formatted()) ft").font(.system(size: 9, weight: .heavy)).foregroundColor(.cyan),
                          at: CGPoint(x: pt.x, y: pt.y - 16))
             }
-            ctx.draw(Text(String(format: "%.0f–%.0f NM", lo, lo + span)).font(.system(size: 9)).foregroundColor(.gray), at: CGPoint(x: left + w - 30, y: top + 6))
+
     }
 }
 
