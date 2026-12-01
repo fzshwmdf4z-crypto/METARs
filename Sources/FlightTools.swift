@@ -278,7 +278,8 @@ final class TerrainProfileStore: ObservableObject {
     @Published private(set) var total = 0.0
     @Published private(set) var loading = false
     @Published private(set) var note: String?
-    @Published var depElev = 0.0, destElev = 0.0
+    @Published var depElev = 0.0
+    @Published var destElev = 0.0
     private var key = ""
 
     func load(_ route: [NASRIndexEntry], force: Bool = false) async {
@@ -298,9 +299,14 @@ final class TerrainProfileStore: ObservableObject {
 
         // Terrain: every 0.5 NM along the route (finer on short routes), track cell and ±4 NM corridor.
         let step = max(0.25, min(0.5, total / 400))
-        let samples: [(Double, RouteGeometry.Leg, Double)] = legs.flatMap { l -> [(Double, RouteGeometry.Leg, Double)] in
+        var samples: [(Double, RouteGeometry.Leg, Double)] = []
+        for l in legs {
             let n = max(1, Int(l.length / step))
-            return (0...n).map { i in (l.start + l.length * Double(i) / Double(n), l, Double(i) / Double(n)) }
+            for i in 0...n {
+                let t: Double = Double(i) / Double(n)
+                let d: Double = l.start + l.length * t
+                samples.append((d, l, t))
+            }
         }
         let local = await Task.detached(priority: .userInitiated) { () -> ([Double], [Double?], [Double?]) in
             var d: [Double] = [], tr: [Double?] = [], co: [Double?] = []
@@ -534,12 +540,22 @@ struct ProfileChart: View {
     let cruise: Double
 
     var body: some View {
-        Canvas { ctx, size in
-            let total = max(store.total, 1)
-            let topData = max(cruise, store.corridor.compactMap { $0 }.max() ?? 0,
-                              store.obstacles.map(\.amsl).max() ?? 0,
-                              store.clouds.flatMap { $0.layers.map(\.baseMSL) }.filter { $0 < cruise + 6000 }.max() ?? 0)
-            let yMax = ((topData + 1500) / 1000).rounded(.up) * 1000
+        Canvas { ctx, size in render(&ctx, size) }
+            .foregroundStyle(.white)
+    }
+
+    private func topOfChart() -> Double {
+        let terrainTop: Double = store.corridor.compactMap { $0 }.max() ?? 0
+        let obstacleTop: Double = store.obstacles.map(\.amsl).max() ?? 0
+        let bases: [Double] = store.clouds.flatMap { c in c.layers.map(\.baseMSL) }
+        let cloudTop: Double = bases.filter { $0 < cruise + 6000 }.max() ?? 0
+        let top: Double = max(max(cruise, terrainTop), max(obstacleTop, cloudTop))
+        return ((top + 1500) / 1000).rounded(.up) * 1000
+    }
+
+    private func render(_ ctx: inout GraphicsContext, _ size: CGSize) {
+            let total: Double = max(store.total, 1)
+            let yMax: Double = topOfChart()
             let left: CGFloat = 44, bottom: CGFloat = 22, top: CGFloat = 8, right: CGFloat = 8
             let w = size.width - left - right, h = size.height - top - bottom
             func x(_ d: Double) -> CGFloat { left + CGFloat(d / total) * w }
@@ -615,8 +631,6 @@ struct ProfileChart: View {
                          at: CGPoint(x: x(store.total / 2), y: y(cruise) - 9))
             }
             ctx.draw(Text(String(format: "%.0f NM", store.total)).font(.system(size: 9)).foregroundColor(.gray), at: CGPoint(x: left + w - 18, y: top + 6))
-        }
-        .foregroundStyle(.white)
     }
 }
 
