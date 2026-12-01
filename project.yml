@@ -24,6 +24,7 @@ targets:
         UISupportedExternalAccessoryProtocols: [com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d]
         BuildTimestamp: "$(BUILD_TIMESTAMP)"
         BuildCommit: "$(BUILD_COMMIT)"
+        NSMotionUsageDescription: "Uses the phone's motion sensors and barometer for the attitude indicator and altimeter."
         NSLocationWhenInUseUsageDescription: "Shows your position on georeferenced airport diagrams, approach charts and the weather map."
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
     settings:

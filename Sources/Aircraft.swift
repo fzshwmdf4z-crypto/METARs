@@ -29,6 +29,12 @@ struct AircraftProfile: Codable, Equatable, Identifiable {
     /// Shortest runway you'd accept for "nearest airport".
     var minRunwayFt = 2000.0
     var needsHardSurface = false
+    /// Airspeed tape arcs (KIAS): white Vso–Vfe, green Vs1–Vno, yellow Vno–Vne, red line Vne.
+    var vso = 44.0
+    var vs1 = 50.0
+    var vfe = 103.0
+    var vno = 126.0
+    var vne = 160.0
 
     init() {}
 
@@ -47,6 +53,7 @@ struct AircraftProfile: Codable, Equatable, Identifiable {
         taxiFuel = v(.taxiFuel, d.taxiFuel); reserveMinutes = v(.reserveMinutes, d.reserveMinutes)
         bestGlideKIAS = v(.bestGlideKIAS, d.bestGlideKIAS); glideRatio = v(.glideRatio, d.glideRatio)
         minRunwayFt = v(.minRunwayFt, d.minRunwayFt); needsHardSurface = v(.needsHardSurface, d.needsHardSurface)
+        vso = v(.vso, d.vso); vs1 = v(.vs1, d.vs1); vfe = v(.vfe, d.vfe); vno = v(.vno, d.vno); vne = v(.vne, d.vne)
     }
 
     func cruiseTAS(at alt: Double) -> Double { cruiseTASSeaLevel + tasGainPer1000 * alt / 1000 }
@@ -198,6 +205,15 @@ struct AircraftEditor: View {
                     Toggle("Paved runway only", isOn: $store.aircraft[i].needsHardSurface)
                 } header: { Text("Engine out / nearest airport") } footer: {
                     Text("Used for the glide ring and the nearest-airport button on the map. Glide ratio 9:1 ≈ 1.5 NM per 1,000 ft.")
+                }
+                Section {
+                    num("Vso (stall, landing config)", $store.aircraft[i].vso, "KIAS")
+                    num("Vs1 (stall, clean)", $store.aircraft[i].vs1, "KIAS")
+                    num("Vfe (max flaps extended)", $store.aircraft[i].vfe, "KIAS")
+                    num("Vno (max structural cruise)", $store.aircraft[i].vno, "KIAS")
+                    num("Vne (never exceed)", $store.aircraft[i].vne, "KIAS")
+                } header: { Text("V-speeds (airspeed tape)") } footer: {
+                    Text("White arc Vso–Vfe, green Vs1–Vno, yellow Vno–Vne, red line at Vne. Defaults are PA-28-161 Warrior II values; check your POH.")
                 }
                 Section {
                     Button("Reset performance to PA-28-161 defaults") {

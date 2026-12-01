@@ -1034,6 +1034,7 @@ struct MapScreen: View {
     @State private var userToken = 0
     @State private var selected: NASRIndexEntry?
     @AppStorage("mapShowHSI") private var showHSI = false
+    @AppStorage("mapShowAI") private var showAI = false
     @State private var showWeb = false
     @State private var plateLoading = false
 
@@ -1114,6 +1115,16 @@ struct MapScreen: View {
                         .frame(width: 46, height: 46)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
                     }
+                    Button { withAnimation { showAI.toggle() } } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: "gyroscope").font(.system(size: 17, weight: .bold))
+                            Text("AI").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .foregroundStyle(showAI ? Color.white : Color.primary)
+                        .background(showAI ? AnyShapeStyle(Color.blue) : AnyShapeStyle(.ultraThinMaterial),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                    }
                     Button { withAnimation { showHSI.toggle() } } label: {
                         VStack(spacing: 0) {
                             Image(systemName: "safari").font(.system(size: 17, weight: .bold))
@@ -1191,7 +1202,15 @@ struct MapScreen: View {
                 .transition(.opacity)
             }
         }
-        .frame(maxHeight: .infinity)
+        // AI and HSI together take the whole screen (AI on top); either one alone shares it with the map.
+        .frame(maxHeight: showAI && showHSI ? 0 : .infinity)
+        .opacity(showAI && showHSI ? 0 : 1)
+        .allowsHitTesting(!(showAI && showHSI))
+            if showAI {
+                AttitudeIndicatorView(showPanelToggles: showHSI)
+                    .frame(maxHeight: .infinity)
+                    .transition(.move(edge: .bottom))
+            }
             if showHSI {
                 HSIView()
                     .frame(maxHeight: .infinity)
