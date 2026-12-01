@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var loading = false
     @State private var search = ""
     @State private var lastUpdated: Date?
+    @State private var singleAirport: NASRIndexEntry?
 
     private var stations: [String] {
         stationsRaw.split(separator: ",").map(String.init).filter { !$0.isEmpty }
@@ -65,6 +66,8 @@ struct ContentView: View {
                         .onDelete { favorites.routes.remove(atOffsets: $0) }
                     }
                 }
+
+                RouteMetarsSection(route: app.route, single: app.route.count >= 2 ? nil : (app.route.first.flatMap { $0.isAirport ? $0 : nil } ?? singleAirport))
 
                 if let errorMessage {
                     Section { Text(errorMessage).foregroundStyle(.red) }
@@ -182,6 +185,7 @@ struct ContentView: View {
 
         if let first = entries.first(where: \.isAirport) { app.setFocus(first) }
         app.route = entries.count >= 2 && entries.count == tokens.count ? entries : []
+        singleAirport = tokens.count == 1 ? (entries.first(where: \.isAirport) ?? nasr.resolve(tokens[0])) : nil
         errorMessage = nil
         Task { await load() }
     }
