@@ -1128,19 +1128,19 @@ struct MapScreen: View {
                 }
                 if glide.enabled {
                     HStack(spacing: 6) {
-                        Button { glide.useGPSAltitude.toggle() } label: {
-                            Text(glide.useGPSAltitude ? "GPS ALT" : "SET ALT").font(.system(size: 10, weight: .heavy))
+                        Button { terrainUseGPS.toggle() } label: {
+                            Text(terrainUseGPS ? "GPS ALT" : "SET ALT").font(.system(size: 10, weight: .heavy))
                                 .frame(width: 52, height: 30)
-                                .background(glide.useGPSAltitude ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.orange.opacity(0.85)),
+                                .background(terrainUseGPS ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.orange.opacity(0.85)),
                                             in: RoundedRectangle(cornerRadius: 7))
                         }
-                        if !glide.useGPSAltitude {
-                            Button { glide.manualAltitudeFt = max(500, glide.manualAltitudeFt - 500) } label: {
+                        if !terrainUseGPS {
+                            Button { terrainRefAlt = max(500, terrainRefAlt - 500) } label: {
                                 Image(systemName: "minus").frame(width: 30, height: 30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
                             }
-                            Text("\(Int(glide.manualAltitudeFt).formatted()) ft").font(.caption.monospacedDigit().bold())
+                            Text("\(Int(terrainRefAlt).formatted()) ft").font(.caption.monospacedDigit().bold())
                                 .frame(minWidth: 62).padding(.vertical, 6).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
-                            Button { glide.manualAltitudeFt = min(25_000, glide.manualAltitudeFt + 500) } label: {
+                            Button { terrainRefAlt = min(17_500, terrainRefAlt + 500) } label: {
                                 Image(systemName: "plus").frame(width: 30, height: 30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
                             }
                         }
@@ -1302,6 +1302,9 @@ struct MapScreen: View {
         }
         .onAppear { if showUser || glide.enabled { tracker.start() } }
         .onReceive(tracker.$location) { glide.update($0) }
+        // Same altitude setting as Terrain → "Use GPS altitude" / reference altitude.
+        .onChange(of: terrainUseGPS) { _ in glide.settingsChanged() }
+        .onChange(of: terrainRefAlt) { _ in glide.settingsChanged() }
         .sheet(isPresented: $showNearest) {
             NavigationStack {
                 NearestAirportsView(from: tracker.location?.coordinate ?? region?.center ?? CLLocationCoordinate2D(latitude: 43.05, longitude: -73.86),

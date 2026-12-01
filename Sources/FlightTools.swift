@@ -154,13 +154,17 @@ final class GlideRingStore: ObservableObject {
         didSet { UserDefaults.standard.set(enabled, forKey: "glideRing"); if !enabled { ring = nil; info = nil } }
     }
     @Published private(set) var ring: [CLLocationCoordinate2D]?
-    /// Off = use a "pretend" altitude, set with −/+ in 500 ft steps (position stays GPS, or the map center).
-    @Published var useGPSAltitude = UserDefaults.standard.object(forKey: "glideUseGPSAlt") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(useGPSAltitude, forKey: "glideUseGPSAlt"); recompute() }
+    /// One altitude setting for the whole map: the Terrain section's "Use GPS altitude" and its
+    /// reference altitude (−/+ 500 ft). Off = a "pretend" altitude; position stays GPS, or the map center.
+    var useGPSAltitude: Bool {
+        get { UserDefaults.standard.bool(forKey: "terrainUseGPS") }
+        set { UserDefaults.standard.set(newValue, forKey: "terrainUseGPS"); objectWillChange.send(); recompute() }
     }
-    @Published var manualAltitudeFt = UserDefaults.standard.object(forKey: "glideManualAlt") as? Double ?? 3500 {
-        didSet { UserDefaults.standard.set(manualAltitudeFt, forKey: "glideManualAlt"); recompute() }
+    var manualAltitudeFt: Double {
+        get { let v = UserDefaults.standard.double(forKey: "terrainRefAlt"); return v > 0 ? v : 3500 }
+        set { UserDefaults.standard.set(newValue, forKey: "terrainRefAlt"); objectWillChange.send(); recompute() }
     }
+    func settingsChanged() { objectWillChange.send(); recompute() }
     var mapCenter: CLLocationCoordinate2D?
     private var lastLoc: CLLocation?
     private func recompute() { update(lastLoc, force: true) }
@@ -168,6 +172,7 @@ final class GlideRingStore: ObservableObject {
     @Published private(set) var version = 0
     private var last = Date.distantPast
     private var working = false
+    private var pending = false
 
     /// Recompute from position, GPS altitude, winds at that altitude, terrain and the aircraft's best glide.
     func update(_ newLoc: CLLocation?, force: Bool = false) {
@@ -187,7 +192,8 @@ final class GlideRingStore: ObservableObject {
             altFt = manualAltitudeFt
             position = c
         }
-        guard force || Date().timeIntervalSince(last) > 3, !working else { return }
+        if working { if force { pending = true }; return }
+        guard force || Date().timeIntervalSince(last) > 3 else { return }
         last = Date()
         working = true
         let p = AircraftStore.shared.profile
@@ -203,10 +209,15 @@ final class GlideRingStore: ObservableObject {
             await MainActor.run {
                 let s = GlideRingStore.shared
                 s.working = false
+                if s.pending { s.pending = false; s.update(nil, force: true) }
                 guard s.enabled else { return }
                 s.ring = r.ring
                 s.version += 1
                 var t = String(format: "Glide from %.0f ft MSL%@ · best glide %.0f KIAS, %.0f:1", altFt, s.useGPSAltitude ? " (GPS)" : " (set)", p.bestGlideKIAS, p.glideRatio)
+                if r.maxNM < 0.3 {
+                    t = String(format: "At %.0f ft you're at or near the ground here, so there's no glide ring. ", altFt)
+                      + (s.useGPSAltitude ? "Turn off GPS altitude and set one with −/+ to explore." : "Raise the altitude with +.")
+                }
                 t += wind.map { String(format: " · wind %03.0f°/%.0f kt", $0.dir, $0.spd) } ?? " · no wind data (still air)"
                 if r.terrainMissing { t += " · terrain not downloaded here: sea level assumed" }
                 s.info = t
@@ -216,9 +227,10 @@ final class GlideRingStore: ObservableObject {
 
     /// Fly outward every 5° until the glide path meets the terrain (or 80 NM).
     nonisolated static func compute(center: CLLocationCoordinate2D, altitudeFt: Double, glideKIAS: Double, ratio: Double,
-                                    wind: (dir: Double, spd: Double)?) -> (ring: [CLLocationCoordinate2D], terrainMissing: Bool) {
+                                    wind: (dir: Double, spd: Double)?) -> (ring: [CLLocationCoordinate2D], terrainMissing: Bool, maxNM: Double) {
         var ring: [CLLocationCoordinate2D] = []
         var missing = false
+        var maxNM = 0.0
         let step = 0.1
         for b in stride(from: 0.0, to: 360.0, by: 5.0) {
             var alt = altitudeFt, d = 0.0
@@ -233,9 +245,10 @@ final class GlideRingStore: ObservableObject {
                 if nextAlt <= ground { break }
                 alt = nextAlt; d += step; p = next
             }
+            maxNM = max(maxNM, d)
             ring.append(p)
         }
-        return (ring, missing)
+        return (ring, missing, maxNM)
     }
 }
 
