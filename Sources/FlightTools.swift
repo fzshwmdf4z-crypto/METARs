@@ -53,8 +53,70 @@ enum RouteGeometry {
 // MARK: - Route line on charts vs. imagery
 
 extension RouteLine {
-    /// True on VFR/TAC/Topo/IFR charts: the route switches from off-white to magenta with a dark edge.
-    static var onChart = false
+    /// The base map the route is drawn on; its color comes from About → Route line colors.
+    static var layer: ChartLayer = .vfr
+    static var onChart: Bool { ![ChartLayer.satellite, .street].contains(layer) }
+    /// Changes when the map or its route color changes (forces a redraw).
+    static var styleKey: String { "\(layer.rawValue)-\(RouteColors.hex(for: layer))" }
+}
+
+/// Route line color per base map, set in About. Defaults: off-white on imagery, cyan on charts.
+enum RouteColors {
+    static let layers: [ChartLayer] = [.satellite, .street, .vfr, .tac, .topo, .ifrLow, .ifrHigh]
+    static func defaultHex(_ l: ChartLayer) -> String { [.satellite, .street].contains(l) ? "F2F0E0" : "00E5FF" }
+    static func hex(for l: ChartLayer) -> String { UserDefaults.standard.string(forKey: "routeColor.\(l.rawValue)") ?? defaultHex(l) }
+    static func set(_ hex: String?, for l: ChartLayer) { UserDefaults.standard.set(hex, forKey: "routeColor.\(l.rawValue)") }
+    static func color(for l: ChartLayer) -> UIColor { UIColor(hex: hex(for: l)) }
+
+    /// Dark edge under light colors, light edge under dark ones, so the line stands out on any chart.
+    static func edge(for c: UIColor) -> UIColor {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        c.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return 0.299 * r + 0.587 * g + 0.114 * b > 0.5 ? UIColor(white: 0.05, alpha: 1) : .white
+    }
+}
+
+extension UIColor {
+    convenience init(hex: String) {
+        let v = UInt64(hex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? 0xFFFFFF
+        self.init(red: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+    }
+    var hex: String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%02X%02X%02X", Int(max(0, min(1, r)) * 255), Int(max(0, min(1, g)) * 255), Int(max(0, min(1, b)) * 255))
+    }
+}
+
+struct RouteColorsView: View {
+    @State private var version = 0
+    var body: some View {
+        List {
+            Section {
+                ForEach(RouteColors.layers) { l in
+                    ColorPicker(selection: Binding(get: { Color(uiColor: RouteColors.color(for: l)) },
+                                                   set: { RouteColors.set(UIColor($0).hex, for: l); version += 1; AppState.shared.mapFocusToken += 0 }),
+                                supportsOpacity: false) {
+                        HStack {
+                            Label(l.title, systemImage: l.icon)
+                            Spacer()
+                            RoundedRectangle(cornerRadius: 2).fill(Color(uiColor: RouteColors.color(for: l)))
+                                .frame(width: 34, height: 6)
+                                .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color(uiColor: RouteColors.edge(for: RouteColors.color(for: l))), lineWidth: 1.5))
+                        }
+                    }
+                }
+            } footer: {
+                Text("The route line uses the color for the map underneath, with a dark or light edge added automatically for contrast. Defaults: off-white on satellite and street, cyan on charts.")
+            }
+            Section {
+                Button("Reset to defaults") { for l in RouteColors.layers { RouteColors.set(nil, for: l) }; version += 1 }
+            }
+        }
+        .id(version)
+        .navigationTitle("Route line colors")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }
 
 /// Polyline with a contrasting edge drawn underneath (MapKit strokes in map points, so widths are scaled).

@@ -77,6 +77,11 @@ struct AboutView: View {
                         }
                     }
                     NavigationLink {
+                        RouteColorsView()
+                    } label: {
+                        Label("Route line colors", systemImage: "paintpalette")
+                    }
+                    NavigationLink {
                         ChartDownloadsView()
                     } label: {
                         HStack {

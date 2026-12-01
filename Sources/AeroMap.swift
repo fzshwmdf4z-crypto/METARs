@@ -54,8 +54,8 @@ enum AeroColor {
     static let towered = UIColor(red: 0.35, green: 0.75, blue: 1.00, alpha: 1)
     static let ndb = UIColor(red: 0.80, green: 0.50, blue: 0.95, alpha: 1)
     /// Off-white over satellite/street imagery; magenta over VFR/TAC/Topo/IFR charts (high contrast on both).
-    static var route: UIColor { RouteLine.onChart ? UIColor(red: 1.0, green: 0.0, blue: 0.85, alpha: 1) : UIColor(red: 0.95, green: 0.94, blue: 0.88, alpha: 1) }
-    static var routeEdge: UIColor { RouteLine.onChart ? .black : UIColor(white: 0.15, alpha: 1) }
+    static var route: UIColor { RouteColors.color(for: RouteLine.layer) }
+    static var routeEdge: UIColor { RouteColors.edge(for: route) }
     static let artcc = UIColor(red: 0.55, green: 0.85, blue: 0.75, alpha: 1)
     static let classB = UIColor(red: 0.45, green: 0.78, blue: 1.00, alpha: 1)    // light blue, solid
     static let classC = UIColor(red: 0.93, green: 0.10, blue: 0.85, alpha: 1)    // magenta, solid
@@ -279,7 +279,7 @@ enum AeroSymbol {
         case "GPS", "PT": base = nil
         default: base = airport(e)
         }
-        let key = "rte\(RouteLine.onChart)-\(e.site)-\(e.id)-\(e.isTowered)-\((e.runwayHeadings ?? []).map(String.init).joined(separator: ","))"
+        let key = "rte\(RouteLine.styleKey)-\(e.site)-\(e.id)-\(e.isTowered)-\((e.runwayHeadings ?? []).map(String.init).joined(separator: ","))"
         return image(key, size: 38) { _, r in
             let c = CGPoint(x: r.midX, y: r.midY)
             if let base {
@@ -423,35 +423,51 @@ final class SpecialPolygon: MKPolygon { var space: SpecialAirspace? }
 /// Name and altitudes of a prohibited/restricted/warning/alert area or MOA.
 final class SpecialLabelAnnotation: NSObject, MKAnnotation {
     let key: String
-    let space: SpecialAirspace
+    /// Areas sharing one outline (e.g. a restricted area's low and high parts) get one stacked label.
+    let spaces: [SpecialAirspace]
     let coordinate: CLLocationCoordinate2D
-    init(key: String, space: SpecialAirspace, coordinate: CLLocationCoordinate2D) {
-        self.key = key; self.space = space; self.coordinate = coordinate
+    init(key: String, spaces: [SpecialAirspace], coordinate: CLLocationCoordinate2D) {
+        self.key = key; self.spaces = spaces; self.coordinate = coordinate
     }
-    static func image(_ s: SpecialAirspace) -> UIImage {
-        let color = AeroColor.special(s.type)
-        // Always say what it is: "TUPPER SOUTH MOA", "R-5201 RESTRICTED"; then ceiling over floor.
+
+    static func name(_ s: SpecialAirspace) -> String {
+        // Always say what it is: "TUPPER SOUTH MOA", "R-5201 RESTRICTED".
         let upperName = s.name.uppercased()
         let typeWord = s.typeName.uppercased()
-        let name = upperName.contains(typeWord) || (s.type == "MOA" && upperName.hasSuffix("MOA")) ? upperName : "\(upperName) \(typeWord)"
-        let top = AirspaceLabelAnnotation.hundreds(s.upper), bottom = AirspaceLabelAnnotation.hundreds(s.lower)
+        return upperName.contains(typeWord) || (s.type == "MOA" && upperName.hasSuffix("MOA")) ? upperName : "\(upperName) \(typeWord)"
+    }
+
+    /// One block per area, stacked top (highest) to bottom: name, then ceiling over floor.
+    static func image(_ list: [SpecialAirspace]) -> UIImage {
         let nameFont = UIFont.systemFont(ofSize: 10, weight: .heavy)
         let altFont = UIFont.systemFont(ofSize: 13, weight: .heavy)
-        let w = max((name as NSString).size(withAttributes: [.font: nameFont]).width,
-                    (top as NSString).size(withAttributes: [.font: altFont]).width,
-                    (bottom as NSString).size(withAttributes: [.font: altFont]).width) + 8
-        return AeroSymbol.image("sua2-\(s.type)-\(name)-\(top)-\(bottom)", size: max(w, 56)) { g, r in
+        let blocks = list.map { s -> (String, String, String, UIColor) in
+            (name(s), AirspaceLabelAnnotation.hundreds(s.upper), AirspaceLabelAnnotation.hundreds(s.lower), AeroColor.special(s.type))
+        }
+        let blockH = nameFont.lineHeight + altFont.lineHeight * 2 + 6
+        let w = blocks.map { b in
+            max((b.0 as NSString).size(withAttributes: [.font: nameFont]).width,
+                (b.1 as NSString).size(withAttributes: [.font: altFont]).width,
+                (b.2 as NSString).size(withAttributes: [.font: altFont]).width)
+        }.max().map { $0 + 8 } ?? 56
+        let side = max(max(w, 56), blockH * CGFloat(blocks.count) + 4)
+        let key = "sua3-" + blocks.map { "\($0.0)|\($0.1)|\($0.2)" }.joined(separator: "/")
+        return AeroSymbol.image(key, size: side) { g, r in
             g.setShadow(offset: .zero, blur: 2, color: UIColor.black.cgColor)
-            let na = NSAttributedString(string: name, attributes: [.font: nameFont, .foregroundColor: color])
-            let ta = NSAttributedString(string: top, attributes: [.font: altFont, .foregroundColor: color])
-            let ba = NSAttributedString(string: bottom, attributes: [.font: altFont, .foregroundColor: color])
-            let mid = r.midY + 6
-            na.draw(at: CGPoint(x: r.midX - na.size().width / 2, y: mid - ta.size().height - 2 - na.size().height))
-            ta.draw(at: CGPoint(x: r.midX - ta.size().width / 2, y: mid - ta.size().height - 1))
-            ba.draw(at: CGPoint(x: r.midX - ba.size().width / 2, y: mid + 1))
-            let lw = max(ta.size().width, ba.size().width) + 4
-            color.setFill()
-            UIBezierPath(rect: CGRect(x: r.midX - lw / 2, y: mid - 0.8, width: lw, height: 1.6)).fill()
+            var y = r.midY - blockH * CGFloat(blocks.count) / 2
+            for (nm, top, bottom, color) in blocks {
+                let na = NSAttributedString(string: nm, attributes: [.font: nameFont, .foregroundColor: color])
+                let ta = NSAttributedString(string: top, attributes: [.font: altFont, .foregroundColor: color])
+                let ba = NSAttributedString(string: bottom, attributes: [.font: altFont, .foregroundColor: color])
+                na.draw(at: CGPoint(x: r.midX - na.size().width / 2, y: y))
+                let mid = y + na.size().height + 2 + ta.size().height
+                ta.draw(at: CGPoint(x: r.midX - ta.size().width / 2, y: mid - ta.size().height - 1))
+                ba.draw(at: CGPoint(x: r.midX - ba.size().width / 2, y: mid + 1))
+                let lw = max(ta.size().width, ba.size().width) + 4
+                color.setFill()
+                UIBezierPath(rect: CGRect(x: r.midX - lw / 2, y: mid - 0.8, width: lw, height: 1.6)).fill()
+                y += blockH
+            }
         }
     }
 }
@@ -655,6 +671,7 @@ final class AeroLayerManager {
         var wantO: [String: () -> MKOverlay] = [:]
         var labels: [String: () -> AirspaceLabelAnnotation] = [:]
         var suaLabels: [String: () -> SpecialLabelAnnotation] = [:]
+        var suaSpots: [String: (CLLocationCoordinate2D, [SpecialAirspace])] = [:]
         let view = MKMapRect(origin: MKMapPoint(.init(latitude: maxLat, longitude: minLon)),
                              size: MKMapSize(width: MKMapPoint(.init(latitude: maxLat, longitude: maxLon)).x - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).x,
                                              height: MKMapPoint(.init(latitude: minLat, longitude: minLon)).y - MKMapPoint(.init(latitude: maxLat, longitude: minLon)).y))
@@ -703,9 +720,12 @@ final class AeroLayerManager {
                     }
                 }
                 if span < 3 {
-                    for (li, c) in store.labelPoints(a).enumerated() where inBox(c) {
-                        let k = "ul|\(a.index)|\(li)"
-                        suaLabels[k] = { SpecialLabelAnnotation(key: k, space: a, coordinate: c) }
+                    for c in store.labelPoints(a) where inBox(c) {
+                        // Same spot (≈100 m) → same label; identical name/altitudes listed once.
+                        let spot = String(format: "%.3f,%.3f", c.latitude, c.longitude)
+                        var entry = suaSpots[spot] ?? (c, [])
+                        if !entry.1.contains(where: { $0.name == a.name && $0.upper == a.upper && $0.lower == a.lower }) { entry.1.append(a) }
+                        suaSpots[spot] = entry
                     }
                 }
             }
@@ -734,6 +754,11 @@ final class AeroLayerManager {
         var addL: [AirspaceLabelAnnotation] = []
         for (k, make) in labels where labelAnns[k] == nil { let a = make(); labelAnns[k] = a; addL.append(a) }
         if !addL.isEmpty { map.addAnnotations(addL) }
+        for (spot, v) in suaSpots {
+            let list = v.1.sorted { (Int($0.upper.filter(\.isNumber)) ?? 0, $0.name) > (Int($1.upper.filter(\.isNumber)) ?? 0, $1.name) }
+            let k = "ul|\(spot)|" + list.map { String($0.index) }.joined(separator: ",")
+            suaLabels[k] = { SpecialLabelAnnotation(key: k, spaces: list, coordinate: v.0) }
+        }
         let staleS = suaAnns.filter { suaLabels[$0.key] == nil }
         if !staleS.isEmpty {
             map.removeAnnotations(Array(staleS.values))
@@ -781,7 +806,7 @@ final class AeroLayerManager {
             return
         }
         if let l = annotation as? SpecialLabelAnnotation {
-            v.image = SpecialLabelAnnotation.image(l.space)
+            v.image = SpecialLabelAnnotation.image(l.spaces)
             v.canShowCallout = false
             v.isEnabled = true
             v.displayPriority = .required        // floor and ceiling always visible

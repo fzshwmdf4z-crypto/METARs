@@ -533,8 +533,8 @@ struct AviationMapView: UIViewRepresentable {
 
         // Airports and route
         // Route color follows the base map: off-white on imagery, magenta on charts. A change redraws the route.
-        let onChart = ![ChartLayer.satellite, .street].contains(layer)
-        if RouteLine.onChart != onChart { RouteLine.onChart = onChart; c.annotationIDs = [] }
+        RouteLine.layer = layer
+        if c.routeStyle != RouteLine.styleKey { c.routeStyle = RouteLine.styleKey; c.annotationIDs = [] }
         // Glide ring
         if c.glideVersion != glideVersion {
             c.glideVersion = glideVersion
@@ -612,6 +612,7 @@ struct AviationMapView: UIViewRepresentable {
         var ownAnn: OwnshipAnnotation?
         var routeLine: MKPolyline?
         var glideVersion = -1
+        var routeStyle = ""
         let aero = AeroLayerManager()
         var aeroVersion = -1
         var aeroLayer: ChartLayer?
@@ -663,7 +664,7 @@ struct AviationMapView: UIViewRepresentable {
             }
             if let l = view.annotation as? SpecialLabelAnnotation {
                 mapView.deselectAnnotation(l, animated: false)
-                onAirspace([.sua(l.space)])
+                onAirspace(l.spaces.map { .sua($0) })
                 return
             }
             if let f = view.annotation as? FocusAnnotation {
