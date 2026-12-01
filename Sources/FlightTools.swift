@@ -364,7 +364,14 @@ struct AltSegment: Identifiable {
 /// A slice of Class B/C/D airspace cut by the route (floor to ceiling, ft MSL).
 struct ProfileAirspace: Identifiable {
     let id = UUID()
-    let cls, name: String
+    let cls, name: String            // cls: B, C, D, or special use type P, R, W, MOA
+    var special = false
+    var color: UIColor { special ? AeroColor.special(cls) : AeroColor.airspace(cls) }
+    var shortName: String {
+        guard special else { return cls }
+        let n = name.uppercased().replacingOccurrences(of: " MOA", with: "")
+        return cls == "MOA" ? "\(n) MOA" : n
+    }
     let start, end: Double
     let floor, ceiling: Double
 }
@@ -436,7 +443,7 @@ final class TerrainProfileStore: ObservableObject {
         distances = local.0; track = local.1; corridor = local.2
         legGeometry = legs
         segments = Self.minimumSegments(route: route, legs: legs, samples: samples)
-        airspace = Self.airspaceSlices(samples: samples)
+        airspace = Self.airspaceSlices(samples: samples, terrain: track)
         var notes: [String] = []
         let missing = track.indices.filter { track[$0] == nil }
         if !missing.isEmpty, NetGate.allows(.winds) {
@@ -560,7 +567,7 @@ final class TerrainProfileStore: ObservableObject {
     }
 
     /// Where the route passes through Class B/C/D areas: runs of samples inside each area.
-    static func airspaceSlices(samples: [(Double, RouteGeometry.Leg, Double)]) -> [ProfileAirspace] {
+    static func airspaceSlices(samples: [(Double, RouteGeometry.Leg, Double)], terrain: [Double?] = []) -> [ProfileAirspace] {
         let pts = samples.map { RouteGeometry.point($0.1, t: $0.2) }
         guard let first = pts.first else { return [] }
         var box = MKMapRect(origin: MKMapPoint(first), size: MKMapSize(width: 1, height: 1))
@@ -583,6 +590,31 @@ final class TerrainProfileStore: ObservableObject {
                 prev = d
             }
             if let s = start { out.append(ProfileAirspace(cls: a.cls, name: a.name, start: s, end: prev, floor: lo, ceiling: hi)) }
+        }
+        // Prohibited, restricted, warning areas and MOAs (alert areas and Class A/E/G are not drawn).
+        for a in AeroStore.shared.special where ["P", "R", "W", "MOA", "D"].contains(a.type) && a.bbox.intersects(box) {
+            var runs: [(Int, Int)] = []
+            var startI: Int?
+            for (i, p) in pts.enumerated() {
+                let inside = a.bbox.contains(MKMapPoint(p)) && AeroStore.inside(p, rings: a.rings)
+                if inside && startI == nil { startI = i }
+                if !inside, let s = startI { runs.append((s, i - 1)); startI = nil }
+            }
+            if let s = startI { runs.append((s, pts.count - 1)) }
+            for (s, e) in runs {
+                // AGL limits sit above the highest terrain under this stretch; UNL is drawn off the top.
+                let ground = (s...e).compactMap { terrain[safe: $0] ?? nil }.max() ?? 0
+                func alt(_ v: String) -> Double? {
+                    let u = v.uppercased()
+                    if u.contains("SFC") { return 0 }
+                    if u.hasPrefix("UNL") { return 99_999 }
+                    guard let n = Double(u.filter(\.isNumber)) else { return nil }
+                    if u.hasPrefix("FL") { return n * 100 }
+                    return u.contains("AGL") ? ground + n : n
+                }
+                guard let lo = alt(a.lower), let hi = alt(a.upper), hi > lo else { continue }
+                out.append(ProfileAirspace(cls: a.type, name: a.name, special: true, start: samples[s].0, end: samples[e].0, floor: lo, ceiling: hi))
+            }
         }
         return out
     }
@@ -665,7 +697,7 @@ struct TerrainProfileView: View {
                                 .onTapGesture(count: 2) { withAnimation { zoom = 1; lastZoom = 1; center = nil; lastCenter = nil } }
                             HStack(spacing: 8) {
                                 Button { showAirspace.toggle() } label: {
-                                    Text("B/C/D").font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                                    Text("Airspace").font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
                                         .background(showAirspace ? Color(uiColor: AeroColor.classC).opacity(0.3) : Color.gray.opacity(0.15), in: Capsule())
                                         .overlay(Capsule().stroke(showAirspace ? Color(uiColor: AeroColor.classC) : .clear))
                                         .foregroundStyle(showAirspace ? Color(uiColor: AeroColor.classC) : .secondary)
@@ -760,6 +792,8 @@ struct TerrainProfileView: View {
             key(Color(uiColor: AeroColor.classB), "B")
             key(Color(uiColor: AeroColor.classC), "C")
             key(Color(uiColor: AeroColor.classD), "D")
+            key(Color(uiColor: AeroColor.special("R")), "R/P")
+            key(Color(uiColor: AeroColor.special("MOA")), "MOA")
         }
         .font(.caption2)
     }
@@ -865,15 +899,21 @@ struct ProfileChart: View {
             }
             // Class B/C/D slices behind the terrain, in the map's airspace colors.
             if showAirspace {
-                for a in store.airspace.sorted(by: { $0.cls > $1.cls }) where a.end >= lo && a.start <= lo + span {
-                    let col = Color(uiColor: AeroColor.airspace(a.cls))
-                    let r = CGRect(x: x(a.start), y: y(a.ceiling), width: max(x(a.end) - x(a.start), 2), height: y(a.floor) - y(a.ceiling))
+                // Special use areas first (usually larger), then B/C/D on top.
+                let ordered = store.airspace.filter(\.special) + store.airspace.filter { !$0.special }.sorted { $0.cls > $1.cls }
+                for a in ordered where a.end >= lo && a.start <= lo + span {
+                    let col = Color(uiColor: a.color)
+                    let topY = a.ceiling >= 99_999 ? top - 4 : y(a.ceiling)
+                    let r = CGRect(x: x(a.start), y: topY, width: max(x(a.end) - x(a.start), 2), height: y(a.floor) - topY)
                     let path = Path(r)
-                    ctx.fill(path, with: .color(col.opacity(a.cls == "D" ? 0.10 : 0.14)))
-                    ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: a.cls == "D" ? 1.5 : 2, dash: a.cls == "D" ? [5, 4] : []))
-                    let label = "\(a.cls) \(Int(a.ceiling / 100))/\(a.floor == 0 ? "SFC" : String(Int(a.floor / 100)))"
+                    let dashed = a.cls == "D" || a.cls == "MOA" || a.cls == "W"
+                    ctx.fill(path, with: .color(col.opacity(a.cls == "P" ? 0.18 : a.special ? 0.10 : (a.cls == "D" ? 0.10 : 0.14))))
+                    ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: dashed ? 1.5 : 2, dash: dashed ? [5, 4] : []))
+                    let ceil = a.ceiling >= 99_999 ? "UNL" : a.ceiling >= 18_000 ? "FL\(Int(a.ceiling / 100))" : String(Int(a.ceiling / 100))
+                    let label = "\(a.shortName) \(ceil)/\(a.floor == 0 ? "SFC" : String(Int(a.floor / 100)))"
+                    let labelY = a.special ? max(topY, top) + 18 : r.minY + 7
                     ctx.draw(Text(label).font(.system(size: 8, weight: .heavy)).foregroundColor(col),
-                             at: CGPoint(x: min(max(r.midX, left + 20), left + w - 20), y: r.minY + 7))
+                             at: CGPoint(x: min(max(r.midX, left + 30), left + w - 30), y: labelY))
                 }
             }
             let brown = Color(red: 0.55, green: 0.40, blue: 0.25)
