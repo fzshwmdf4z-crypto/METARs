@@ -118,6 +118,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     @Published var location: CLLocation?
     /// Phone compass heading, degrees true (falls back to magnetic).
     @Published var heading: CLLocationDirection?
+    /// Phone compass heading, degrees magnetic (for the HSI).
+    @Published var magneticHeading: CLLocationDirection?
     @Published var denied = false
     /// "iPhone" or "GDL 39"
     @Published var source = "iPhone"
@@ -170,7 +172,9 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        let m = newHeading.magneticHeading >= 0 ? newHeading.magneticHeading : nil
         Task { @MainActor in
+            self.magneticHeading = m
             if !(self.externalActive && (self.location?.speed ?? 0) > 2.5) { self.heading = h }
         }
     }

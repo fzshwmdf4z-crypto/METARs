@@ -1033,6 +1033,7 @@ struct MapScreen: View {
     @State private var message: String?
     @State private var userToken = 0
     @State private var selected: NASRIndexEntry?
+    @AppStorage("mapShowHSI") private var showHSI = false
     @State private var showWeb = false
     @State private var plateLoading = false
 
@@ -1075,6 +1076,7 @@ struct MapScreen: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
         ZStack(alignment: .topTrailing) {
             AviationMapView(layer: layer, radar: radar && !netMode.active, showUser: showUser,
                             focus: app.focus, route: app.route,
@@ -1111,6 +1113,16 @@ struct MapScreen: View {
                         }
                         .frame(width: 46, height: 46)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    Button { withAnimation { showHSI.toggle() } } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: "safari").font(.system(size: 17, weight: .bold))
+                            Text("HSI").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .foregroundStyle(showHSI ? Color.white : Color.primary)
+                        .background(showHSI ? AnyShapeStyle(Color(uiColor: AeroColor.magenta)) : AnyShapeStyle(.ultraThinMaterial),
+                                    in: RoundedRectangle(cornerRadius: 10))
                     }
                     Button {
                         glide.enabled.toggle()
@@ -1179,6 +1191,15 @@ struct MapScreen: View {
                 .transition(.opacity)
             }
         }
+        .frame(maxHeight: .infinity)
+            if showHSI {
+                HSIView()
+                    .frame(maxHeight: .infinity)
+                    .transition(.move(edge: .bottom))
+            }
+        }
+        .onChange(of: showHSI) { on in if on { tracker.start() } else { tracker.stop() } }
+        .onAppear { if showHSI { tracker.start() } }
         .sheet(item: $aeroSheet) { s in
             NavigationStack {
                 Group {
