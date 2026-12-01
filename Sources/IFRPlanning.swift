@@ -76,6 +76,24 @@ extension AeroStore {
         return nil
     }
 
+    /// Highest MOCA (NASR) between two points on the same airway.
+    func airwayMOCA(_ a: NASRIndexEntry, _ b: NASRIndexEntry) -> Int? {
+        guard let aw = airwayMEA(a, b)?.airway, let seg = airways[aw]?.first(where: { s in s.contains { $0.fix == a.id } && s.contains { $0.fix == b.id } }),
+              let i = seg.firstIndex(where: { $0.fix == a.id }), let j = seg.firstIndex(where: { $0.fix == b.id }) else { return nil }
+        let lo = min(i, j), hi = max(i, j)
+        let table = moca[aw] ?? [:]
+        var best: Int?
+        for k in lo..<hi {
+            let f = seg[k].fix, t = seg[k + 1].fix
+            if let v = table["\(f)>\(t)"] ?? table["\(t)>\(f)"] { best = max(best ?? 0, v) }
+        }
+        return best
+    }
+
+    func msaFor(_ e: NASRIndexEntry) -> MSAInfo? {
+        (msa[e.icao] ?? msa[e.id] ?? msa["K" + e.id])?.first
+    }
+
     /// The fixes of an airway between two points (for expanding "GDM T608 REVER").
     func airwayFixes(_ awy: String, from: String, to: String) -> [AirwayPoint]? {
         for seg in airways[awy] ?? [] {

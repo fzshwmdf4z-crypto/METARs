@@ -1091,7 +1091,8 @@ struct MapScreen: View {
                             onObstacle: { selectedObstacle = $0 },
                             onSelect: { selected = $0 }, onTFR: { selectedTFR = $0 },
                             onWx: { selectedWx = $0 },
-                            onRegion: { r in region = r; scheduleWx() },
+                            onRegion: { r in region = r; scheduleWx(); glide.mapCenter = r.center
+                                if glide.enabled && !glide.useGPSAltitude && tracker.location == nil { glide.update(nil, force: true) } },
                             aeroVersion: aeroKey,
                             onAero: { radial = $0 },
                             onAirspace: { aeroSheet = .items($0) },
@@ -1122,6 +1123,26 @@ struct MapScreen: View {
                         .foregroundStyle(glide.enabled ? Color.white : Color.primary)
                         .background(glide.enabled ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.ultraThinMaterial),
                                     in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                if glide.enabled {
+                    HStack(spacing: 6) {
+                        Button { glide.useGPSAltitude.toggle() } label: {
+                            Text(glide.useGPSAltitude ? "GPS ALT" : "SET ALT").font(.system(size: 10, weight: .heavy))
+                                .frame(width: 52, height: 30)
+                                .background(glide.useGPSAltitude ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.orange.opacity(0.85)),
+                                            in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        if !glide.useGPSAltitude {
+                            Button { glide.manualAltitudeFt = max(500, glide.manualAltitudeFt - 500) } label: {
+                                Image(systemName: "minus").frame(width: 30, height: 30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            Text("\(Int(glide.manualAltitudeFt).formatted()) ft").font(.caption.monospacedDigit().bold())
+                                .frame(minWidth: 62).padding(.vertical, 6).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
+                            Button { glide.manualAltitudeFt = min(25_000, glide.manualAltitudeFt + 500) } label: {
+                                Image(systemName: "plus").frame(width: 30, height: 30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
                     }
                 }
                 if glide.enabled, let info = glide.info {

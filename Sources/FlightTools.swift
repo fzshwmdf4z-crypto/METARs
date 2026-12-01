@@ -92,22 +92,44 @@ final class GlideRingStore: ObservableObject {
         didSet { UserDefaults.standard.set(enabled, forKey: "glideRing"); if !enabled { ring = nil; info = nil } }
     }
     @Published private(set) var ring: [CLLocationCoordinate2D]?
+    /// Off = use a "pretend" altitude, set with −/+ in 500 ft steps (position stays GPS, or the map center).
+    @Published var useGPSAltitude = UserDefaults.standard.object(forKey: "glideUseGPSAlt") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useGPSAltitude, forKey: "glideUseGPSAlt"); recompute() }
+    }
+    @Published var manualAltitudeFt = UserDefaults.standard.object(forKey: "glideManualAlt") as? Double ?? 3500 {
+        didSet { UserDefaults.standard.set(manualAltitudeFt, forKey: "glideManualAlt"); recompute() }
+    }
+    var mapCenter: CLLocationCoordinate2D?
+    private var lastLoc: CLLocation?
+    private func recompute() { update(lastLoc, force: true) }
     @Published private(set) var info: String?
     @Published private(set) var version = 0
     private var last = Date.distantPast
     private var working = false
 
     /// Recompute from position, GPS altitude, winds at that altitude, terrain and the aircraft's best glide.
-    func update(_ loc: CLLocation?, force: Bool = false) {
-        guard enabled, let loc, loc.verticalAccuracy >= 0 else {
-            if enabled && loc != nil { info = "Waiting for a GPS altitude…" }
-            return
+    func update(_ newLoc: CLLocation?, force: Bool = false) {
+        if newLoc != nil { lastLoc = newLoc }
+        guard enabled else { return }
+        let altFt: Double
+        let position: CLLocationCoordinate2D
+        if useGPSAltitude {
+            guard let loc = newLoc ?? lastLoc, loc.verticalAccuracy >= 0 else {
+                info = "Waiting for a GPS altitude… (or turn GPS ALT off and set one)"
+                return
+            }
+            altFt = loc.altitude * 3.28084
+            position = loc.coordinate
+        } else {
+            guard let c = (newLoc ?? lastLoc)?.coordinate ?? mapCenter else { info = "No position yet"; return }
+            altFt = manualAltitudeFt
+            position = c
         }
         guard force || Date().timeIntervalSince(last) > 3, !working else { return }
         last = Date()
         working = true
         let p = AircraftStore.shared.profile
-        let altFt = loc.altitude * 3.28084
+        let loc = CLLocation(coordinate: position, altitude: altFt / 3.28084, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())
         let winds = WindsStore.shared
         if winds.wind(at: loc.coordinate, altitude: altFt) == nil, NetGate.allows(.winds) {
             Task { await winds.load(points: [loc.coordinate]) }      // first time near here: fetch winds once
@@ -122,7 +144,7 @@ final class GlideRingStore: ObservableObject {
                 guard s.enabled else { return }
                 s.ring = r.ring
                 s.version += 1
-                var t = String(format: "Glide from %.0f ft MSL · best glide %.0f KIAS, %.0f:1", altFt, p.bestGlideKIAS, p.glideRatio)
+                var t = String(format: "Glide from %.0f ft MSL%@ · best glide %.0f KIAS, %.0f:1", altFt, s.useGPSAltitude ? " (GPS)" : " (set)", p.bestGlideKIAS, p.glideRatio)
                 t += wind.map { String(format: " · wind %03.0f°/%.0f kt", $0.dir, $0.spd) } ?? " · no wind data (still air)"
                 if r.terrainMissing { t += " · terrain not downloaded here: sea level assumed" }
                 s.info = t
@@ -260,6 +282,23 @@ struct ProfileCloud: Identifiable {
     let freezingLevelMSL: Double?
 }
 
+/// A minimum-altitude line on the profile (MSA near an airport, MEA/MOCA on airway legs, OROCA per 1° cell).
+struct AltSegment: Identifiable {
+    let id = UUID()
+    let kind: String          // MSA, MEA, MOCA, OROCA
+    let start, end: Double    // NM along the route
+    let altitude: Double
+    let label: String
+    static func color(_ k: String) -> Color {
+        switch k {
+        case "MSA": return .green
+        case "MEA": return Color(red: 0.35, green: 0.65, blue: 1)
+        case "MOCA": return Color(red: 0.8, green: 0.5, blue: 1)
+        default: return .orange
+        }
+    }
+}
+
 struct ProfileObstacle: Identifiable {
     let id = UUID()
     let distance: Double, amsl: Double, agl: Double
@@ -275,6 +314,8 @@ final class TerrainProfileStore: ObservableObject {
     @Published private(set) var obstacles: [ProfileObstacle] = []
     @Published private(set) var clouds: [ProfileCloud] = []
     @Published private(set) var waypoints: [(name: String, distance: Double)] = []
+    @Published private(set) var segments: [AltSegment] = []
+    private(set) var legGeometry: [RouteGeometry.Leg] = []
     @Published private(set) var total = 0.0
     @Published private(set) var loading = false
     @Published private(set) var note: String?
@@ -322,6 +363,8 @@ final class TerrainProfileStore: ObservableObject {
             return (d, tr, co)
         }.value
         distances = local.0; track = local.1; corridor = local.2
+        legGeometry = legs
+        segments = Self.minimumSegments(route: route, legs: legs, samples: samples)
         var notes: [String] = []
         let missing = track.indices.filter { track[$0] == nil }
         if !missing.isEmpty, NetGate.allows(.winds) {
@@ -398,6 +441,63 @@ final class TerrainProfileStore: ObservableObject {
         note = notes.isEmpty ? nil : notes.joined(separator: " ")
     }
 
+    /// MSA within each airport's MSA radius, MEA/MOCA on airway legs, OROCA per 1° cell crossed.
+    static func minimumSegments(route: [NASRIndexEntry], legs: [RouteGeometry.Leg],
+                                samples: [(Double, RouteGeometry.Leg, Double)]) -> [AltSegment] {
+        let aero = AeroStore.shared
+        var out: [AltSegment] = []
+        // MEA / MOCA
+        for (i, l) in legs.enumerated() where i + 1 < route.count {
+            let a = route[i], b = route[i + 1]
+            if let aw = aero.airwayMEA(a, b) {
+                if let m = aw.mea { out.append(AltSegment(kind: "MEA", start: l.start, end: l.start + l.length, altitude: Double(m), label: "\(aw.airway) MEA \(m)")) }
+                if let mo = aero.airwayMOCA(a, b) { out.append(AltSegment(kind: "MOCA", start: l.start, end: l.start + l.length, altitude: Double(mo), label: "MOCA \(mo)")) }
+            }
+        }
+        // OROCA: runs of equal value along the samples
+        var run: (Double, Double, Int)?
+        for (d, l, t) in samples {
+            let v = aero.orocaFeet(at: RouteGeometry.point(l, t: t))
+            if let v, let r = run, r.2 == v { run = (r.0, d, v); continue }
+            if let r = run { out.append(AltSegment(kind: "OROCA", start: r.0, end: r.1, altitude: Double(r.2), label: "OROCA \(r.2)")) }
+            run = v.map { (d, d, $0) }
+        }
+        if let r = run { out.append(AltSegment(kind: "OROCA", start: r.0, end: r.1, altitude: Double(r.2), label: "OROCA \(r.2)")) }
+        // MSA for each airport on the route, within its radius
+        for apt in route where apt.isAirport {
+            guard let m = aero.msaFor(apt) else { continue }
+            let mv = Double(aero.magVar(near: m.coordinate) ?? 0)
+            let radius = Double(m.sectors.map(\.radius).max() ?? 25)
+            var cur: (Double, Double, Int)?
+            for (d, l, t) in samples {
+                let p = RouteGeometry.point(l, t: t)
+                guard RouteGeometry.nm(p, m.coordinate) <= radius else {
+                    if let c = cur { out.append(AltSegment(kind: "MSA", start: c.0, end: c.1, altitude: Double(c.2), label: "\(apt.id) MSA \(c.2)")); cur = nil }
+                    continue
+                }
+                let toCenter = (RoutePlanner.bearing(p, m.coordinate) + mv + 360).truncatingRemainder(dividingBy: 360)
+                guard let alt = m.altitude(bearingToCenter: toCenter) else { continue }
+                if let c = cur, c.2 == alt { cur = (c.0, d, alt) } else {
+                    if let c = cur { out.append(AltSegment(kind: "MSA", start: c.0, end: c.1, altitude: Double(c.2), label: "\(apt.id) MSA \(c.2)")) }
+                    cur = (d, d, alt)
+                }
+            }
+            if let c = cur { out.append(AltSegment(kind: "MSA", start: c.0, end: c.1, altitude: Double(c.2), label: "\(apt.id) MSA \(c.2)")) }
+        }
+        return out
+    }
+
+    /// Along-track distance and off-track distance (NM) of a position on the route.
+    func project(_ c: CLLocationCoordinate2D) -> (along: Double, off: Double)? {
+        var best: (Double, Double)?
+        for l in legGeometry {
+            let off = IFRMinimumStore.distanceToLegNM(c, l.a, l.b)
+            let along = min(l.length, max(0, RouteGeometry.nm(l.a, c) * cos((RoutePlanner.bearing(l.a, c) - l.course) * .pi / 180)))
+            if off < (best?.1 ?? .infinity) { best = (l.start + along, off) }
+        }
+        return best.map { (along: $0.0, off: $0.1) }
+    }
+
     static func onlineElevations(_ pts: [CLLocationCoordinate2D]) async -> [Double]? {
         var out: [Double] = []
         for chunk in stride(from: 0, to: pts.count, by: 100).map({ Array(pts[$0..<min($0 + 100, pts.count)]) }) {
@@ -419,7 +519,32 @@ struct TerrainProfileView: View {
     @ObservedObject private var store = TerrainProfileStore.shared
     @ObservedObject private var aircraft = AircraftStore.shared
     @ObservedObject private var winds = WindsStore.shared
+    @ObservedObject private var tracker = LocationTracker.shared
+    @ObservedObject private var glide = GlideRingStore.shared
     @AppStorage("routeAltitude") private var selectedAlt = 0.0
+    @AppStorage("profileLines") private var linesRaw = "MSA,MEA,MOCA,OROCA"
+    @State private var zoom: Double = 1
+    @State private var lastZoom: Double = 1
+    @State private var center: Double?
+    @State private var lastCenter: Double?
+
+    private var lines: Set<String> { Set(linesRaw.split(separator: ",").map(String.init)) }
+    /// MEA/MOCA only matter on airways (IFR); MSA and OROCA are useful either way.
+    private var availableLines: [String] { app.flightRules == "IFR" ? ["MSA", "MEA", "MOCA", "OROCA"] : ["MSA", "OROCA"] }
+
+    private var window: ClosedRange<Double> {
+        let total = max(store.total, 0.1)
+        let span = total / max(zoom, 1)
+        let c = min(max(center ?? total / 2, span / 2), total - span / 2)
+        return (c - span / 2)...(c + span / 2)
+    }
+
+    /// Your position projected onto the route, with GPS altitude (or the glide ring's manual altitude).
+    private var plane: (Double, Double)? {
+        guard let loc = tracker.location, let p = store.project(loc.coordinate), p.off <= 10 else { return nil }
+        let alt = glide.useGPSAltitude ? (loc.verticalAccuracy >= 0 ? loc.altitude * 3.28084 : nil) : glide.manualAltitudeFt
+        return alt.map { (p.along, $0) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -430,9 +555,32 @@ struct TerrainProfileView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced().bold())
-                            ProfileChart(store: store, flight: flightProfile(), cruise: cruise)
+                            ProfileChart(store: store, flight: flightProfile(), cruise: cruise, window: window,
+                                         lines: lines.intersection(availableLines), plane: plane)
                                 .frame(height: 340)
                                 .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 10))
+                                .contentShape(Rectangle())
+                                .gesture(zoomPan)
+                                .onTapGesture(count: 2) { withAnimation { zoom = 1; lastZoom = 1; center = nil; lastCenter = nil } }
+                            HStack(spacing: 8) {
+                                ForEach(availableLines, id: \.self) { k in
+                                    let on = lines.contains(k)
+                                    Button {
+                                        var s = lines
+                                        if on { s.remove(k) } else { s.insert(k) }
+                                        linesRaw = s.sorted().joined(separator: ",")
+                                    } label: {
+                                        Text(k).font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                                            .background(on ? AltSegment.color(k).opacity(0.3) : Color.gray.opacity(0.15), in: Capsule())
+                                            .overlay(Capsule().stroke(on ? AltSegment.color(k) : .clear))
+                                            .foregroundStyle(on ? AltSegment.color(k) : .secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                                Text(zoom > 1.01 ? String(format: "%.1f×  ·  double-tap to reset", zoom) : "Pinch to zoom")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
                             legend
                             summary
                             if let n = store.note { Text(n).font(.caption).foregroundStyle(.secondary) }
@@ -456,6 +604,20 @@ struct TerrainProfileView: View {
             }
             .task(id: app.route.map(\.id).joined()) { await store.load(app.route) }
         }
+    }
+
+    private var zoomPan: some Gesture {
+        MagnificationGesture()
+            .onChanged { v in zoom = min(max(lastZoom * Double(v), 1), 40) }
+            .onEnded { _ in lastZoom = zoom }
+            .simultaneously(with: DragGesture(minimumDistance: 8)
+                .onChanged { g in
+                    let span = window.upperBound - window.lowerBound
+                    let start = lastCenter ?? (window.lowerBound + span / 2)
+                    // Drag right = look earlier along the route. ~300 pt of chart per window.
+                    center = start - Double(g.translation.width) / 300 * span
+                }
+                .onEnded { _ in lastCenter = center })
     }
 
     private var plan: RoutePlan? {
@@ -538,6 +700,9 @@ struct ProfileChart: View {
     @ObservedObject var store: TerrainProfileStore
     let flight: [(Double, Double)]
     let cruise: Double
+    var window: ClosedRange<Double> = 0...1
+    var lines: Set<String> = []
+    var plane: (Double, Double)? = nil
 
     var body: some View {
         Canvas { ctx, size in render(&ctx, size) }
@@ -554,11 +719,12 @@ struct ProfileChart: View {
     }
 
     private func render(_ ctx: inout GraphicsContext, _ size: CGSize) {
-            let total: Double = max(store.total, 1)
+            let lo = window.lowerBound, span = max(window.upperBound - window.lowerBound, 0.1)
             let yMax: Double = topOfChart()
             let left: CGFloat = 44, bottom: CGFloat = 22, top: CGFloat = 8, right: CGFloat = 8
             let w = size.width - left - right, h = size.height - top - bottom
-            func x(_ d: Double) -> CGFloat { left + CGFloat(d / total) * w }
+            func x(_ d: Double) -> CGFloat { left + CGFloat((d - lo) / span) * w }
+            ctx.clip(to: Path(CGRect(x: left, y: 0, width: w, height: size.height)))
             func y(_ a: Double) -> CGFloat { top + h - CGFloat(max(a, 0) / yMax) * h }
 
             // Grid
@@ -622,6 +788,15 @@ struct ProfileChart: View {
                 ctx.stroke(p, with: .color(.red), lineWidth: 1.5)
                 ctx.fill(Path(ellipseIn: CGRect(x: x(o.distance) - 2, y: y(o.amsl) - 2, width: 4, height: 4)), with: .color(.red))
             }
+            // Minimum altitude lines (MSA, MEA, MOCA, OROCA)
+            for s in store.segments where lines.contains(s.kind) && s.end >= lo && s.start <= lo + span {
+                let col = AltSegment.color(s.kind)
+                var p = Path(); p.move(to: CGPoint(x: x(s.start), y: y(s.altitude))); p.addLine(to: CGPoint(x: x(max(s.end, s.start + span / 200)), y: y(s.altitude)))
+                let dash: [CGFloat] = s.kind == "OROCA" ? [6, 4] : s.kind == "MOCA" ? [2, 3] : []
+                ctx.stroke(p, with: .color(col), style: StrokeStyle(lineWidth: 2, dash: dash))
+                let mid = (max(s.start, lo) + min(s.end, lo + span)) / 2
+                ctx.draw(Text(s.label).font(.system(size: 8, weight: .bold)).foregroundColor(col), at: CGPoint(x: x(mid), y: y(s.altitude) - 7))
+            }
             // Flight path
             if flight.count >= 2 {
                 var p = Path(); p.move(to: CGPoint(x: x(flight[0].0), y: y(flight[0].1)))
@@ -630,7 +805,16 @@ struct ProfileChart: View {
                 ctx.draw(Text("\(Int(cruise).formatted()) ft").font(.system(size: 10, weight: .heavy)).foregroundColor(Color(uiColor: AeroColor.magenta)),
                          at: CGPoint(x: x(store.total / 2), y: y(cruise) - 9))
             }
-            ctx.draw(Text(String(format: "%.0f NM", store.total)).font(.system(size: 9)).foregroundColor(.gray), at: CGPoint(x: left + w - 18, y: top + 6))
+            // You
+            if let pl = plane, pl.0 >= lo, pl.0 <= lo + span {
+                var img = ctx.resolve(Image(systemName: "airplane"))
+                img.shading = .color(.cyan)
+                let pt = CGPoint(x: x(pl.0), y: y(pl.1))
+                ctx.draw(img, in: CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20))
+                ctx.draw(Text("\(Int(pl.1).formatted()) ft").font(.system(size: 9, weight: .heavy)).foregroundColor(.cyan),
+                         at: CGPoint(x: pt.x, y: pt.y - 16))
+            }
+            ctx.draw(Text(String(format: "%.0f–%.0f NM", lo, lo + span)).font(.system(size: 9)).foregroundColor(.gray), at: CGPoint(x: left + w - 30, y: top + 6))
     }
 }
 

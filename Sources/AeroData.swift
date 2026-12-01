@@ -119,6 +119,26 @@ struct Approach: Identifiable, Hashable {
 
 struct AirwayPoint: Hashable { let fix: String; let lat, lon: Double; let mea: Int? }
 
+/// Minimum Sector Altitude from an approach chart (CIFP). Sector bearings are toward the center, magnetic.
+struct MSAInfo: Hashable {
+    struct Sector: Hashable { let from, to, altitude, radius: Int }
+    let center: String
+    let lat, lon: Double
+    let sectors: [Sector]
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+
+    /// Altitude for a point given its magnetic bearing *to* the center.
+    func altitude(bearingToCenter b: Double) -> Int? {
+        for s in sectors {
+            if s.from == s.to { return s.altitude }                     // one sector: whole circle
+            let from = Double(s.from), to = Double(s.to)
+            let inside = from < to ? (b >= from && b < to) : (b >= from || b < to)
+            if inside { return s.altitude }
+        }
+        return sectors.first?.altitude
+    }
+}
+
 /// A row of the FAA preferred route database.
 struct PreferredRoute: Identifiable, Hashable {
     let orig, route, dest, type, area, altitude, aircraft, direction: String
@@ -223,7 +243,7 @@ final class AeroStore: ObservableObject {
     static let shared = AeroStore()
     static let base = URL(string: "https://github.com/fzshwmdf4z-crypto/METARs/releases/download/aero-latest/")!
     static let files = ["navaids.zlib", "fixes.zlib", "artcc.zlib", "airspace.zlib", "classe5.zlib", "sua.zlib", "centers.zlib",
-                        "approaches.zlib", "airways.zlib", "oroca.zlib", "prefroutes.zlib", "aero-meta.json"]
+                        "approaches.zlib", "airways.zlib", "oroca.zlib", "prefroutes.zlib", "msa.zlib", "moca.zlib", "aero-meta.json"]
 
     struct Meta: Codable { let effective: String; let built: String?; let navaids: Int?; let fixes: Int?; let artcc: Int?; let airspace: Int?; var airspaceSource: String? = nil; var sua: Int? = nil; var classE5: Int? = nil }
 
@@ -238,6 +258,8 @@ final class AeroStore: ObservableObject {
     private(set) var airways: [String: [[AirwayPoint]]] = [:]
     private(set) var oroca: [String: Int] = [:]                    // "N42W074" → hundreds of feet
     private(set) var preferred: [PreferredRoute] = []
+    private(set) var msa: [String: [MSAInfo]] = [:]
+    private(set) var moca: [String: [String: Int]] = [:]          // airway → "FROM>TO" → ft
     private(set) var airwayIndex: [String: [(awy: String, seg: Int, pos: Int)]] = [:]
     private(set) var centerNames: [String: String] = [:]      // ZBW → BOSTON
     @Published private(set) var loading = false
@@ -324,6 +346,7 @@ final class AeroStore: ObservableObject {
         var nav: [Navaid] = []; var fix: [Fix] = []; var art: [ArtccBoundary] = []; var cls: [ClassAirspace] = []; var sua: [SpecialAirspace] = []
         var rc: [CenterFreq] = []; var names: [String: String] = [:]
         var appr: [String: [Approach]] = [:]; var awy: [String: [[AirwayPoint]]] = [:]; var oro: [String: Int] = [:]; var pref: [PreferredRoute] = []
+        var msa: [String: [MSAInfo]] = [:]; var moca: [String: [String: Int]] = [:]
     }
 
     private func decode() async {
@@ -421,6 +444,30 @@ final class AeroStore: ObservableObject {
                                            altitude: str(a, 5), aircraft: str(a, 6), direction: str(a, 7)))
             }
             r.appr = appr; r.awy = awy; r.oro = oro; r.pref = pref
+            for (apt, list) in (json("msa.zlib") as? [String: Any]) ?? [:] {
+                var seen = Set<MSAInfo>()
+                for case let o as [String: Any] in (list as? [Any]) ?? [] {
+                    guard let la = (o["lat"] as? NSNumber)?.doubleValue, let lo = (o["lon"] as? NSNumber)?.doubleValue else { continue }
+                    let secs = ((o["sectors"] as? [[Any]]) ?? []).compactMap { s -> MSAInfo.Sector? in
+                        guard s.count >= 4 else { return nil }
+                        let n = s.compactMap { ($0 as? NSNumber)?.intValue }
+                        return n.count == 4 ? MSAInfo.Sector(from: n[0], to: n[1], altitude: n[2], radius: n[3]) : nil
+                    }
+                    guard !secs.isEmpty else { continue }
+                    seen.insert(MSAInfo(center: o["center"] as? String ?? "", lat: la, lon: lo, sectors: secs))
+                }
+                // Prefer a navaid/fix center over runway-centered (RNAV) MSAs, then the highest altitude.
+                r.msa[apt] = seen.sorted { a, b in
+                    let ar = a.center.hasPrefix("RW"), br = b.center.hasPrefix("RW")
+                    if ar != br { return !ar }
+                    return (a.sectors.map(\.altitude).max() ?? 0) > (b.sectors.map(\.altitude).max() ?? 0)
+                }
+            }
+            for (awy, m) in (json("moca.zlib") as? [String: Any]) ?? [:] {
+                var d: [String: Int] = [:]
+                for (k, v) in (m as? [String: Any]) ?? [:] { if let n = v as? NSNumber { d[k] = n.intValue } }
+                r.moca[awy] = d
+            }
             if let o = json("centers.zlib") as? [String: Any] {
                 r.names = o["names"] as? [String: String] ?? [:]
                 for case let a as [Any] in (o["sites"] as? [Any]) ?? [] {
@@ -433,6 +480,7 @@ final class AeroStore: ObservableObject {
         navaids = d.nav; fixes = d.fix; artcc = d.art; airspace = d.cls; special = d.sua
         centerFreqs = d.rc; centerNames = d.names
         approaches = d.appr; airways = d.awy; oroca = d.oro; preferred = d.pref
+        msa = d.msa; moca = d.moca
         var idx: [String: [(awy: String, seg: Int, pos: Int)]] = [:]
         for (id, segs) in d.awy {
             for (si, seg) in segs.enumerated() { for (pi, p) in seg.enumerated() { idx[p.fix, default: []].append((id, si, pi)) } }
