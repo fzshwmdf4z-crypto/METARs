@@ -361,6 +361,14 @@ struct AltSegment: Identifiable {
     }
 }
 
+/// A slice of Class B/C/D airspace cut by the route (floor to ceiling, ft MSL).
+struct ProfileAirspace: Identifiable {
+    let id = UUID()
+    let cls, name: String
+    let start, end: Double
+    let floor, ceiling: Double
+}
+
 struct ProfileObstacle: Identifiable {
     let id = UUID()
     let distance: Double, amsl: Double, agl: Double
@@ -377,6 +385,7 @@ final class TerrainProfileStore: ObservableObject {
     @Published private(set) var clouds: [ProfileCloud] = []
     @Published private(set) var waypoints: [(name: String, distance: Double)] = []
     @Published private(set) var segments: [AltSegment] = []
+    @Published private(set) var airspace: [ProfileAirspace] = []
     private(set) var legGeometry: [RouteGeometry.Leg] = []
     @Published private(set) var total = 0.0
     @Published private(set) var loading = false
@@ -427,6 +436,7 @@ final class TerrainProfileStore: ObservableObject {
         distances = local.0; track = local.1; corridor = local.2
         legGeometry = legs
         segments = Self.minimumSegments(route: route, legs: legs, samples: samples)
+        airspace = Self.airspaceSlices(samples: samples)
         var notes: [String] = []
         let missing = track.indices.filter { track[$0] == nil }
         if !missing.isEmpty, NetGate.allows(.winds) {
@@ -549,6 +559,34 @@ final class TerrainProfileStore: ObservableObject {
         return out
     }
 
+    /// Where the route passes through Class B/C/D areas: runs of samples inside each area.
+    static func airspaceSlices(samples: [(Double, RouteGeometry.Leg, Double)]) -> [ProfileAirspace] {
+        let pts = samples.map { RouteGeometry.point($0.1, t: $0.2) }
+        guard let first = pts.first else { return [] }
+        var box = MKMapRect(origin: MKMapPoint(first), size: MKMapSize(width: 1, height: 1))
+        for p in pts { box = box.union(MKMapRect(origin: MKMapPoint(p), size: MKMapSize(width: 1, height: 1))) }
+        func ft(_ s: String) -> Double? {
+            let u = s.uppercased()
+            if u.contains("SFC") { return 0 }
+            return Double(u.filter(\.isNumber)).map { u.hasPrefix("FL") ? $0 * 100 : $0 }
+        }
+        var out: [ProfileAirspace] = []
+        for a in AeroStore.shared.airspace where ["B", "C", "D"].contains(a.cls) && a.bbox.intersects(box) {
+            guard let lo = ft(a.lower), let hi = ft(a.upper), hi > lo else { continue }
+            var start: Double?
+            var prev = 0.0
+            for (i, p) in pts.enumerated() {
+                let d = samples[i].0
+                let inside = a.bbox.contains(MKMapPoint(p)) && AeroStore.inside(p, rings: a.rings)
+                if inside && start == nil { start = d }
+                if !inside, let s = start { out.append(ProfileAirspace(cls: a.cls, name: a.name, start: s, end: prev, floor: lo, ceiling: hi)); start = nil }
+                prev = d
+            }
+            if let s = start { out.append(ProfileAirspace(cls: a.cls, name: a.name, start: s, end: prev, floor: lo, ceiling: hi)) }
+        }
+        return out
+    }
+
     /// Along-track distance and off-track distance (NM) of a position on the route.
     func project(_ c: CLLocationCoordinate2D) -> (along: Double, off: Double)? {
         var best: (Double, Double)?
@@ -585,6 +623,7 @@ struct TerrainProfileView: View {
     @ObservedObject private var glide = GlideRingStore.shared
     @AppStorage("routeAltitude") private var selectedAlt = 0.0
     @AppStorage("profileLines") private var linesRaw = "MSA,MEA,MOCA,OROCA"
+    @AppStorage("profileAirspace") private var showAirspace = true
     @State private var zoom: Double = 1
     @State private var lastZoom: Double = 1
     @State private var center: Double?
@@ -618,13 +657,20 @@ struct TerrainProfileView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(app.route.map(\.id).joined(separator: " → ")).font(.subheadline.monospaced().bold())
                             ProfileChart(store: store, flight: flightProfile(), cruise: cruise, window: window,
-                                         lines: lines.intersection(availableLines), plane: plane)
+                                         lines: lines.intersection(availableLines), plane: plane, showAirspace: showAirspace)
                                 .frame(height: 340)
                                 .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 10))
                                 .contentShape(Rectangle())
                                 .gesture(zoomPan)
                                 .onTapGesture(count: 2) { withAnimation { zoom = 1; lastZoom = 1; center = nil; lastCenter = nil } }
                             HStack(spacing: 8) {
+                                Button { showAirspace.toggle() } label: {
+                                    Text("B/C/D").font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(showAirspace ? Color(uiColor: AeroColor.classC).opacity(0.3) : Color.gray.opacity(0.15), in: Capsule())
+                                        .overlay(Capsule().stroke(showAirspace ? Color(uiColor: AeroColor.classC) : .clear))
+                                        .foregroundStyle(showAirspace ? Color(uiColor: AeroColor.classC) : .secondary)
+                                }
+                                .buttonStyle(.plain)
                                 ForEach(availableLines, id: \.self) { k in
                                     let on = lines.contains(k)
                                     Button {
@@ -711,6 +757,9 @@ struct TerrainProfileView: View {
             key(.red, "Obstacle")
             key(Color(uiColor: AeroColor.magenta), "Flight")
             key(.cyan, "0 °C")
+            key(Color(uiColor: AeroColor.classB), "B")
+            key(Color(uiColor: AeroColor.classC), "C")
+            key(Color(uiColor: AeroColor.classD), "D")
         }
         .font(.caption2)
     }
@@ -765,6 +814,7 @@ struct ProfileChart: View {
     var window: ClosedRange<Double> = 0...1
     var lines: Set<String> = []
     var plane: (Double, Double)? = nil
+    var showAirspace = true
 
     var body: some View {
         Canvas { ctx, size in render(&ctx, size) }
@@ -812,6 +862,19 @@ struct ProfileChart: View {
                 p.addLine(to: CGPoint(x: x(store.distances.last!), y: y(0)))
                 p.closeSubpath()
                 ctx.fill(p, with: .color(color))
+            }
+            // Class B/C/D slices behind the terrain, in the map's airspace colors.
+            if showAirspace {
+                for a in store.airspace.sorted(by: { $0.cls > $1.cls }) where a.end >= lo && a.start <= lo + span {
+                    let col = Color(uiColor: AeroColor.airspace(a.cls))
+                    let r = CGRect(x: x(a.start), y: y(a.ceiling), width: max(x(a.end) - x(a.start), 2), height: y(a.floor) - y(a.ceiling))
+                    let path = Path(r)
+                    ctx.fill(path, with: .color(col.opacity(a.cls == "D" ? 0.10 : 0.14)))
+                    ctx.stroke(path, with: .color(col), style: StrokeStyle(lineWidth: a.cls == "D" ? 1.5 : 2, dash: a.cls == "D" ? [5, 4] : []))
+                    let label = "\(a.cls) \(Int(a.ceiling / 100))/\(a.floor == 0 ? "SFC" : String(Int(a.floor / 100)))"
+                    ctx.draw(Text(label).font(.system(size: 8, weight: .heavy)).foregroundColor(col),
+                             at: CGPoint(x: min(max(r.midX, left + 20), left + w - 20), y: r.minY + 7))
+                }
             }
             let brown = Color(red: 0.55, green: 0.40, blue: 0.25)
             area(store.corridor, brown.opacity(0.4))
