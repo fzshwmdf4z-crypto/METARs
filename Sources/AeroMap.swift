@@ -1569,6 +1569,7 @@ struct RouteEditorView: View {
                     }
                 }
             }
+            Section { DepartureTimeRow() } header: { Text("Departure time") }
             // One list: drag any point anywhere (first = departure, last = destination).
             Section {
                 ForEach(Array(app.route.enumerated()), id: \.offset) { i, e in row(e, index: i) }

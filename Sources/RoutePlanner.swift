@@ -222,6 +222,7 @@ struct RoutePlanSection: View {
                 Text("VFR").tag("VFR"); Text("IFR").tag("IFR")
             }
             .pickerStyle(.segmented)
+            DepartureTimeRow()
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(app.route.map(\.id).joined(separator: " → ")).font(.headline.monospaced())
@@ -244,6 +245,8 @@ struct RoutePlanSection: View {
                     stat("Time", RoutePlanner.hm(opt.minutes))
                     stat("Fuel", String(format: "%.1f gal", opt.fuel))
                 }
+                Text("Depart \(DepartureTimeRow.clock(app.plannedDeparture)) · arrive \(DepartureTimeRow.clock(app.plannedDeparture.addingTimeInterval(opt.minutes * 60)))")
+                    .font(.caption).foregroundStyle(.secondary)
                 if opt.belowMinimum, let m = ifrMin.routeMinimum {
                     Label("Below the 91.177 minimum for this route (\(m.formatted()) ft)", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption).foregroundStyle(.red)
@@ -376,10 +379,7 @@ struct AltitudeOptimizerView: View {
                                      profile: aircraft.profile, winds: winds, ifr: ifr, ifrMinimum: IFRMinimumStore.shared.routeMinimum)
         List {
             Section {
-                Picker("Departure", selection: $winds.departureOffset) {
-                    Text("Now").tag(0); Text("+3 h").tag(3); Text("+6 h").tag(6); Text("+12 h").tag(12)
-                }
-                .pickerStyle(.segmented)
+                DepartureTimeRow()
                 Button {
                     Task { await winds.load(points: RoutePlanner.samplePoints(app.route), force: true) }
                 } label: {
@@ -395,9 +395,6 @@ struct AltitudeOptimizerView: View {
                 Text("Winds aloft")
             } footer: {
                 Text(winds.status ?? winds.header.map { "\($0). AWC discontinued the FB winds-aloft tables with the NAM retirement and recommends GFA winds, which have no data feed; these GFS/HRRR model winds are computed at each altitude." } ?? "Not loaded yet")
-            }
-            .onChange(of: winds.departureOffset) { _ in
-                Task { await winds.load(points: RoutePlanner.samplePoints(app.route), force: true) }
             }
             if let p = plan {
                 Section {

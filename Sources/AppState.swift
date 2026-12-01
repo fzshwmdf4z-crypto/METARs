@@ -28,6 +28,16 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(flightRules, forKey: "flightRules") }
     }
     @Published var approach: SelectedApproach?
+    /// Planned departure time; nil means "now". Drives winds aloft, forecast weather and daylight along the route.
+    @Published var departureTime: Date? = UserDefaults.standard.object(forKey: "departureTime") as? Date {
+        didSet { UserDefaults.standard.set(departureTime, forKey: "departureTime") }
+    }
+    /// The departure time to plan with: the set time, or now once it's more than an hour in the past.
+    var plannedDeparture: Date {
+        if let d = departureTime, d > Date().addingTimeInterval(-3600) { return d }
+        return Date()
+    }
+    var departureIsFuture: Bool { plannedDeparture.timeIntervalSinceNow > 45 * 60 }
 
     struct SelectedApproach: Equatable {
         let airport: String, id: String, name: String

@@ -16,8 +16,6 @@ final class WindsStore: ObservableObject {
     @Published private(set) var fetched: Date?
     @Published private(set) var loading = false
     @Published var status: String?
-    /// Departure offset in hours from now (0, 3, 6, 12).
-    @Published var departureOffset = 0
     private var lastKey = ""
 
     static let pressureLevels = [1000, 975, 950, 925, 900, 850, 800, 750, 700, 650, 600]
@@ -33,7 +31,7 @@ final class WindsStore: ObservableObject {
         var seen = Set<String>()
         let pts = points.filter { seen.insert(String(format: "%.1f,%.1f", $0.latitude, $0.longitude)).inserted }.prefix(20)
         guard !pts.isEmpty else { return }
-        let key = pts.map { String(format: "%.1f,%.1f", $0.latitude, $0.longitude) }.joined(separator: ";") + "|\(departureOffset)"
+        let key = pts.map { String(format: "%.1f,%.1f", $0.latitude, $0.longitude) }.joined(separator: ";") + "|\(Int(AppState.shared.plannedDeparture.timeIntervalSince1970 / 3600))"
         if !force, key == lastKey, let f = fetched, Date().timeIntervalSince(f) < 1800 { return }
         loading = true
         defer { loading = false }
@@ -48,7 +46,7 @@ final class WindsStore: ObservableObject {
             URLQueryItem(name: "hourly", value: vars.joined(separator: ",")),
             URLQueryItem(name: "wind_speed_unit", value: "kn"),
             URLQueryItem(name: "timezone", value: "GMT"),
-            URLQueryItem(name: "forecast_days", value: "2")
+            URLQueryItem(name: "forecast_days", value: String(min(16, max(2, Int(AppState.shared.plannedDeparture.timeIntervalSinceNow / 86400) + 2))))
         ]
         do {
             var req = URLRequest(url: comps.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
@@ -60,7 +58,7 @@ final class WindsStore: ObservableObject {
             }
             let json = try JSONSerialization.jsonObject(with: data)
             let blocks: [[String: Any]] = (json as? [[String: Any]]) ?? [(json as? [String: Any]) ?? [:]]
-            let target = Date().addingTimeInterval(Double(departureOffset) * 3600)
+            let target = AppState.shared.plannedDeparture
             var out: [Profile] = []
             var valid: Date?
             for (i, b) in blocks.enumerated() where i < pts.count {
