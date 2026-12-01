@@ -679,7 +679,28 @@ struct TerrainProfileView: View {
         return alt.map { (p.along, $0) }
     }
 
+    @Environment(\.verticalSizeClass) private var verticalSize
+
     var body: some View {
+        if verticalSize == .compact && app.route.count >= 2 {
+            // Landscape: just the chart, edge to edge, for exploring.
+            ProfileChart(store: store, flight: flightProfile(), cruise: cruise, window: window,
+                         lines: lines.intersection(availableLines), plane: plane, showAirspace: showAirspace)
+                .background(Color(white: 0.06))
+                .contentShape(Rectangle())
+                .gesture(zoomPan)
+                .onTapGesture(count: 2) { withAnimation { zoom = 1; lastZoom = 1; center = nil; lastCenter = nil } }
+                .ignoresSafeArea(edges: [.top, .bottom])
+                .padding(.horizontal, 4)
+                .toolbar(.hidden, for: .tabBar)
+                .statusBarHidden()
+                .task(id: app.route.map(\.id).joined()) { await store.load(app.route) }
+        } else {
+            portrait
+        }
+    }
+
+    private var portrait: some View {
         NavigationStack {
             Group {
                 if app.route.count < 2 {

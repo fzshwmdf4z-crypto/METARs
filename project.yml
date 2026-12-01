@@ -25,7 +25,7 @@ targets:
         BuildTimestamp: "$(BUILD_TIMESTAMP)"
         BuildCommit: "$(BUILD_COMMIT)"
         NSLocationWhenInUseUsageDescription: "Shows your position on georeferenced airport diagrams, approach charts and the weather map."
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tom.metars

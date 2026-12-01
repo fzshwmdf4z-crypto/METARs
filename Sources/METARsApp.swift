@@ -1,7 +1,26 @@
 import SwiftUI
 
+/// Portrait everywhere except the Terrain tab, which can rotate to a full-screen profile.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var landscapeAllowed = false
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.landscapeAllowed ? .allButUpsideDown : .portrait
+    }
+}
+
+enum OrientationLock {
+    @MainActor static func allowLandscape(_ on: Bool) {
+        AppDelegate.landscapeAllowed = on
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if !on { scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in } }
+        }
+    }
+}
+
 @main
 struct METARsApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     var body: some Scene {
         WindowGroup { RootView() }
     }
@@ -29,7 +48,10 @@ struct RootView: View {
                 .tag(AppState.Tab.airports)
         }
         .sheet(isPresented: $app.showAbout) { AboutView() }
-        .onChange(of: app.tab) { t in if t == .about { app.tab = .metars; app.showAbout = true } }
+        .onChange(of: app.tab) { t in
+            if t == .about { app.tab = .metars; app.showAbout = true }
+            OrientationLock.allowLandscape(t == .terrain)
+        }
         .task {
             _ = NetworkModeStore.shared   // start watching the network path
             _ = ChartDownloadStore.shared // scan saved chart tiles
