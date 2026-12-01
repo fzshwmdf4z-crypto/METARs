@@ -241,6 +241,34 @@ def rcag(tag):
     print("RCAG sites/freqs:", len(out), [x for x in out if x[1] in ("LAKE GEORGE", "SARANAC LAKE")][:6], flush=True)
     return out
 
+def moca(tag):
+    """MOCA (minimum obstruction clearance altitude) per airway segment from NASR AWY CSV: {"V14": {"FROM>TO": moca}}."""
+    g = group(tag, "AWY")
+    for k, rows in g.items():
+        print("AWY table", k, len(rows), list(rows[0].keys())[:30] if rows else None, flush=True)
+    tbl = next((rows for k, rows in g.items() if rows and any("OBSTN" in c or "MOCA" in c for c in rows[0].keys())), None)
+    if not tbl:
+        print("AWY: no MOCA column found", flush=True); return {}
+    cols = list(tbl[0].keys())
+    mcol = next(c for c in cols if "OBSTN" in c or "MOCA" in c)
+    awy = next((c for c in cols if c in ("AWY_ID", "AWY_DESIGNATION", "REGULATORY_AWY_ID")), None) or next(c for c in cols if "AWY" in c and "ID" in c)
+    fcol = next((c for c in cols if c.startswith("FROM_POINT")), None) or next((c for c in cols if c == "POINT_ID"), None)
+    tcol = next((c for c in cols if c.startswith("TO_POINT")), None)
+    print("AWY columns used:", awy, fcol, tcol, mcol, "sample:", {k: tbl[0][k] for k in (awy, fcol, tcol, mcol) if k}, flush=True)
+    out = collections.defaultdict(dict)
+    rows = tbl
+    for i, r in enumerate(rows):
+        v = (r.get(mcol) or "").strip()
+        if not v.isdigit(): continue
+        a, f = r.get(awy, "").strip(), (r.get(fcol) or "").strip()
+        t = (r.get(tcol) or "").strip() if tcol else ""
+        if not t and i + 1 < len(rows) and rows[i + 1].get(awy, "").strip() == a:
+            t = (rows[i + 1].get(fcol) or "").strip()
+        if a and f and t:
+            out[a][f + ">" + t] = int(v)
+    print("MOCA airways:", len(out), "V14 sample:", list(out.get("V14", {}).items())[:4], flush=True)
+    return dict(out)
+
 def f_(v):
     try: return round(float(v), 5)
     except (TypeError, ValueError): return None
@@ -293,10 +321,14 @@ def main():
         cls, src = airspace(), "FAA AIS Class_Airspace service"
     s = sua()
     centers = {"sites": rcag(tag), "names": {b["id"]: b["name"] for b in a}}
+    try:
+        mo = moca(tag)
+    except Exception as e:
+        import traceback; traceback.print_exc(); mo = {}
     e5 = [x for x in cls if "E5" in (x["t"] or "").upper()]
     cls = [x for x in cls if "E5" not in (x["t"] or "").upper()]
     pack(n, "navaids.zlib"); pack(fx, "fixes.zlib"); pack(a, "artcc.zlib"); pack(cls, "airspace.zlib")
-    pack(e5, "classe5.zlib"); pack(s, "sua.zlib"); pack(centers, "centers.zlib")
+    pack(e5, "classe5.zlib"); pack(s, "sua.zlib"); pack(centers, "centers.zlib"); pack(mo, "moca.zlib")
     meta = {"effective": eff.isoformat(), "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "navaids": len(n), "fixes": len(fx), "artcc": len(a), "airspace": len(cls), "airspaceSource": src, "sua": len(s), "classE5": len(e5), "rcag": len(centers["sites"])}
     import cifp_build

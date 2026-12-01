@@ -103,12 +103,36 @@ def cifp(eff):
 
     # Pass 2: approaches (PF), airways (ER), Grid MORA / OROCA (AS).
     appr = collections.defaultdict(lambda: collections.OrderedDict())
+    msa = collections.defaultdict(list)          # airport -> [{"center","lat","lon","sectors":[[from,to,altFt,radiusNM],...]}]
     airways = collections.defaultdict(list)
     oroca = {}
     missing = 0
     for l in lines:
         if len(l) < 100 or l[0] != "S": continue
         sec, sub = l[4], l[5]
+        if sec == "P" and l[12] == "S":
+            # Minimum Sector Altitude (ARINC 424 5.215): center fix, then up to 7 sectors of
+            # bearing-from(3) bearing-to(3) altitude(3, hundreds ft) radius(2, NM) starting col 43.
+            if l[38] not in "01": continue
+            apt, center = l[6:10].strip(), l[13:18].strip()
+            c = terminal.get((apt, center)) or navaid.get((center, l[18:20])) or navaid.get((center, l[19:21])) \
+                or enroute.get((center, l[18:20])) or runway.get((apt, center))
+            if not c and center.startswith("RW"): c = runway.get((apt, center))
+            if not c:
+                c = next((v for (a, i), v in runway.items() if a == apt), None)   # fall back to the airport's runways
+            secs = []
+            for k in range(7):
+                s0 = 42 + 11 * k
+                chunk = l[s0:s0 + 11]
+                if len(chunk) < 11 or not chunk.strip(): continue
+                try:
+                    b1, b2, a, r = int(chunk[0:3]), int(chunk[3:6]), int(chunk[6:9]), int(chunk[9:11] or 25)
+                except ValueError:
+                    continue
+                secs.append([b1, b2, a * 100, r or 25])
+            if c and secs:
+                msa[apt].append({"center": center, "lat": c[0], "lon": c[1], "sectors": secs, "magnetic": l[119:120] != "T"})
+            continue
         if sec == "P" and l[12] == "F":
             if l[38] not in "01": continue                    # continuation records
             apt, pid, rtype, trans = l[6:10].strip(), l[13:19].strip(), l[19], l[20:25].strip()
@@ -168,7 +192,7 @@ def cifp(eff):
                 segs.append(cur); cur = []
         if cur: segs.append(cur)
         out_awy[rid] = [s for s in segs if len(s) > 1]
-    return out_appr, out_awy, oroca
+    return out_appr, out_awy, oroca, dict(msa)
 
 def prefroutes():
     text = get("https://www.fly.faa.gov/rmt/data_file/prefroutes_db.csv").decode("utf-8-sig", errors="replace")
@@ -180,8 +204,9 @@ def prefroutes():
 
 def main(eff):
     os.makedirs("aero", exist_ok=True)
-    appr, awy, oroca = cifp(eff)
-    pack(appr, "approaches.zlib"); pack(awy, "airways.zlib"); pack(oroca, "oroca.zlib")
+    appr, awy, oroca, msa = cifp(eff)
+    pack(appr, "approaches.zlib"); pack(awy, "airways.zlib"); pack(oroca, "oroca.zlib"); pack(msa, "msa.zlib")
+    for k in ("KALB", "KBED", "KSCH", "5B2", "KLKP"): print("MSA", k, msa.get(k))
     pr = prefroutes()
     pack(pr, "prefroutes.zlib")
     # Spot checks
@@ -192,7 +217,7 @@ def main(eff):
         print(a, [[(f[0], f[3]) for f in s][:8] for s in awy.get(a, [])][:2])
     print("OROCA N42W074", oroca.get("N42W074"), "N44W074", oroca.get("N44W074"), "cells", len(oroca))
     print([r for r in pr if r[0] == "ALB" and r[2] in ("BOS", "JFK")][:3])
-    return {"approachAirports": len(appr), "airways": len(awy), "orocaCells": len(oroca), "prefRoutes": len(pr)}
+    return {"approachAirports": len(appr), "airways": len(awy), "orocaCells": len(oroca), "prefRoutes": len(pr), "msaAirports": len(msa)}
 
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(__file__))
