@@ -980,9 +980,8 @@ struct RadialMenu: View {
                         .foregroundStyle(.white)
                 }
                 if let d = distanceText {
-                    Text(d).font(.system(size: 9, weight: .heavy).monospacedDigit())
-                        .foregroundStyle(.black)
-                        .offset(y: -inner + 8)
+                    // Follows the white ring (outer radius inner-2, dark disc radius inner-16): centred on its midline.
+                    ArcText(text: d, radius: inner - 9, fontSize: 8.5)
                 }
             }
             .frame(width: inner * 2 - 4, height: inner * 2 - 4)
@@ -1038,6 +1037,42 @@ struct RadialMenu: View {
         if let m = try? await MetarService.fetch([NASRStore.metarID(target.entry)]).first {
             category = m.flightCategory
         }
+    }
+}
+
+/// Text laid along the top of a circle, each character rotated to the arc, centred at 12 o'clock.
+struct ArcText: View {
+    let text: String
+    let radius: CGFloat
+    var fontSize: CGFloat = 8.5
+
+    private var font: UIFont { .monospacedDigitSystemFont(ofSize: fontSize, weight: .heavy) }
+
+    /// Angle (radians) taken by each character at this radius, plus small letter spacing.
+    private var glyphs: [(Character, CGFloat)] {
+        text.map { ch in
+            let w = (String(ch) as NSString).size(withAttributes: [.font: font]).width + 0.4
+            return (ch, w / radius)
+        }
+    }
+
+    var body: some View {
+        let g = glyphs
+        let total = g.reduce(0) { $0 + $1.1 }
+        // If it would wrap past the sides, the caller's text is too long; clamp to the top 200°.
+        let scale: CGFloat = total > .pi * 1.1 ? (.pi * 1.1) / total : 1
+        ZStack {
+            ForEach(Array(g.enumerated()), id: \.offset) { i, item in
+                let before = g.prefix(i).reduce(0) { $0 + $1.1 } * scale
+                let angle = -total * scale / 2 + before + item.1 * scale / 2
+                Text(String(item.0))
+                    .font(Font(font))
+                    .foregroundStyle(.black)
+                    .rotationEffect(.radians(Double(angle)))
+                    .offset(x: sin(angle) * radius, y: -cos(angle) * radius)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
