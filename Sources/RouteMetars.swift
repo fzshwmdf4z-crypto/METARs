@@ -1,25 +1,34 @@
 import SwiftUI
 import CoreLocation
 
-/// METARs within 50 NM either side of the route (departure and destination included), in route order;
-/// or, for a single airport, every METAR within 50 NM of it, nearest first.
+/// The Route tab's METARs, and only for what's being planned right now:
+/// - a route: the departure's METAR first, the destination's last, and in between only reporting
+///   stations along the way (within 50 NM of the route and between its two ends), in route order;
+/// - a single airport, navaid or fix: every METAR within 50 NM of it, nearest first.
 struct RouteMetarsSection: View {
     let route: [NASRIndexEntry]
     let single: NASRIndexEntry?
+    /// Bumped by the Route tab's refresh button / pull to refresh.
+    var reloadToken = 0
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
+    @ObservedObject private var datis = DATISStore.shared
     @ObservedObject private var net = NetworkModeStore.shared
     @State private var waiting = false        // wanted while offline; retried when a connection returns
     @State private var rows: [(metar: Metar, detail: String)] = []
+    @State private var notes: [String] = []   // e.g. "No METAR at 5B2 (departure)"
     @State private var loading = false
     @State private var failed: String?
+    @State private var datisStation: StationID?
+    @State private var updated: Date?
 
     static let radiusNM = 50.0
 
-    private var key: String { route.count >= 2 ? route.map(\.id).joined(separator: ",") : single?.id ?? "" }
+    private var isRoute: Bool { route.count >= 2 }
+    private var key: String { isRoute ? route.map(\.id).joined(separator: ",") : single?.id ?? "" }
 
     var body: some View {
-        if route.count >= 2 || single != nil {
+        if isRoute || single != nil {
             Section {
                 if loading && rows.isEmpty {
                     HStack {
@@ -29,40 +38,74 @@ struct RouteMetarsSection: View {
                     }
                 }
                 if waiting {
-                    Text("No internet connection. METARs along the route will be pulled when a connection is available.")
+                    Text("No internet connection. METARs will be pulled when a connection is available.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button { Task { await load() } } label: { Label("Pull METARs", systemImage: "arrow.clockwise") }
                         .disabled(!net.connected || loading)
                 }
                 if let failed { Text(failed).font(.caption).foregroundStyle(.red) }
-                if !loading && !waiting && rows.isEmpty && failed == nil { Text("No METARs within 50 NM").foregroundStyle(.secondary) }
-                ForEach(rows, id: \.metar.icaoId) { r in
-                    let content = VStack(alignment: .leading, spacing: 2) {
-                        MetarRow(metar: r.metar)
-                        Text(r.detail).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    if let e = nasr.resolve(r.metar.icaoId) {
-                        NavigationLink { AirportInfoView(entry: e, nasr: nasr, tpp: tpp) } label: { content }
-                    } else {
-                        content
-                    }
+                if !loading && !waiting && rows.isEmpty && failed == nil {
+                    Text(isRoute ? "No METARs along this route" : "No METARs within 50 NM").foregroundStyle(.secondary)
                 }
+                ForEach(notes, id: \.self) { n in
+                    Label(n, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(rows, id: \.metar.icaoId) { r in row(r) }
             } header: {
                 HStack {
-                    Text(route.count >= 2 ? "METARs along route (±50 NM)" : "METARs within 50 NM of \(single?.id ?? "")")
+                    Text(title)
                     Spacer()
                     if !rows.isEmpty { Text("\(rows.count)") }
                 }
+            } footer: {
+                if let updated {
+                    Text("Updated \(updated.formatted(date: .omitted, time: .shortened)) · Pull down to refresh")
+                }
             }
-            // Re-runs when the route changes, and when the connection comes back.
-            .task(id: key + (net.connected ? "|on" : "|off")) { await load() }
+            .task(id: key + (net.connected ? "|on" : "|off") + "|\(reloadToken)") { await load() }
+            .sheet(item: $datisStation) { s in
+                NavigationStack {
+                    DATISView(station: s.id)
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { datisStation = nil } } }
+                }
+                .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private var title: String {
+        if isRoute, let a = route.first, let b = route.last { return "METARs \(a.id) → \(b.id) (±50 NM)" }
+        return "METARs within 50 NM of \(single?.id ?? "")"
+    }
+
+    @ViewBuilder private func row(_ r: (metar: Metar, detail: String)) -> some View {
+        let content = VStack(alignment: .leading, spacing: 2) {
+            MetarRow(metar: r.metar)
+            Text(r.detail).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        HStack(alignment: .top) {
+            if let e = nasr.resolve(r.metar.icaoId) {
+                NavigationLink { AirportInfoView(entry: e, nasr: nasr, tpp: tpp) } label: { content }
+            } else {
+                content
+            }
+            if datis.has(r.metar.icaoId) {
+                Button { datisStation = StationID(id: r.metar.icaoId) } label: {
+                    Text("D-ATIS")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+                .padding(.top, 2)
+            }
         }
     }
 
     private func load() async {
         guard NetGate.allows(.metar) else { failed = "Weather is off in constrained network mode."; return }
-        let pts = route.count >= 2 ? route.compactMap(\.coordinate) : (single?.coordinate).map { [$0] } ?? []
-        guard !pts.isEmpty else { rows = []; return }
+        let pts = isRoute ? route.compactMap(\.coordinate) : (single?.coordinate).map { [$0] } ?? []
+        guard !pts.isEmpty else { rows = []; notes = []; return }
         guard net.connected else { waiting = true; failed = nil; return }
         loading = true
         defer { loading = false }
@@ -76,39 +119,8 @@ struct RouteMetarsSection: View {
             let ms = try await MetarService.fetch(query: [URLQueryItem(name: "bbox", value: box)])
             failed = nil
             waiting = false
-            if pts.count >= 2 {
-                let legs = RouteGeometry.legs(pts)
-                var out: [(Metar, Double, Double, String)] = []           // metar, along, off, detail
-                for m in ms {
-                    guard let la = m.lat, let lo = m.lon else { continue }
-                    let c = CLLocationCoordinate2D(latitude: la, longitude: lo)
-                    var best: (off: Double, along: Double, side: Double)? = nil
-                    for l in legs {
-                        let off = IFRMinimumStore.distanceToLegNM(c, l.a, l.b)
-                        if off < (best?.off ?? .infinity) {
-                            let t = HSINav.trackDistances(c, l.a, l.b)
-                            best = (off, l.start + min(max(t.along, 0), l.length), t.xtk)
-                        }
-                    }
-                    guard let b = best, b.off <= Self.radiusNM else { continue }
-                    let side = b.off < 2 ? "on route" : "\(Int(b.off.rounded())) NM \(b.side >= 0 ? "right" : "left")"
-                    out.append((m, b.along, b.off, "\(Int(b.along.rounded())) NM along route · \(side)"))
-                }
-                rows = out.sorted { $0.1 < $1.1 }.map { (metar: $0.0, detail: $0.3) }
-            } else if let c = pts.first {
-                var out: [(Metar, Double, String)] = []
-                for m in ms {
-                    guard let la = m.lat, let lo = m.lon else { continue }
-                    let p = CLLocationCoordinate2D(latitude: la, longitude: lo)
-                    let d = RouteGeometry.nm(c, p)
-                    guard d <= Self.radiusNM else { continue }
-                    let brg = RoutePlanner.bearing(c, p)
-                    let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-                    let detail = d < 1 ? "at the field" : "\(Int(d.rounded())) NM \(dirs[Int((brg + 22.5) / 45) % 8]) of \(single?.id ?? "")"
-                    out.append((m, d, detail))
-                }
-                rows = out.sorted { $0.1 < $1.1 }.map { (metar: $0.0, detail: $0.2) }
-            }
+            updated = Date()
+            if isRoute { buildRoute(ms, pts) } else if let c = pts.first { buildSingle(ms, c) }
         } catch is NetGate.Offline {
             waiting = true
         } catch let err as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
@@ -118,5 +130,62 @@ struct RouteMetarsSection: View {
         } catch {
             failed = error.localizedDescription
         }
+    }
+
+    /// Departure first, destination last, en-route stations between them in route order.
+    private func buildRoute(_ ms: [Metar], _ pts: [CLLocationCoordinate2D]) {
+        guard let dep = route.first, let dest = route.last else { return }
+        let legs = RouteGeometry.legs(pts)
+        let total = legs.last.map { $0.start + $0.length } ?? 0
+        let depID = dep.isAirport ? NASRStore.metarID(dep) : nil
+        let destID = dest.isAirport ? NASRStore.metarID(dest) : nil
+        var first: (Metar, String)?
+        var last: (Metar, String)?
+        var middle: [(Metar, Double, String)] = []            // metar, along-route NM, detail
+        for m in ms {
+            if m.icaoId == depID { first = (m, "Departure"); continue }
+            if m.icaoId == destID { last = (m, "Destination"); continue }
+            guard let la = m.lat, let lo = m.lon else { continue }
+            let c = CLLocationCoordinate2D(latitude: la, longitude: lo)
+            var best: (off: Double, along: Double, side: Double)? = nil
+            for l in legs {
+                let off = IFRMinimumStore.distanceToLegNM(c, l.a, l.b)
+                if off < (best?.off ?? .infinity) {
+                    let t = HSINav.trackDistances(c, l.a, l.b)
+                    best = (off, l.start + t.along, t.xtk)        // not clamped: < 0 is behind, > total is past
+                }
+            }
+            // En route only: within the corridor and between the two ends (not behind the departure or
+            // beyond the destination).
+            guard let b = best, b.off <= Self.radiusNM, b.along >= 0, b.along <= total else { continue }
+            let side = b.off < 2 ? "on route" : "\(Int(b.off.rounded())) NM \(b.side >= 0 ? "right" : "left")"
+            middle.append((m, b.along, "\(Int(b.along.rounded())) NM along route · \(side)"))
+        }
+        var out: [(metar: Metar, detail: String)] = []
+        var n: [String] = []
+        if let f = first { out.append((f.0, f.1)) } else { n.append("No METAR at \(dep.id) (departure)") }
+        out += middle.sorted { $0.1 < $1.1 }.map { (metar: $0.0, detail: $0.2) }
+        if let l = last { out.append((l.0, l.1)) } else if dest.id != dep.id { n.append("No METAR at \(dest.id) (destination)") }
+        rows = out
+        notes = n
+    }
+
+    /// Everything within 50 NM of one airport, navaid or fix, nearest first.
+    private func buildSingle(_ ms: [Metar], _ c: CLLocationCoordinate2D) {
+        guard let s = single else { return }
+        let ownID = s.isAirport ? NASRStore.metarID(s) : nil
+        var out: [(Metar, Double, String)] = []
+        for m in ms {
+            guard let la = m.lat, let lo = m.lon else { continue }
+            let p = CLLocationCoordinate2D(latitude: la, longitude: lo)
+            let d = RouteGeometry.nm(c, p)
+            guard d <= Self.radiusNM else { continue }
+            let brg = RoutePlanner.bearing(c, p)
+            let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+            let detail = m.icaoId == ownID || d < 1 ? "at \(s.id)" : "\(Int(d.rounded())) NM \(dirs[Int((brg + 22.5) / 45) % 8]) of \(s.id)"
+            out.append((m, m.icaoId == ownID ? -1 : d, detail))
+        }
+        rows = out.sorted { $0.1 < $1.1 }.map { (metar: $0.0, detail: $0.2) }
+        notes = s.isAirport && !out.contains(where: { $0.0.icaoId == ownID }) ? ["No METAR at \(s.id); nearest stations shown"] : []
     }
 }
