@@ -51,6 +51,11 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     // like Connext, can be worked out from a copied log without turning on "Log packets".
     private var rawLogged = 0
     private var packetsLogged = 0
+    /// Garmin Connext session (com.garmin.connext). Its message format isn't public and differs from the
+    /// community-documented protocol, so for now the app only listens and logs everything it receives.
+    private var connextMode = false
+    private var connextBytes = 0
+    private var connextChunks = 0
     private var stage = 0          // handshake stages, then 10 = packet-size phase, 20 = running
     private var seen = Set<String>()
     private var remoteVersion: [UInt8] = []
@@ -179,13 +184,19 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         addLog("Session opened on \(proto) (\(acc.name), fw \(acc.firmwareRevision))")
         lastAttempt = "\(stamp): session opened, handshaking…"
         session = s
+        connextMode = proto == GDL39.connext
+        connextBytes = 0
+        connextChunks = 0
         resetProtocolState()
         for st in [s.inputStream, s.outputStream].compactMap({ $0 }) as [Stream] {
             st.delegate = self
             st.schedule(in: .main, forMode: .default)
             st.open()
         }
-        status = .handshake("waiting for GDL 39")
+        status = connextMode ? .handshake("Connext learning mode, listening…") : .handshake("waiting for GDL 39")
+        if connextMode {
+            addLog("Connext: the message format isn't public yet, so the app listens and logs everything. Leave this screen open for 2–3 minutes; tilt and turn the GDL 39 slowly part way through; then tap Copy log.")
+        }
         loopTask = Task { [weak self] in await self?.runLoop() }
     }
 
@@ -277,6 +288,17 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     // MARK: Inbound
 
     private func ingest(_ bytes: [UInt8]) {
+        if connextMode {
+            connextBytes += bytes.count
+            connextChunks += 1
+            status = .handshake("Connext learning mode: \(connextChunks) messages, \(connextBytes) bytes")
+            if connextBytes <= 96_000 {
+                for i in stride(from: 0, to: bytes.count, by: 64) {
+                    addLog("cx ← [\(bytes.count)] \(hex(bytes[i..<min(i + 64, bytes.count)]))")
+                }
+            }
+            return        // not the community protocol; don't feed the old decoder
+        }
         if rawLogged < 1536 {
             let take = Array(bytes.prefix(1536 - rawLogged))
             rawLogged += take.count
@@ -492,7 +514,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if !status.isConnected {
                 if stage == 11 { sendRaw(GDL39.packetSizeFinalizeRaw) }   // keep nudging until acked (as in the reference client)
-                if Date().timeIntervalSince(handshakeStarted) > 25, case .handshake(let s) = status {
+                if !connextMode, Date().timeIntervalSince(handshakeStarted) > 25, case .handshake(let s) = status {
                     disconnect(reason: "Handshake timed out (\(s)). The GDL 39 didn't answer as expected. Make sure no other app or device is connected to it, then tap Retry.")
                     lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): handshake timed out"
                     return
@@ -521,9 +543,9 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     func addLog(_ s: String) {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "HH:mm:ss.SSS"
         log.append("\(f.string(from: Date())) \(s)")
-        if log.count > 800 { log.removeFirst(log.count - 800) }
+        if log.count > 4000 { log.removeFirst(log.count - 4000) }
     }
 
     private func hex<S: Sequence>(_ b: S) -> String where S.Element == UInt8 {
