@@ -207,6 +207,9 @@ final class NetworkModeStore: ObservableObject {
             NetGate.slowLink = ultra
             Task { @MainActor in
                 guard let self else { return }
+                if name != self.interface || ok != self.connected || ultra != self.ultraConstrained || low != self.lowDataMode {
+                    AppLog.shared.log("NET", "\(name)\(ok ? "" : " (no path)")\(ultra ? " · satellite/ultra-constrained" : "")\(low ? " · low data" : "")\(exp ? " · expensive" : "")")
+                }
                 self.ultraConstrained = ultra
                 self.lowDataMode = low
                 self.expensive = exp

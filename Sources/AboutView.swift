@@ -120,6 +120,8 @@ struct AboutView: View {
 
                 ExternalGPSSection()
 
+                LogCaptureSection()
+
                 nasrSection
                 datisSection
                 AeroDataSection()

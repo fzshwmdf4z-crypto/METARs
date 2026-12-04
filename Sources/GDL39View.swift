@@ -4,6 +4,7 @@ import SwiftUI
 struct GDL39View: View {
     @ObservedObject private var gdl = GDL39Manager.shared
     @ObservedObject private var tracker = LocationTracker.shared
+    @ObservedObject private var appLog = AppLog.shared
 
     var body: some View {
         List {
@@ -119,6 +120,12 @@ struct GDL39View: View {
                     UIPasteboard.general.string = gdl.log.joined(separator: "\n")
                 } label: { Label("Copy log", systemImage: "doc.on.doc") }
                     .disabled(gdl.log.isEmpty)
+                Toggle("Capture full log to file", isOn: Binding(get: { appLog.capturing },
+                                                                  set: { appLog.setCapturing($0) }))
+                if let url = appLog.fileURL {
+                    ShareLink(item: url) { Label("Share log file", systemImage: "square.and.arrow.up") }
+                        .simultaneousGesture(TapGesture().onEnded { appLog.flush() })
+                }
                 DisclosureGroup("Log (\(gdl.log.count))") {
                     ForEach(Array(gdl.log.suffix(150).enumerated().reversed()), id: \.offset) { _, line in
                         Text(line).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)

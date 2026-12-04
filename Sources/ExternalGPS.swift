@@ -19,7 +19,9 @@ final class ExternalGPSManager: NSObject, ObservableObject, StreamDelegate {
     ]
 
     @Published private(set) var deviceName: String?
-    @Published private(set) var status = "No external GPS connected"
+    @Published private(set) var status = "No external GPS connected" {
+        didSet { if status != oldValue { AppLog.shared.log("EXTGPS", status) } }
+    }
     @Published private(set) var fix = GDL39.Fix()
     @Published private(set) var lastFix: Date?
     @AppStorage("extGPSEnabled") var enabled = true
@@ -62,6 +64,7 @@ final class ExternalGPSManager: NSObject, ObservableObject, StreamDelegate {
         session = s
         sourceName = match.name
         deviceName = "\(acc.name) (\(acc.modelNumber), fw \(acc.firmwareRevision))"
+        AppLog.shared.log("EXTGPS", "session on \(match.proto): \(acc.name) by \(acc.manufacturer), model \(acc.modelNumber), fw \(acc.firmwareRevision)")
         status = "Connected, waiting for a GPS fix"
         lineBuffer = []
         for st in [s.inputStream, s.outputStream].compactMap({ $0 }) as [Stream] {
