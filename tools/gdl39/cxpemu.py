@@ -11,11 +11,14 @@ class Emu:
         self.base=base; self.verbose=verbose
         self.elf=ELFFile(open(path,'rb'))
         self.mu=Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        # enable VFP/NEON (the lib uses hardware float); else vldr/vcvt = invalid insn
+        self.mu.reg_write(UC_ARM_REG_C1_C0_2, self.mu.reg_read(UC_ARM_REG_C1_C0_2) | (0xf<<20))
+        self.mu.reg_write(UC_ARM_REG_FPEXC, 0x40000000)
         self.STACK=0x70000000; self.STACK_SZ=0x200000
         self.HEAP=0x60000000;  self.HEAP_SZ=0x800000; self.heap_ptr=self.HEAP
         self.TRAP=0x50000000;  self.TRAP_SZ=0x4000
         self.STOP=0xAAAA0000
-        self.trap_by_name={}; self.name_by_trap={}
+        self.trap_by_name={}; self.name_by_trap={}; self._resume=None; self.stubs={}
         self._map_image(); self._map_aux(); self._symbols(); self._relocate(); self._hooks()
     # ---- memory ----
     def _map_image(self):
@@ -47,6 +50,13 @@ class Emu:
         for s in self.syms:
             if s.name and s['st_shndx']=='SHN_UNDEF' and s.name not in self.trap_by_name:
                 self.trap_by_name[s.name]=t; self.name_by_trap[t]=s.name; t+=4
+    def _cstr(self, addr, maxn=0x1000):
+        out=b''
+        while len(out)<maxn:
+            c=bytes(self.mu.mem_read(addr+len(out),1))
+            if c==b'\x00': break
+            out+=c
+        return out
     def r32(self,a): return struct.unpack('<I', self.mu.mem_read(a,4))[0]
     def w32(self,a,v): self.mu.mem_write(a, struct.pack('<I', v&0xffffffff))
     def _relocate(self):
@@ -71,17 +81,26 @@ class Emu:
     # ---- import hook ----
     def _hooks(self):
         self.mu.hook_add(UC_HOOK_CODE, self._code_hook)
+    def stub(self, *names, ret=0):
+        """Force internal functions (by symbol name) to return `ret` immediately."""
+        for n in names:
+            a=self.addr_of.get(n)
+            if a is not None: self.stubs[a]=ret
     def _code_hook(self, mu, addr, size, ud):
         if self.TRAP<=addr<self.TRAP+self.TRAP_SZ:
             nm=self.name_by_trap.get(addr) or self.name_by_trap.get(addr&~1)
             self._handle_import(nm)
-    def _ret(self, val=0):
+        elif addr in self.stubs:
+            self.native_return(self.stubs[addr])
+    def native_return(self, val=0):
+        """Return from an emulated native/callback stub: schedule a resume at LR
+        (Thumb) and stop the engine so call() can restart cleanly."""
         lr=self.mu.reg_read(UC_ARM_REG_LR)
         if val is not None: self.mu.reg_write(UC_ARM_REG_R0, val&0xffffffff)
-        # stay thumb
-        cpsr=self.mu.reg_read(UC_ARM_REG_CPSR)|(1<<5)
-        self.mu.reg_write(UC_ARM_REG_CPSR, cpsr)
-        self.mu.reg_write(UC_ARM_REG_PC, lr&~1)
+        self._resume=lr&~1
+        self.mu.emu_stop()
+    def _ret(self, val=0):
+        self.native_return(val)
     def _args(self,n=4):
         return [self.mu.reg_read(r) for r in (UC_ARM_REG_R0,UC_ARM_REG_R1,UC_ARM_REG_R2,UC_ARM_REG_R3)][:n]
     def _handle_import(self, nm):
@@ -96,19 +115,49 @@ class Emu:
         if nm in ('memset','__memset_chk'):
             self.mu.mem_write(a[0], bytes([a[1]&0xff])*a[2]); return self._ret(a[0])
         if nm in ('memcpy','__memcpy_chk','__aeabi_memcpy','__aeabi_memcpy4','__aeabi_memcpy8','memmove','__memmove_chk'):
-            self.mu.mem_write(a[0], self.mu.mem_read(a[1],a[2])); return self._ret(a[0])
-        if nm=='__aeabi_memclr':
+            self.mu.mem_write(a[0], bytes(self.mu.mem_read(a[1],a[2]))); return self._ret(a[0])
+        if nm in ('__aeabi_memclr','__aeabi_memclr4','__aeabi_memclr8'):
             self.mu.mem_write(a[0], b'\x00'*a[1]); return self._ret(a[0])
         if nm=='memcmp':
-            x=self.mu.mem_read(a[0],a[2]); y=self.mu.mem_read(a[1],a[2])
+            x=bytes(self.mu.mem_read(a[0],a[2])); y=bytes(self.mu.mem_read(a[1],a[2]))
             return self._ret(0 if x==y else (1 if x>y else 0xffffffff))
+        if nm=='memchr':
+            buf=bytes(self.mu.mem_read(a[0],a[2])); i=buf.find(a[1]&0xff)
+            return self._ret(0 if i<0 else a[0]+i)
+        if nm in ('strncpy',):
+            src=self._cstr(a[1], a[2]); src=src[:a[2]]
+            self.mu.mem_write(a[0], src + b'\x00'*(a[2]-len(src))); return self._ret(a[0])
+        if nm in ('strlen','__strlen_chk'):
+            return self._ret(len(self._cstr(a[0])))
+        if nm in ('strcmp','strncmp'):
+            n=a[2] if nm=='strncmp' else 0x1000
+            x=self._cstr(a[0],n); y=self._cstr(a[1],n)
+            return self._ret(0 if x==y else (1 if x>y else 0xffffffff))
+        if nm in ('strcat','__strcat_chk'):
+            dst=self._cstr(a[0]); src=self._cstr(a[1])
+            self.mu.mem_write(a[0]+len(dst), src+b'\x00'); return self._ret(a[0])
+        if nm in ('strstr',):
+            h=self._cstr(a[0]); n=self._cstr(a[1]); i=h.find(n)
+            return self._ret(0 if i<0 else a[0]+i)
         if nm in ('__errno',):
             return self._ret(self.STOP & ~0xfff)  # a dummy writable errno slot
         if nm in ('__stack_chk_fail','abort','raise','__assert2'):
             raise RuntimeError("native abort via "+str(nm))
         if nm in ('time',): return self._ret(0x66000000)
         if nm in ('lrand48',): return self._ret(0x12345678)
-        if nm in ('srand48','__cxa_atexit','__cxa_finalize','gettimeofday','printf','fprintf',
+        if nm=='gettimeofday':
+            if a[0]: self.mu.mem_write(a[0], struct.pack('<II', 0x66000000, 0))
+            return self._ret(0)
+        # filesystem / NV storage: in-memory, empty (fresh, unbonded device)
+        if nm in ('access','stat'): return self._ret(0xffffffff)   # ENOENT
+        if nm=='fopen': return self._ret(0x7F000001)               # fake FILE* handle
+        if nm=='opendir': return self._ret(0)                      # NULL dir
+        if nm in ('fread','fgets','__fgets_chk','readdir'): return self._ret(0)  # EOF/empty
+        if nm=='fwrite': return self._ret(a[2])                    # pretend full write
+        if nm in ('fclose','fseek','fflush','closedir','close'): return self._ret(0)
+        if nm=='ftell': return self._ret(0)
+        if nm=='ferror': return self._ret(0)
+        if nm in ('srand48','__cxa_atexit','__cxa_finalize','printf','fprintf',
                   'dl_unwind_find_exidx','__stack_chk_guard'):
             return self._ret(0)
         # default: no-op returning 0
@@ -119,9 +168,17 @@ class Emu:
         for i,v in enumerate(args[:4]): self.mu.reg_write(regs[i], v&0xffffffff)
         self.mu.reg_write(UC_ARM_REG_SP, self.STACK+self.STACK_SZ-0x1000)
         self.mu.reg_write(UC_ARM_REG_LR, self.STOP|1)
-        start=(func_addr&~1)|1  # thumb
         self.mu.reg_write(UC_ARM_REG_CPSR, self.mu.reg_read(UC_ARM_REG_CPSR)|(1<<5))
-        self.mu.emu_start(func_addr|1, self.STOP, timeout=timeout)
+        pc=(func_addr&~1)|1  # thumb
+        # Run in segments: a trap handler calls native_return() -> sets _resume and
+        # emu_stop(); we then restart at the (Thumb) return address. Natural return
+        # lands on STOP with _resume still None.
+        while True:
+            self._resume=None
+            self.mu.emu_start(pc, self.STOP, timeout=timeout)
+            if self._resume is None:
+                break
+            pc=self._resume|1
         return self.mu.reg_read(UC_ARM_REG_R0)
 
 if __name__=='__main__':
