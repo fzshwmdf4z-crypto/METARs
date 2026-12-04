@@ -244,13 +244,13 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         lastTick = now
         if let r = rawMag {
             let m = magFilter.step(toward: r, dt: dt)
-            if magneticHeading.map({ HeadingFilter.diff($0, m) >= 0.3 }) ?? true { magneticHeading = m }
+            if magneticHeading.map({ HeadingFilter.diff($0, m) >= 1.0 }) ?? true { magneticHeading = m }
         }
         if let r = rawTrue {
             let h = trueFilter.step(toward: r, dt: dt)
             // In motion with the GDL 39, the airplane points along the GPS track instead (set in setExternal).
             if !(externalActive && (location?.speed ?? 0) > 2.5),
-               heading.map({ HeadingFilter.diff($0, h) >= 0.3 }) ?? true {
+               heading.map({ HeadingFilter.diff($0, h) >= 1.0 }) ?? true {
                 heading = h
             }
         }

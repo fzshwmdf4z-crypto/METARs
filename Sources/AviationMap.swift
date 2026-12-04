@@ -642,12 +642,23 @@ struct AviationMapView: UIViewRepresentable {
         var onNet: (NetAircraft) -> Void = { _ in }
         var onObstacle: (ObstacleInfo) -> Void = { _ in }
         var onUserPan: () -> Void = {}
-        /// A pinch/pan is in progress; don't move the camera under the user's fingers.
-        private var gestureActive = false
+        // Camera steering (follow / track-up) must never fight the user or flood the map with work:
+        // - no steering while a finger is on the map, and for a moment after it lifts;
+        // - at most 4 camera moves a second, and only for visible changes (> 1.5° or > 4 pt);
+        // - the expensive region work (aero layer, chart prefetch, weather) runs at most every
+        //   1.5 s for steering moves; user moves still get it right away.
+        private var lastUserTouch = Date.distantPast
+        private var lastSteer = Date.distantPast
+        private var steering = false
+        private var lastRegionWork = Date.distantPast
+        private var pendingRegionWork: DispatchWorkItem?
 
         /// Point the camera at `heading` and, when following, center it on `center`.
         func steerCamera(_ map: MKMapView, heading: Double, center: CLLocationCoordinate2D?) {
-            guard !gestureActive, map.bounds.width > 0 else { return }
+            guard map.bounds.width > 0 else { return }
+            if !userGestures(map).isEmpty { lastUserTouch = Date(); return }
+            let now = Date()
+            guard now.timeIntervalSince(lastUserTouch) > 1.0, now.timeIntervalSince(lastSteer) > 0.25 else { return }
             let cam = map.camera
             let turn = HeadingFilter.diff(cam.heading, heading)
             var offset: CGFloat = 0
@@ -655,12 +666,13 @@ struct AviationMapView: UIViewRepresentable {
                 let p = map.convert(c, toPointTo: map)
                 offset = hypot(p.x - map.bounds.midX, p.y - map.bounds.midY)
             }
-            guard turn > 0.5 || offset > 1 else { return }
+            guard turn > 1.5 || offset > 4 else { return }
             let next = cam.copy() as! MKMapCamera
             next.heading = heading
             if let c = center { next.centerCoordinate = c }
-            // Small steady updates snap (smooth at GPS/heading rates); big changes, like switching
-            // modes or turning Follow back on, animate.
+            lastSteer = now
+            steering = true
+            // Small steady updates snap; big changes (switching modes, Follow back on) animate.
             map.setCamera(next, animated: turn > 20 || offset > 60)
         }
 
@@ -672,12 +684,22 @@ struct AviationMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
             let active = userGestures(mapView)
-            gestureActive = !active.isEmpty
+            guard !active.isEmpty else { return }
+            lastUserTouch = Date()
+            steering = false
             // A one-finger drag means "let me look around": stop following. Pinch-zoom keeps following.
             if active.contains(where: { $0 is UIPanGestureRecognizer && $0.numberOfTouches == 1 }) {
                 let cb = onUserPan
                 DispatchQueue.main.async { cb() }
             }
+        }
+
+        private func regionWork(_ mapView: MKMapView) {
+            lastRegionWork = Date()
+            pendingRegionWork = nil
+            onRegion(mapView.region)
+            ChartAutoFill.shared.viewed(mapView, layer: layer)
+            aero.update(mapView, layer: layer, routeIDs: Set(AppState.shared.route.map(\.id) + [AppState.shared.focus?.id].compactMap { $0 }))
         }
 
         func applyHeading(_ map: MKMapView) {
@@ -693,11 +715,28 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-            gestureActive = false
             applyHeading(mapView)
-            onRegion(mapView.region)
-            ChartAutoFill.shared.viewed(mapView, layer: layer)
-            aero.update(mapView, layer: layer, routeIDs: Set(AppState.shared.route.map(\.id) + [AppState.shared.focus?.id].compactMap { $0 }))
+            let programmatic = steering
+            steering = false
+            if !programmatic {
+                // The user moved the map (or a one-off jump like "show route"): update right away.
+                pendingRegionWork?.cancel()
+                regionWork(mapView)
+                return
+            }
+            // Follow / track-up nudges: throttle the heavy work.
+            let wait = 1.5 - Date().timeIntervalSince(lastRegionWork)
+            if wait <= 0 {
+                pendingRegionWork?.cancel()
+                regionWork(mapView)
+            } else if pendingRegionWork == nil {
+                let work = DispatchWorkItem { [weak self, weak mapView] in
+                    guard let self, let mapView else { return }
+                    self.regionWork(mapView)
+                }
+                pendingRegionWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+            }
         }
 
         init(onSelect: @escaping (NASRIndexEntry) -> Void, onTFR: @escaping (TFR) -> Void,
