@@ -24,6 +24,20 @@ let hs = GDL39.handshake(remoteVersion: [0x42, 0x00, 0x13, 0x00] + [UInt8](repea
                          remoteID: [0xDE, 0xAD, 0xBE, 0xEF], p305: [0x00, 0x00, 0x1C, 0x00])
 check("handshake", hs.map(hex) == "0EBEE31B80764439")
 
+// Real exchange captured from a GDL 39 (fw 4.81, no GPS fix so the traffic date bytes are zero):
+// the device accepted this 0/34 signature and replied with its own.
+let real = GDL39.handshake(remoteVersion: [0x3F, 0x05, 0xE1, 0x01], traffic: [UInt8](repeating: 0, count: 116),
+                           remoteID: [0x3B, 0x26, 0x42, 0xEA], p305: [0x01, 0x00, 0x72, 0x01, 0x00, 0x00])
+check("handshake (device-accepted)", real.map(hex) == "B2BCCF2D35E140B4")
+
+// The device's acks of the packet-size finalize arrive with 2-byte lengths while the host still
+// expects 1-byte ones; the decoder must accept either width and report which one it saw.
+var d3 = GDL39.Decoder()
+let mixed = d3.feed(bytes("100602000A00EE1003"), bigLength: false)
+check("ack in 2-byte format while expecting 1-byte", mixed == [GDL39.Packet(id: 6, ext: 0, payload: [0x0A, 0x00])] && mixed.first?.bigLength == true)
+let wake = d3.feed(bytes("100A02B200421003"), bigLength: true)
+check("wake in 1-byte format while expecting 2-byte", wake == [GDL39.Packet(id: 10, ext: 0, payload: [0xB2, 0x00])] && wake.first?.bigLength == false)
+
 // Framing round trip incl. DLE stuffing, both length modes
 for big in [false, true] {
     let payload: [UInt8] = [0x10, 0x01, 0x10, 0x10, 0x03, 0xFF]

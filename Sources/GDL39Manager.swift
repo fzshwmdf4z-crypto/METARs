@@ -47,8 +47,11 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private var p305: [UInt8] = []
     private var trafficBytes: [UInt8]?
     private var finalizeAcks = 0
-    private var transfers: [UInt8: (type: UInt8, size: Int, data: [UInt8])] = [:]
+    private var transfers: [UInt8: (type: UInt8, size: Int, data: [UInt8], seen: Set<[UInt8]>)] = [:]
+    private var completed: [UInt8: Date] = [:]    // handle -> completion time (to drop late retransmits)
     private var pending: [UInt8: Date] = [:]      // file type -> last request time
+    private var handshakeStarted = Date()
+    private var lastWakeReply = Date.distantPast
     private var loopTask: Task<Void, Never>?
 
     static let fisbFiles: [(type: UInt8, path: String, title: String)] = [
@@ -136,7 +139,10 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         trafficBytes = nil
         finalizeAcks = 0
         transfers = [:]
+        completed = [:]
         pending = [:]
+        handshakeStarted = Date()
+        lastWakeReply = .distantPast
     }
 
     // MARK: Streams
@@ -197,6 +203,16 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     private func handle(_ p: GDL39.Packet) {
         if verboseLog { addLog("← \(p.key) \(hex(p.payload.prefix(24)))") }
+
+        // The GDL 39 sends the 10/178 wake every ~1 s until answered. Seeing it again well after we
+        // answered means it dropped our session (e.g. after a Bluetooth stall), so start over.
+        if p.id == 10, p.payload.first == 178, stage != 0, Date().timeIntervalSince(lastWakeReply) > 3 {
+            addLog("GDL 39 restarted the session; handshaking again")
+            resetProtocolState()
+            bigLength = p.bigLength      // reply in whatever length format the device is using now
+            status = .handshake("waiting for GDL 39")
+            targets = []
+        }
         if GDL39.ackKeys.contains(p.key) { send(6, GDL39.ackPayload(for: p)) }
         seen.insert(p.key)
 
@@ -209,6 +225,8 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         case "0_307": handleNMEA(p.payload)
         case "0_1": handleFileHeader(p.payload)
         case "0_2": handleFileData(p.payload)
+        case "0_3": handleFileAbort(p.payload)
+        case "0_96": break          // periodic (~5 s) one-byte status from the device; meaning unknown
         default: break
         }
 
@@ -216,6 +234,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         switch stage {
         case 0:
             if p.id == 10, p.payload.first == 178 {
+                lastWakeReply = Date()
                 send(10, [0xB2, 0x00])
                 send(249)
                 stage = 1
@@ -275,6 +294,12 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         stage = 4
     }
 
+    /// True if `handle` finished recently, so a 0_1/0_2 for it is a late retransmit, not a new transfer.
+    /// (Handles are one byte and wrap, so only treat it as a duplicate for a short window.)
+    private func recentlyCompleted(_ handle: UInt8) -> Bool {
+        completed[handle].map { Date().timeIntervalSince($0) < 15 } ?? false
+    }
+
     private func handleFileHeader(_ m: [UInt8]) {
         guard m.count >= 17 else { return }
         let type = m[14], handle = m[16]
@@ -284,8 +309,20 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             pending[type] = nil
             return
         }
-        transfers[handle] = (type, size, [])
-        send(0, ext: 8, [0x01, 0x00, handle, 0, 0, 0, 0, 0])
+        // The device resends the header when it hasn't seen our ack. Always re-ack, but don't wipe
+        // a transfer that's already under way or restart one that just finished.
+        let ack: [UInt8] = [0x01, 0x00, handle, 0, 0, 0, 0, 0]
+        if let tr = transfers[handle], tr.type == type, tr.size == size {
+            if verboseLog { addLog("Duplicate header for handle \(handle)") }
+            send(0, ext: 8, ack)
+            return
+        }
+        if recentlyCompleted(handle) {
+            send(0, ext: 8, ack)
+            return
+        }
+        transfers[handle] = (type, size, [], [])
+        send(0, ext: 8, ack)
     }
 
     private func handleFileData(_ m: [UInt8]) {
@@ -293,11 +330,30 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         send(0, ext: 8, [0x02, 0x00] + Array(m[0..<6]))
         let handle = m[0]
         guard var tr = transfers[handle] else { return }
+        // Bytes 0-5 are handle, 0, and a 4-byte position. A retransmitted chunk repeats them exactly;
+        // appending it again would corrupt the file, so drop it.
+        let chunkID = Array(m[0..<6])
+        guard !tr.seen.contains(chunkID) else {
+            if verboseLog { addLog("Duplicate data for handle \(handle)") }
+            return
+        }
+        tr.seen.insert(chunkID)
         tr.data += m[6...]
         if tr.data.count < tr.size { transfers[handle] = tr; return }
         transfers[handle] = nil
+        completed[handle] = Date()
         pending[tr.type] = nil
         fileComplete(type: tr.type, raw: Array(tr.data.prefix(tr.size)))
+    }
+
+    /// 0_3: the device gave up on a transfer (payload: handle, 0, type, 0..., path). Free the request
+    /// so the periodic loop asks again instead of waiting for data that won't come.
+    private func handleFileAbort(_ m: [UInt8]) {
+        guard m.count >= 3 else { return }
+        let handle = m[0], type = m[2]
+        if verboseLog { addLog("Transfer aborted: handle \(handle), type \(type)") }
+        transfers[handle] = nil
+        pending[type] = nil
     }
 
     private func fileComplete(type: UInt8, raw: [UInt8]) {
@@ -339,7 +395,6 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     // MARK: Periodic requests
 
     private func runLoop() async {
-        let started = Date()
         var lastGround = Date.distantPast
         var lastFisb = Date.distantPast
         var fisbIndex = 0
@@ -347,7 +402,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if !status.isConnected {
                 if stage == 11 { sendRaw(GDL39.packetSizeFinalizeRaw) }   // keep nudging until acked (as in the reference client)
-                if Date().timeIntervalSince(started) > 25, case .handshake(let s) = status {
+                if Date().timeIntervalSince(handshakeStarted) > 25, case .handshake(let s) = status {
                     disconnect(reason: "Handshake timed out (\(s)). Make sure no other app is connected to the GDL 39 and its firmware is 4.0 or later.")
                     return
                 }

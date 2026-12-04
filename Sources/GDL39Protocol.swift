@@ -12,7 +12,9 @@ enum GDL39 {
         let id: UInt8
         let ext: UInt16      // only meaningful when id == 0
         let payload: [UInt8]
+        var bigLength = false    // length width the frame actually used (not part of equality)
         var key: String { id == 0 ? "0_\(ext)" : "\(id)_" }
+        static func == (a: Packet, b: Packet) -> Bool { a.id == b.id && a.ext == b.ext && a.payload == b.payload }
     }
 
     // MARK: Framing
@@ -63,7 +65,26 @@ enum GDL39 {
             return out
         }
 
+        /// Parses a frame body, preferring the expected length width but falling back to the other one.
+        /// The GDL 39 switches to 2-byte lengths before the host does (its acks of the packet-size
+        /// finalize arrive in the new format), and a session restart arrives in whichever format
+        /// the device is using, so we accept whichever width is self-consistent.
         static func parse(_ b: [UInt8], bigLength: Bool) -> Packet? {
+            if let p = parseExact(b, bigLength: bigLength) { return p }
+            return parseExact(b, bigLength: !bigLength)
+        }
+
+        /// Strict parse: the declared length must account for every byte between header and checksum.
+        static func parseExact(_ b: [UInt8], bigLength: Bool) -> Packet? {
+            let hdr = bigLength ? 3 : 2
+            guard b.count >= hdr + 1 else { return nil }
+            let n = Int(b[1]) | (bigLength ? Int(b[2]) << 8 : 0)
+            guard hdr + n + 1 == b.count else { return nil }
+            if b[0] == 0 && n < 2 { return nil }
+            return parseLoose(b, bigLength: bigLength)
+        }
+
+        static func parseLoose(_ b: [UInt8], bigLength: Bool) -> Packet? {
             guard b.count >= 3 else { return nil }   // id, len, checksum
             let id = b[0]
             var start: Int
@@ -82,7 +103,7 @@ enum GDL39 {
             }
             // last byte is the checksum
             guard b.count - 1 >= start else { return nil }
-            return Packet(id: id, ext: ext, payload: Array(b[start..<(b.count - 1)]))
+            return Packet(id: id, ext: ext, payload: Array(b[start..<(b.count - 1)]), bigLength: bigLength)
         }
     }
 
