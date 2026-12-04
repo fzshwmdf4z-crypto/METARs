@@ -24,7 +24,8 @@ targets:
         # com.garmin.connext: Garmin's third-party interface (what FltPlan Go and Garmin Pilot declare; GDL 39
         # firmware 4.81 offers only this to iOS). gdl39_a..d: older firmware (Garmin Pilot still declares them).
         # iOS hides an accessory from the app unless one of its protocols is listed here.
-        UISupportedExternalAccessoryProtocols: [com.garmin.connext, com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d]
+        # com.dualav.xgps170 (Dual XGPS170/170D) and com.bad-elf.gps (Bad Elf): external GPS, see ExternalGPS.swift.
+        UISupportedExternalAccessoryProtocols: [com.garmin.connext, com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d, com.dualav.xgps170, com.bad-elf.gps]
         BuildTimestamp: "$(BUILD_TIMESTAMP)"
         BuildCommit: "$(BUILD_COMMIT)"
         NSMotionUsageDescription: "Uses the phone's motion sensors and barometer for the attitude indicator and altimeter."

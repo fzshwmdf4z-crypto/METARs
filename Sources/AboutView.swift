@@ -118,6 +118,8 @@ struct AboutView: View {
                     Text("Experimental: GPS, ADS-B/TIS-B traffic and FIS-B text from a GDL 39 over Bluetooth.")
                 }
 
+                ExternalGPSSection()
+
                 nasrSection
                 datisSection
                 AeroDataSection()

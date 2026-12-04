@@ -190,15 +190,15 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     private var externalActive: Bool { Date() < externalUntil }
     private let manager = CLLocationManager()
 
-    /// Feed a position from an external GPS (e.g. GDL 39). nil reverts to the iPhone's GPS.
-    func setExternal(_ loc: CLLocation?, track: Double?) {
+    /// Feed a position from an external GPS (GDL 39, Bad Elf, Dual XGPS). nil reverts to the iPhone's GPS.
+    func setExternal(_ loc: CLLocation?, track: Double?, source name: String = "GDL 39") {
         guard let loc else {
             externalUntil = .distantPast
             source = "iPhone"
             return
         }
         externalUntil = Date().addingTimeInterval(4)
-        source = "GDL 39"
+        source = name
         location = loc
         // In motion, point the airplane along the GPS track rather than the phone compass.
         if let track, track >= 0, loc.speed > 2.5 { heading = track }

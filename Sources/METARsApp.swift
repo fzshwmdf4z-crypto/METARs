@@ -54,6 +54,7 @@ struct RootView: View {
         }
         .task {
             GDL39Manager.shared.start()   // auto-connect to a GDL 39 if iOS reports one
+            ExternalGPSManager.shared.start()   // and to a Bad Elf / Dual XGPS GPS
             _ = NetworkModeStore.shared   // start watching the network path
             _ = ChartDownloadStore.shared // scan saved chart tiles
             await NASRStore.shared.loadIndex()
