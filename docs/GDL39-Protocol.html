@@ -580,6 +580,76 @@ On the RFCOMM channel each frame is:</p>
 </ul>
 <p>Still ahead: the bonding exchange (<code>CXP_bonding_*</code>), ECDH P‑256 (<code>cxp_ecdh_*</code>), the passkey, and the
 AES/HKDF session (<code>connext_cxp_decrypt</code>) — then message decode (<code>CXP_ID_ATTITUDE_OUT_*</code> for AHRS).</p>
+<h3 id="102-attitude-message-connextmessageahrs-decompiled-from-java">10.2 Attitude message — <code>ConnextMessageAHRS</code> (decompiled from Java)</h3>
+<p>The application messages are serialized/parsed in Java (<code>com.digcy.pilot.connext.messages.*</code>), decoded
+here with <code>androguard</code>. The AHRS/attitude message (<code>CXP_ID_ATTITUDE_OUT_5HZ/10HZ</code>) carries:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>roll</code>, <code>pitch</code></td>
+<td>int16</td>
+<td>radians via <code>RADIAN_TO_S16_SCALE_FACTOR</code> (S16 ↔ radians)</td>
+</tr>
+<tr>
+<td><code>trnRte</code> (turn rate)</td>
+<td>int16</td>
+<td><code>TURN_RATE_SCALE_FACTOR</code></td>
+</tr>
+<tr>
+<td><code>trkAngHdg</code> (track angle / heading)</td>
+<td>int16</td>
+<td>validity + "true track" vs "mag heading" in status bits</td>
+</tr>
+<tr>
+<td><code>latBdyAcc</code>, <code>norBdyAcc</code> (body accel)</td>
+<td>int16</td>
+<td><code>ACCELERATION_SCALE_FACTOR</code></td>
+</tr>
+<tr>
+<td><code>stsVal</code> (status word)</td>
+<td>bitfield</td>
+<td><code>MASK_ROLL_VALID</code>, <code>MASK_PITCH_VALID</code>, <code>MASK_TRACK_ANGLE_VALID</code>, <code>MASK_TURN_RATE_VALID</code>, <code>MASK_MAG_HEADING</code>, <code>MASK_NO_GPS</code>, <code>MASK_GPS_INVALID</code>, <code>MASK_HW_FAIL</code>, <code>MASK_SOLUTION_COASTING</code>, body-accel-valid bits</td>
+</tr>
+<tr>
+<td><code>attiStg</code>, <code>attiStgCmp</code></td>
+<td>int</td>
+<td>alignment stage + percent complete</td>
+</tr>
+</tbody>
+</table>
+<p>Parser entry points: <code>connextRead(ByteBuffer)</code> / <code>deserializeMessageFromBuffer(InputStream)</code>; getters
+<code>getRoll()/getPitch()/getTurnRate()/getTrackAngleHeading()/…</code> return scaled floats. So once the AES
+session delivers an attitude message, pitch/roll/turn‑rate decode directly. (Every other message type —
+GPS, traffic, weather — has an equivalent <code>ConnextMessage*</code> class recoverable the same way.)</p>
+<h3 id="103-bonding-sequence-the-passkey-question">10.3 Bonding sequence &amp; the passkey question</h3>
+<p>Where the two layers live:
+- <strong>Native</strong> (<code>libDCI_CONNEXT.so</code>): the transport (<code>cxp_t_*</code>), bonding (<code>CXP_bonding_*</code>), ECDH
+  (<code>cxp_ecdh_*</code>), and the AES/HKDF session (<code>connext_cxp_*</code>, mbedtls). This is the hard, stripped‑ARM
+  part.
+- <strong>Java</strong> (<code>com.digcy.pilot.connext.*</code>): connectivity (<code>BluetoothChatService</code>, <code>BLEConnectionManager</code>),
+  device/session management, and application‑message serialize/parse (<code>ConnextMessage*</code>). Readable via
+  <code>androguard</code>.</p>
+<p>Bonding sequence (from the Stratux #75 reverse‑engineers + the native symbol names):
+1. Establish transport &amp; negotiate parameters (max frame size, etc.) — this is the <code>cxp_t</code> sync the
+   <code>id=0x03</code> hello drives.
+2. <strong>Exchange UUIDs</strong> — each side's identifier (<code>CXP_bonding_get_our_uuid</code>, <code>..._get_bonded_uuid</code>).
+3. <strong>ECDH P‑256</strong> with a commitment exchange (<code>cxp_ecdh_get_commitment</code> before <code>..._get_pubkey</code>).
+4. <strong>Passkey</strong> — a 6‑digit numeric compare (<code>cb_cxp_bonding_verification(state, uuid, uint32)</code>).
+   <strong>Open question / promising lead:</strong> a Stratux RE (zyv) believes the passkey "is only used if not
+   already taken care of by the physical layer." Over <strong>classic Bluetooth RFCOMM</strong> the BT pairing may
+   already satisfy it, so this step could be a <strong>no‑op on the PC/WSL channel</strong> — to be confirmed live.
+5. <strong>CRAM</strong> (challenge/response) and <strong>establish the symmetric AES key</strong> — bonding complete; UUID
+   persisted (<code>CXP_bonding_get_all_bonded_uuids</code>, the bonding file).
+6. Application messages flow, AES‑encrypted and optionally zlib‑compressed.</p>
+<p>Development approach: build and verify this in Python against the live RFCOMM channel (§11.4), deriving
+every sent byte from the lib's logic — not fuzzing — then port the verified client to Swift.</p>
 <hr />
 <h2 id="11-how-each-app-and-os-connects-ipa-apk-survey">11. How each app and OS connects (IPA + APK survey)</h2>
 <p>To settle <em>which</em> protocol other EFB apps actually use with this GDL 39 3D, the shipping apps were

@@ -441,6 +441,51 @@ C0 | 01 | len16 LE | id | flags | b6 b7 b8 | payload… | checksum
 Still ahead: the bonding exchange (`CXP_bonding_*`), ECDH P‑256 (`cxp_ecdh_*`), the passkey, and the
 AES/HKDF session (`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS).
 
+### 10.2 Attitude message — `ConnextMessageAHRS` (decompiled from Java)
+
+The application messages are serialized/parsed in Java (`com.digcy.pilot.connext.messages.*`), decoded
+here with `androguard`. The AHRS/attitude message (`CXP_ID_ATTITUDE_OUT_5HZ/10HZ`) carries:
+
+| Field | Type | Notes |
+|---|---|---|
+| `roll`, `pitch` | int16 | radians via `RADIAN_TO_S16_SCALE_FACTOR` (S16 ↔ radians) |
+| `trnRte` (turn rate) | int16 | `TURN_RATE_SCALE_FACTOR` |
+| `trkAngHdg` (track angle / heading) | int16 | validity + "true track" vs "mag heading" in status bits |
+| `latBdyAcc`, `norBdyAcc` (body accel) | int16 | `ACCELERATION_SCALE_FACTOR` |
+| `stsVal` (status word) | bitfield | `MASK_ROLL_VALID`, `MASK_PITCH_VALID`, `MASK_TRACK_ANGLE_VALID`, `MASK_TURN_RATE_VALID`, `MASK_MAG_HEADING`, `MASK_NO_GPS`, `MASK_GPS_INVALID`, `MASK_HW_FAIL`, `MASK_SOLUTION_COASTING`, body-accel-valid bits |
+| `attiStg`, `attiStgCmp` | int | alignment stage + percent complete |
+
+Parser entry points: `connextRead(ByteBuffer)` / `deserializeMessageFromBuffer(InputStream)`; getters
+`getRoll()/getPitch()/getTurnRate()/getTrackAngleHeading()/…` return scaled floats. So once the AES
+session delivers an attitude message, pitch/roll/turn‑rate decode directly. (Every other message type —
+GPS, traffic, weather — has an equivalent `ConnextMessage*` class recoverable the same way.)
+
+### 10.3 Bonding sequence & the passkey question
+
+Where the two layers live:
+- **Native** (`libDCI_CONNEXT.so`): the transport (`cxp_t_*`), bonding (`CXP_bonding_*`), ECDH
+  (`cxp_ecdh_*`), and the AES/HKDF session (`connext_cxp_*`, mbedtls). This is the hard, stripped‑ARM
+  part.
+- **Java** (`com.digcy.pilot.connext.*`): connectivity (`BluetoothChatService`, `BLEConnectionManager`),
+  device/session management, and application‑message serialize/parse (`ConnextMessage*`). Readable via
+  `androguard`.
+
+Bonding sequence (from the Stratux #75 reverse‑engineers + the native symbol names):
+1. Establish transport & negotiate parameters (max frame size, etc.) — this is the `cxp_t` sync the
+   `id=0x03` hello drives.
+2. **Exchange UUIDs** — each side's identifier (`CXP_bonding_get_our_uuid`, `..._get_bonded_uuid`).
+3. **ECDH P‑256** with a commitment exchange (`cxp_ecdh_get_commitment` before `..._get_pubkey`).
+4. **Passkey** — a 6‑digit numeric compare (`cb_cxp_bonding_verification(state, uuid, uint32)`).
+   **Open question / promising lead:** a Stratux RE (zyv) believes the passkey "is only used if not
+   already taken care of by the physical layer." Over **classic Bluetooth RFCOMM** the BT pairing may
+   already satisfy it, so this step could be a **no‑op on the PC/WSL channel** — to be confirmed live.
+5. **CRAM** (challenge/response) and **establish the symmetric AES key** — bonding complete; UUID
+   persisted (`CXP_bonding_get_all_bonded_uuids`, the bonding file).
+6. Application messages flow, AES‑encrypted and optionally zlib‑compressed.
+
+Development approach: build and verify this in Python against the live RFCOMM channel (§11.4), deriving
+every sent byte from the lib's logic — not fuzzing — then port the verified client to Swift.
+
 ---
 
 ## 11. How each app and OS connects (IPA + APK survey)
