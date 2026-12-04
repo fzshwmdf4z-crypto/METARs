@@ -519,6 +519,19 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
                     endConnext()
                     return
                 }
+                // Some units — and a GDL 39 left mid-session from a prior connection — don't resend
+                // the 10/178 wake on a fresh link; they sit quiet or emit only link frames, so a
+                // purely reactive client stalls at stage 0 forever. Kick it ourselves with the same
+                // wake + inquiry the device would have prompted. (Verified live against a GDL 39 3D.)
+                if !connextMode, stage == 0, lastWakeReply == .distantPast,
+                   Date().timeIntervalSince(handshakeStarted) > 2 {
+                    addLog("No wake from GDL 39; initiating handshake (wake + inquiry)")
+                    lastWakeReply = Date()
+                    send(10, [0xB2, 0x00])
+                    send(249)
+                    stage = 1
+                    status = .handshake("identifying")
+                }
                 if stage == 11 { sendRaw(GDL39.packetSizeFinalizeRaw) }   // keep nudging until acked (as in the reference client)
                 if !connextMode, Date().timeIntervalSince(handshakeStarted) > 25, case .handshake(let s) = status {
                     disconnect(reason: "Handshake timed out (\(s)). The GDL 39 didn't answer as expected. Make sure no other app or device is connected to it, then tap Retry.")

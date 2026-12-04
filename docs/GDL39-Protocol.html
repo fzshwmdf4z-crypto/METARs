@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GDL 39 — Protocol &amp; Decoding Reference</title>
+<style>
+:root{--fg:#1c2733;--muted:#5b6b7b;--bg:#fbfcfd;--card:#fff;--line:#e2e8f0;--accent:#1769aa;--code:#0b3954;--codebg:#f3f6f9;--th:#eef3f7}
+@media(prefers-color-scheme:dark){:root{--fg:#dde6ef;--muted:#9fb0c0;--bg:#0f141a;--card:#161c24;--line:#283340;--accent:#5fb0e8;--code:#bfe3ff;--codebg:#121a22;--th:#1b2733}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:40px 24px 80px}
+h1{font-size:2rem;line-height:1.2;margin:.2em 0 .1em;border-bottom:3px solid var(--accent);padding-bottom:.3em}
+h2{font-size:1.4rem;margin:2.2em 0 .5em;padding-top:.4em;border-top:1px solid var(--line);color:var(--accent)}
+h3{font-size:1.12rem;margin:1.6em 0 .4em}
+h4{font-size:1rem;margin:1.3em 0 .3em;color:var(--muted)}
+p,li{color:var(--fg)}
+em{color:var(--muted)}
+a{color:var(--accent)}
+code{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:.88em;background:var(--codebg);color:var(--code);padding:.12em .38em;border-radius:4px}
+pre{background:var(--codebg);border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow:auto}
+pre code{background:none;padding:0;color:var(--code);font-size:.85em;line-height:1.5}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.93em;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+th{background:var(--th);font-weight:600}
+tr:nth-child(even) td{background:rgba(127,127,127,.04)}
+blockquote{margin:1.2em 0;padding:.6em 1.1em;border-left:4px solid var(--accent);background:var(--codebg);border-radius:0 6px 6px 0}
+blockquote p{margin:.4em 0}
+hr{border:none;border-top:1px solid var(--line);margin:2.2em 0}
+.foot{margin-top:3em;padding-top:1em;border-top:1px solid var(--line);color:var(--muted);font-size:.85em}
+</style>
+</head><body><div class="wrap">
+<h1 id="garmin-gdl-39-protocol-decoding-reference">Garmin GDL 39 — Protocol &amp; Decoding Reference</h1>
+<p><em>Engineering notes for AeroPulse. Reverse‑engineered for interoperability from the community
+reference (github.com/daedalus/gdl39), the Garmin <strong>FltPlan Go</strong> Android APK, and live captures
+against a real GDL 39 3D. Not endorsed or supported by Garmin.</em></p>
+<p>Last verified: 2026‑12‑04 against <strong>GDL 39 3D</strong>, System Software <strong>4.81</strong>, serial <strong>3930203707</strong>.</p>
+<hr />
+<h2 id="1-the-two-channels">1. The two channels</h2>
+<p>The GDL 39 3D speaks <strong>two completely different protocols</strong> depending on how you reach it:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th><strong>Legacy ("Garmin binary")</strong></th>
+<th><strong>Connext</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Transport</td>
+<td>Classic Bluetooth <strong>SPP / RFCOMM</strong> (a serial COM port)</td>
+<td>Garmin <strong>iAP / External Accessory</strong> protocol <code>com.garmin.connext</code>, or a BLE/Wi‑Fi service</td>
+</tr>
+<tr>
+<td>Framing</td>
+<td>DLE/ETX stuffed frames (this document)</td>
+<td>Framed transport (<code>cxp_t_*</code>) with its own packet layer</td>
+</tr>
+<tr>
+<td>Security</td>
+<td>Reduced‑round <strong>Blowfish</strong> challenge/response</td>
+<td><strong>ECDH (NIST P‑256)</strong> bonding + numeric passkey, then <strong>AES</strong> session + zlib</td>
+</tr>
+<tr>
+<td>Data</td>
+<td>GPS, traffic, FIS‑B weather, device identity</td>
+<td>Everything above <strong>plus attitude/AHRS</strong> (pitch/roll), 185+ message types</td>
+</tr>
+<tr>
+<td>Who can use it</td>
+<td>Anything that can open the SPP serial port (Windows, Linux, ESP32)</td>
+<td>iPhone/iPad apps (Garmin Pilot, FltPlan Go) via MFi</td>
+</tr>
+</tbody>
+</table>
+<p><strong>This document fully covers the legacy channel</strong>, which is what AeroPulse's <code>GDL39Protocol.swift</code>
+implements and what the Python debug tool talks to. Connext is summarised in §10.</p>
+<blockquote>
+<p><strong>Important platform note.</strong> On <strong>iOS</strong>, this GDL 39 3D exposes <strong>only</strong> <code>com.garmin.connext</code>
+to third‑party apps. iOS does not give apps raw Bluetooth SPP access, so the legacy channel
+below <strong>is not reachable from an iPhone</strong> for this unit. The legacy protocol is reachable from
+Windows/Linux/WSL (via a Bluetooth SPP COM port) and from older setups that advertised the
+<code>com.garmin.gdl39_a…d</code> accessory protocols. Getting GPS/traffic/attitude onto the iPhone for
+this unit therefore requires implementing Connext (§10), not the protocol below.</p>
+</blockquote>
+<hr />
+<h2 id="2-physical-transport-framing">2. Physical transport &amp; framing</h2>
+<h3 id="21-link">2.1 Link</h3>
+<p>Legacy data rides a Bluetooth <strong>Serial Port Profile (SPP, RFCOMM channel 1)</strong> link. On Windows it
+appears as an outgoing COM port (e.g. <code>COM5</code>, Garmin Bluetooth VID <code>0x0087</code>). Baud is nominal
+(115200) — it's a virtual serial port, so the rate is cosmetic.</p>
+<h3 id="22-frame-structure">2.2 Frame structure</h3>
+<p>Every message is wrapped in a <strong>DLE/ETX</strong> frame with byte‑stuffing:</p>
+<pre><code>DLE  &lt;body…&gt;  DLE ETX
+DLE = 0x10   ETX = 0x03
+</code></pre>
+<ul>
+<li>Any <code>0x10</code> <strong>inside the body</strong> is doubled (<code>0x10 0x10</code>) so it isn't mistaken for a frame marker.
+  The decoder collapses <code>0x10 0x10</code> back to a single <code>0x10</code>.</li>
+<li>A lone <code>DLE</code> followed by a non‑<code>ETX</code>, non‑<code>DLE</code> byte means the sender lost sync and a new frame
+  is starting — resync there.</li>
+</ul>
+<h3 id="23-body-layout">2.3 Body layout</h3>
+<pre><code>id | len | [len_hi] | [ext_lo ext_hi] | payload… | checksum
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Size</th>
+<th>Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>1 byte</td>
+<td>Message id. <code>id == 0</code> means "extended", and the real type is in <code>ext</code>.</td>
+</tr>
+<tr>
+<td><code>len</code></td>
+<td>1 or 2 bytes</td>
+<td>Number of bytes after the length field up to (not including) the checksum. 2 bytes once the "big length" mode is negotiated (§7). For <code>id == 0</code>, <code>len</code> <strong>includes</strong> the 2 ext bytes.</td>
+</tr>
+<tr>
+<td><code>ext</code></td>
+<td>2 bytes, little‑endian</td>
+<td>Present only when <code>id == 0</code>. The extended message number.</td>
+</tr>
+<tr>
+<td><code>payload</code></td>
+<td><code>len − (id==0 ? 2 : 0)</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>checksum</code></td>
+<td>1 byte</td>
+<td><code>(256 − (sum of all preceding body bytes mod 256)) mod 256</code> — i.e. the body bytes plus the checksum sum to 0 mod 256.</td>
+</tr>
+</tbody>
+</table>
+<p>A packet is identified by a <strong>key</strong>: <code>"&lt;id&gt;_"</code> normally, or <code>"0_&lt;ext&gt;"</code> when <code>id == 0</code>
+(e.g. <code>255_</code>, <code>0_307</code>).</p>
+<h3 id="24-two-length-widths-l8-l16">2.4 Two length widths (L8 / L16)</h3>
+<p>Frames start with <strong>1‑byte</strong> lengths. During setup the host asks the device to switch to <strong>2‑byte</strong>
+lengths so larger file chunks can be sent (§7). The device starts using 2‑byte lengths for its own
+packets <em>before</em> the host flips the flag, so a robust decoder tries the expected width first and
+falls back to the other width if the frame isn't self‑consistent (declared length must exactly
+account for the bytes between header and checksum). AeroPulse's <code>Decoder.parse</code> does exactly this.</p>
+<hr />
+<h2 id="3-message-type-reference-legacy">3. Message type reference (legacy)</h2>
+<p>Short ids:</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Direction</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>10_</code></td>
+<td>both</td>
+<td><strong>Wake</strong> / link keep‑alive. Device sends <code>B2 00</code> (<code>B2</code> = 178) ~1 Hz until answered.</td>
+</tr>
+<tr>
+<td><code>6_</code></td>
+<td>both</td>
+<td><strong>ACK</strong>. Payload = <code>[id, 0]</code> for short ids, <code>[0,0,ext_lo,ext_hi]</code> for extended.</td>
+</tr>
+<tr>
+<td><code>249_</code></td>
+<td>both</td>
+<td><strong>Inquiry</strong>. Device asks who you are; host also sends it to ask the device.</td>
+</tr>
+<tr>
+<td><code>255_</code></td>
+<td>both</td>
+<td><strong>Identity</strong>. Shorts (4 bytes) + NUL‑separated ASCII strings.</td>
+</tr>
+<tr>
+<td><code>253_</code></td>
+<td>device→host</td>
+<td>Status/heartbeat (<code>50 00 00 4C 01 00 41 0A 00 41 96 03 44 96 03</code> observed; fields not fully decoded).</td>
+</tr>
+<tr>
+<td><code>21_</code></td>
+<td>device→host</td>
+<td>Link‑level status seen pre‑handshake (<code>0A 00</code>, <code>BB 00</code>, …). Not application data.</td>
+</tr>
+</tbody>
+</table>
+<p>Extended ids (<code>id == 0</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Direction</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0_32</code></td>
+<td>both</td>
+<td>Capability/handshake step. Host replies with <code>0_33</code>.</td>
+</tr>
+<tr>
+<td><code>0_33</code></td>
+<td>both</td>
+<td>Integer device id (serial). Device payload is the 4‑byte serial, LE. Host sends a dummy (<code>DE AD BE EF</code>).</td>
+</tr>
+<tr>
+<td><code>0_34</code></td>
+<td>both</td>
+<td><strong>Blowfish challenge/response</strong> (§6). 8‑byte signature.</td>
+</tr>
+<tr>
+<td><code>0_305</code></td>
+<td>device→host</td>
+<td>Auth nonce used in the Blowfish key (<code>00 00 77 01 00 00</code> observed).</td>
+</tr>
+<tr>
+<td><code>0_306</code></td>
+<td>host→device</td>
+<td>Enable GPS NMEA: <code>[rate, sentences]</code>. rate = 1 or 5 (Hz); sentences bitmask (bit0 GPGGA, bit1 GPRMC, bit2 GPGSA). <code>01 03</code> = 1 Hz, GPGGA+GPRMC.</td>
+</tr>
+<tr>
+<td><code>0_307</code></td>
+<td>device→host</td>
+<td><strong>GPS NMEA</strong> sentence(s) as ASCII.</td>
+</tr>
+<tr>
+<td><code>0_309</code></td>
+<td>both</td>
+<td>Enable/ack flag (<code>01</code>).</td>
+</tr>
+<tr>
+<td><code>0_96</code></td>
+<td>device→host</td>
+<td>Periodic ~5 s one‑byte status (<code>00</code>), meaning unknown.</td>
+</tr>
+<tr>
+<td><code>0_16</code> / <code>0_17</code></td>
+<td>both</td>
+<td>Packet‑size negotiation request/ack (§7).</td>
+</tr>
+<tr>
+<td><code>0_1</code></td>
+<td>device→host</td>
+<td><strong>File header</strong> (transfer start).</td>
+</tr>
+<tr>
+<td><code>0_2</code></td>
+<td>device→host</td>
+<td><strong>File data</strong> chunk.</td>
+</tr>
+<tr>
+<td><code>0_3</code></td>
+<td>device→host</td>
+<td><strong>File abort</strong> (device gave up on a transfer).</td>
+</tr>
+<tr>
+<td><code>0_8</code></td>
+<td>host→device</td>
+<td>File ack (header ack <code>01 …</code>, data ack <code>02 …</code>).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="4-the-handshake-step-by-step">4. The handshake, step by step</h2>
+<p>This is the exact sequence AeroPulse runs (stages 0→20) and the Python tool reproduces. Verified
+end to end against the live unit.</p>
+<pre><code>stage 0  (wake)
+  device → 10 : B2 00                      (every ~1 s)
+  host   → 10 : B2 00                       ← mirror it
+  host   → 249                              ← inquiry
+         (if the device is quiet / mid-session and never sends the wake, the host sends
+          10/B2 00 + 249 on its own after ~2 s — see &quot;proactive wake&quot; below)
+
+stage 1  (identify)
+  device → 255 : &lt;shorts&gt;&lt;firmware strings&gt;
+  host   → 0_32
+  host   → file request /RAM/TRAFFIC_STATE  (needed for the auth key, below)
+
+stage 2/3 (authenticate)   needs: 249 seen, 0_32 seen, 0_305 seen, first TRAFFIC_STATE decoded
+  device → 0_305 : &lt;nonce&gt;
+  device → 0_33  : &lt;serial&gt;
+  host   → 0_34  : &lt;8-byte Blowfish signature&gt;     (§6)
+
+stage 4
+  device → 0_34  : &lt;device's signature&gt;     → authenticated
+
+stage 10 (packet size)
+  host   → 0_16  : 00 08                     (ask for 0x0800 = 2048-byte packets)
+  device → 0_17  : 00 08
+  host   → raw   : 10 0A 02 00 3A 00 BA 10 03   (finalize, sent pre-formatted)
+
+stage 11
+  host resends the finalize raw frame until it sees ≥4 ACKs in the new 2-byte-length format,
+  then flips to L16 (&quot;big length&quot;).
+
+stage 20 (running)
+  host   → 0_309 : 01
+  host   → 0_306 : 01 03                     (1 Hz, GPGGA + GPRMC)
+  host   → file request /RAM/TRAFFIC_STATE   (repeat every ~3 s)
+  … GPS (0_307), traffic &amp; weather files stream in.
+</code></pre>
+<p>Side exchanges handled throughout:
+- On <strong><code>249</code></strong> from the device → host replies <strong><code>255</code></strong> with its own identity
+  (<code>42 00 13 00 "Abcdef Ghijk" 00</code>).
+- On <strong><code>0_32</code></strong> → host replies <strong><code>0_33</code></strong> = <code>DE AD BE EF</code>.
+- Every packet in the <strong>ack set</strong> (<code>255, 10, 253, 249, 0_305, 0_32, 0_33, 0_34, 0_309</code>) is ACKed
+  with a <code>6</code> packet.</p>
+<p><strong>Proactive wake (robustness).</strong> A GDL 39 that is powered on but was left mid‑session from a prior
+connection may <em>not</em> emit the <code>10/B2 00</code> wake on a fresh link — it sits quiet or emits only <code>21_</code>
+link frames. A purely reactive client then stalls at stage 0 forever. The fix (verified live) is:
+if nothing has moved us off stage 0 within ~2 s, send the <code>10/B2 00</code> wake and the <code>249</code> inquiry
+ourselves. The device answers with <code>255</code> immediately and the rest of the handshake follows.</p>
+<hr />
+<h2 id="5-identity-255-firmware-serial">5. Identity (<code>255</code>) — firmware &amp; serial</h2>
+<p>Device <code>255</code> payload:</p>
+<pre><code>3F 05 E1 01 | &quot;GDL39 3D System Software 4.81\0&quot; &quot;GDL39 ATmega Software 232\0&quot; &quot;MT3329 Software 2.70\0&quot;
+└─ shorts ─┘  └──────────────────── NUL-separated ASCII strings ─────────────────────────────────┘
+</code></pre>
+<ul>
+<li>Bytes <code>[0:2]</code> and <code>[2:4]</code> are little‑endian shorts used as part of the Blowfish key (§6).</li>
+<li>The text is the firmware banner: system software, the ATmega co‑processor, and the MT3329
+  (MediaTek) GPS firmware.</li>
+</ul>
+<p>The <strong>serial / unit id</strong> arrives separately in <code>0_33</code> as a 4‑byte little‑endian integer
+(<code>3B 26 42 EA</code> → <code>3930203707</code>).</p>
+<hr />
+<h2 id="6-blowfish-authentication">6. Blowfish authentication</h2>
+<p>Garmin "proves" the app is authorised with a reduced‑round Blowfish challenge/response. The Android
+app's class names confirm the design: <code>com.digcy.gdl39.auth.CipherBlowfish</code>,
+<code>CipherClientPublicKey</code>, <code>CipherServerPublicKey</code>, <code>AuthenticationCrypt</code>.</p>
+<h3 id="61-reducedround-blowfish">6.1 Reduced‑round Blowfish</h3>
+<p>Standard Blowfish with the round count reduced:
+- The key schedule runs for <code>rounds + 2</code> P‑array entries (16 or 11 rounds) instead of 18.
+- Everything else (the F function, 4 S‑boxes, the P/S‑box initialisation from π) is standard.
+- Sanity vectors still match standard Blowfish at 16 rounds:
+  key <code>00·8</code>, plaintext <code>00·8</code> → <code>4E F9 97 45 61 98 DD 78</code>.</p>
+<h3 id="62-the-response-0_34">6.2 The response (<code>0_34</code>)</h3>
+<p>Three inputs are gathered during the handshake:
+- <code>remoteVersion</code> — the device <code>255</code> payload.
+- <code>dt</code> — the first ≥30 bytes of the decompressed <code>/RAM/TRAFFIC_STATE</code> file (it carries the device's
+  current date/time, which seeds the key).
+- <code>remoteID</code> — the <code>0_33</code> serial.
+- <code>p305</code> — the <code>0_305</code> nonce.</p>
+<p><strong>Step 1 — build the 16‑byte key <code>base</code>:</strong></p>
+<pre><code>base = remoteVersion[2:4]                         # identity short
+     + [ dt[24], dt[25], dt[22], dt[23], dt[26], dt[28] ]   # year lo/hi, month, day, hour, minute
+     + remoteID[0:4]                              # serial
+     + remoteVersion[0:2]                         # identity short
+     + p305[2:4]                                  # nonce short
+</code></pre>
+<p>Verified live: this produced <code>E1 01 EA 07 0C 04 15 21 3B 26 42 EA 3F 05 77 01</code>
+(= identity <code>E1 01</code>, 2026‑12‑04 21:33, serial <code>3B 26 42 EA</code>, identity <code>3F 05</code>, nonce <code>77 01</code>).</p>
+<p><strong>Step 2 — derive a second key from the identity text:</strong></p>
+<pre><code>text = &quot;Abcdef Ghijk&quot; padded to 56 bytes with 0xA5 (165)
+bf   = ReducedBlowfish(base, rounds=16)
+for each 8-byte block of text:
+    cipher += reverse( bf.encrypt( reverse(block) ) )     # 56 bytes total
+</code></pre>
+<p><strong>Step 3 — encrypt the fixed KEY1 with the derived key:</strong></p>
+<pre><code>bf2  = ReducedBlowfish(cipher, rounds=11)
+KEY1 = [90, 107, 15, 126, 0xCB, 50, 85, 0xAA]
+response = reverse( bf2.encrypt( reverse(KEY1) ) )        # the 8 bytes sent in 0_34
+</code></pre>
+<p>Note the recurring <strong>reverse → encrypt → reverse</strong> idiom (big/little‑endian block handling).</p>
+<hr />
+<h2 id="7-packetsize-negotiation">7. Packet‑size negotiation</h2>
+<p>Default frames use 1‑byte lengths (max ~255‑byte payloads). To transfer files efficiently the host:
+1. Sends <code>0_16 = 00 08</code> (request 0x0800 = 2048‑byte packets).
+2. Device replies <code>0_17 = 00 08</code>.
+3. Host sends the pre‑formatted raw finalize frame <code>10 0A 02 00 3A 00 BA 10 03</code> and keeps resending
+   it until it has seen ≥4 ACKs arriving in the <strong>new 2‑byte‑length</strong> format.
+4. Host flips to L16 for all subsequent frames.</p>
+<hr />
+<h2 id="8-file-transfer">8. File transfer</h2>
+<p>Weather, traffic, and the ground‑station log are pulled as <strong>files</strong> from the device's <code>/RAM/</code>
+filesystem.</p>
+<p><strong>Request</strong> (<code>0_0</code>, i.e. <code>id=0 ext=0</code>):</p>
+<pre><code>00 00 CE 02 00 00 &lt;type&gt; 00 00 00 00 00 00 00  &quot;/RAM/PATH&quot;
+</code></pre>
+<p><strong>Header</strong> (<code>0_1</code>):</p>
+<pre><code>offset 2..5  : file size (uint32 LE)
+offset 14    : file type
+offset 16    : transfer handle (1 byte, wraps)
+</code></pre>
+<p>Host acks with <code>0_8 = 01 00 &lt;handle&gt; 00 00 00 00 00</code>. A size of 0 means the file isn't available.</p>
+<p><strong>Data</strong> (<code>0_2</code>):</p>
+<pre><code>offset 0     : handle
+offset 1     : 0
+offset 2..5  : position (uint32 LE)
+offset 6..   : payload bytes
+</code></pre>
+<p>Host acks each chunk with <code>0_8 = 02 00 &lt;first 6 bytes of the data message&gt;</code>. The device <strong>retransmits</strong>
+headers and chunks if it doesn't see the ack; dedupe by <code>(handle, position)</code> and don't restart a
+transfer that just finished (handles are only 1 byte and reused quickly — treat as duplicate only
+within ~15 s).</p>
+<p><strong>Abort</strong> (<code>0_3</code>): device gave up; free the request so the periodic loop re‑asks.</p>
+<p><strong>Decompression:</strong> completed file bodies are <strong>zlib</strong> streams (<code>78 5E …</code>). Inflate before decoding.</p>
+<p>File types:</p>
+<table>
+<thead>
+<tr>
+<th>Type</th>
+<th>Path</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>21</td>
+<td><code>/RAM/TRAFFIC_STATE</code></td>
+<td>Ownship + traffic targets (§9.2)</td>
+</tr>
+<tr>
+<td>20</td>
+<td><code>/RAM/GROUND_STATION_LOG</code></td>
+<td>ADS‑B ground stations received (§9.3)</td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>/RAM/METAR</code></td>
+<td>METARs (segmented FIS‑B, §9.4)</td>
+</tr>
+<tr>
+<td>11</td>
+<td><code>/RAM/TAF</code></td>
+<td>TAFs</td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>/RAM/PIREP</code></td>
+<td>PIREPs</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>/RAM/AIRMET</code></td>
+<td>AIRMETs</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>/RAM/SIGMET</code></td>
+<td>SIGMETs</td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>/RAM/NOTAM</code></td>
+<td>NOTAMs / TFRs</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>/RAM/W_T_ALOFT</code></td>
+<td>Winds aloft</td>
+</tr>
+<tr>
+<td>—</td>
+<td><code>/RAM/REG_NEXRAD</code>, <code>/RAM/CONUS_NEXRAD</code>, <code>/RAM/SUA</code>, <code>/RAM/GRPH_METAR</code></td>
+<td>Other FIS‑B products</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="9-data-decoding">9. Data decoding</h2>
+<p>All multi‑byte values are <strong>little‑endian</strong>. Lat/lon in the binary files are <strong>radians</strong>
+(× 180/π → degrees). Strings are fixed‑width ASCII, NUL/space padded.</p>
+<h3 id="91-gps-nmea-0_307">9.1 GPS — NMEA (<code>0_307</code>)</h3>
+<p>Standard NMEA 0183 sentences as ASCII. With <code>0_306 = 01 03</code> you get <strong>GPGGA</strong> and <strong>GPRMC</strong> at 1 Hz.</p>
+<p>Example (live):</p>
+<pre><code>$GPGGA,213742.20,4305.903268,N,07349.446388,W,1,06,01.4,00150.9,M,0033.3,M,,*48
+$GPRMC,213741.20,A,4305.903473,N,07349.445979,W,0000.6,089.3,041226,013.9,W,A*0A
+</code></pre>
+<p>GPGGA → UTC time, lat, lon, fix quality, satellites, HDOP, MSL altitude (m), geoid separation (m).
+GPRMC → status (A/V), ground speed (kt), course (°T), date (ddmmyy), magnetic variation.</p>
+<h3 id="92-traffic-ramtraffic_state-type-21">9.2 Traffic — <code>/RAM/TRAFFIC_STATE</code> (type 21)</h3>
+<p>After inflate: a 30‑byte header (date/time + flags), then <strong>ownship</strong>, a <strong>uint32 target count</strong>,
+then that many <strong>target</strong> records.</p>
+<p><strong>Header time</strong> (offsets into the file):</p>
+<pre><code>[22] month  [23] day  [24:26] year(uint16)  [26:28] hour(uint16)  [28] min  [29] sec
+</code></pre>
+<p><strong>Ownship</strong> (starts at offset 30):
+| Field | Type |
+|---|---|
+| latitude | f64 (radians) |
+| longitude | f64 (radians) |
+| ground speed | f32 (kt) |
+| track | f32 (°) |
+| heading | f32 (°) — 0 when no magnetometer heading (e.g. stationary) |
+| pressure altitude | f32 (ft) |
+| geometric altitude | f32 (ft) |
+| aircraft length, width, HFOM, crab | 4 × f32 (skip) |
+| address | u32 |
+| (unknown) | u8 |
+| callsign | 8‑byte ASCII |
+| flight id | 8‑byte ASCII (skip) |
+| (pad) | u8,u8,u8,u32,u8,u8 |</p>
+<p><strong>Target count:</strong> u32.</p>
+<p><strong>Each target</strong> (fields AeroPulse extracts; many more exist — see the byte map at the end):
+| Field | Type |
+|---|---|
+| id | u32 |
+| address (ICAO, hex) | u32 |
+| (reserved, link type, reserved, airborne) | u8 × 4 |
+| state age | f32 |
+| (id age, caps, prio, pad) | skip 4+3+2+1 |
+| latitude, longitude | f64, f64 (radians) |
+| (closure) | skip 4 |
+| pressure alt, geometric alt, relative alt | 3 × f32 (ft) |
+| (relative direction) | skip 4 |
+| track, distance (NM) | f32, f32 |
+| (relative bearing) | skip 4 |
+| ground speed (kt) | f32 |
+| (EW/NS speed) | skip 8 |
+| vertical speed (fpm) | f32 |
+| (rel speed/deg, CPA nm/sec) | skip 16 |
+| (rel‑alt src … VV dir) | skip 5 |
+| alert, emitter category | u8, u8 |
+| (emergency prio … correlation) | skip 4 |
+| is‑TIS‑B | u8 |
+| (ac len/width) | skip 8 |
+| callsign | 8‑byte ASCII |
+| (flight id, valid flags) | skip 8 + 4 |</p>
+<h3 id="93-ground-stations-ramground_station_log-type-20">9.3 Ground stations — <code>/RAM/GROUND_STATION_LOG</code> (type 20)</h3>
+<p>After inflate: byte 1 = <strong>count of stations</strong>; then per station (from byte 6): site id (4), lat
+(f64 radians), lon (f64 radians), count (4), different count (4). AeroPulse currently reports only
+the count.</p>
+<h3 id="94-fisb-weather-segmented">9.4 FIS‑B weather (segmented)</h3>
+<p>Weather files share a segmented container:</p>
+<pre><code>int32  decoded size
+int32  number of segments
+for each segment: int32 offset, int32 length
+</code></pre>
+<p>Segment 0 is metadata; segments &gt; 0 are each independently zlib‑compressed and grouped by type
+(e.g. NOTAMs may have one segment for locations, one for geometry, one for text). AeroPulse inflates
+each segment and extracts readable ASCII runs; full structured decoding of each product is future
+work.</p>
+<hr />
+<h2 id="10-the-connext-channel-summary">10. The Connext channel (summary)</h2>
+<p>Connext is the modern, encrypted protocol and the <strong>only</strong> one iOS exposes for this unit. It is the
+path required to get <strong>attitude (pitch/roll)</strong>, which the legacy channel does not carry.
+Reconstructed from <code>libDCI_CONNEXT.so</code> in the FltPlan Go Android APK (unencrypted, ~1200 exported
+symbols) and the <code>com.digcy.pilot.connext.*</code> Java classes:</p>
+<ul>
+<li><strong>Layers:</strong> <code>cxp_t_*</code> framed, checksummed transport (with retransmit/sync) under an app layer
+  (<code>CXP_app_*</code>, file‑transfer manager <code>cxp_app_fm_*</code>).</li>
+<li><strong>Bonding:</strong> commitment‑based <strong>ECDH on NIST P‑256</strong> (<code>secp256r1</code>, confirmed:
+  <code>cxp_ecdh_new</code> calls <code>mbedtls_ecp_group_load(grp, 3, …)</code>). Each side sends a commitment (hash of
+  its public key) before the public key, then a <strong>6‑digit numeric passkey</strong> is shown for the user to
+  compare (<code>cb_cxp_bonding_verification(state, uuid, uint32)</code>, JNI <code>_connextReceiveBondingPasskey</code>).</li>
+<li><strong>Session:</strong> AES (mbedtls) with keys via <strong>HKDF</strong>, optional <strong>zlib</strong> compression. Bonded device
+  UUIDs are persisted. App‑level auth messages (<code>CXP_ID_AUTH_CHALLENGE/RESPONSE/USER</code>) also exist.</li>
+<li><strong>Attitude:</strong> <code>CXP_ID_ATTITUDE_OUT_5HZ</code> / <code>CXP_ID_ATTITUDE_OUT_10HZ</code>, <code>CXP_ID_ATTITUDE_SOURCE</code>,
+  <code>CXP_ID_AHRS_ZERO_ATTITUDE</code>, class <code>ConnextMessageAHRS</code>. 185+ <code>CXP_ID_*</code> message types total,
+  including the same GPS/traffic/weather products as the legacy channel.</li>
+</ul>
+<p>Implementing Connext (P‑256 bonding + passkey + AES) is the work required to read GDL 39 data —
+including attitude — on an iPhone. It cannot be done by replaying legacy captures.</p>
+<h3 id="101-connext-transport-framing-confirmed-live-apk">10.1 Connext transport framing (confirmed — live + APK)</h3>
+<p>The <code>cxp_t_*</code> transport layer is decoded and checksum‑verified (<code>tools/gdl39/dump_all.py --connext</code>).
+On the RFCOMM channel each frame is:</p>
+<pre><code>C0 | 01 | len16 LE | id | flags | b6 b7 b8 | payload… | checksum
+└flag┘ └const┘ └total len┘ └9-byte header (confirmed in cxp_t_hdr_bld)┘        └2's-comp┘
+</code></pre>
+<ul>
+<li><strong>Header = 9 bytes.</strong> <code>cxp_t_hdr_bld</code> writes <code>[0]=0xC0</code>, <code>[1]=0x01</code>, <code>[2..3]=len16</code> (total frame
+  length, LE), <code>[4]=id</code>, <code>[5]=</code> a context/flags byte, <code>[6..8]=</code> sequence/token + sub‑length (byte 7
+  comes from a generator call; refine during bonding).</li>
+<li><strong>Checksum</strong> (last byte) = <code>cxp_t_checksum</code> = two's complement of the sum of every preceding byte
+  <strong>including the <code>C0</code></strong>. Verified: the hello's <code>0xDF</code> = <code>(-Σ) &amp; 0xFF</code>.</li>
+<li><strong>The device's repeating hello</strong> (<code>id=0x03</code>, ~1 Hz until answered) is the transport equivalent of
+  the legacy <code>10/178</code> wake:
+  <code>C0 01 16 00 | 03 01 00 25 40 | 02 01 00 04 10 27 ff ff &lt;counter32&gt; | &lt;cksum&gt;</code>
+  The trailing <code>counter32</code> increments with device uptime.</li>
+<li>On iOS/iAP the <code>C0</code> flag and (likely) the outer checksum are supplied by the iAP transport; the app
+  sees the bare <code>01 &lt;len16&gt; …</code> frame. Framing reconciliation between the two is a porting detail.</li>
+</ul>
+<p>Still ahead: the bonding exchange (<code>CXP_bonding_*</code>), ECDH P‑256 (<code>cxp_ecdh_*</code>), the passkey, and the
+AES/HKDF session (<code>connext_cxp_decrypt</code>) — then message decode (<code>CXP_ID_ATTITUDE_OUT_*</code> for AHRS).</p>
+<hr />
+<h2 id="11-how-each-app-and-os-connects-ipa-apk-survey">11. How each app and OS connects (IPA + APK survey)</h2>
+<p>To settle <em>which</em> protocol other EFB apps actually use with this GDL 39 3D, the shipping apps were
+inspected directly: iOS IPAs (via <code>ipatool</code> + the owner's Apple ID — only the unencrypted
+<code>Info.plist</code> was read; the FairPlay‑encrypted binaries were not touched) and Android XAPKs (via
+APKPure). Survey date 2026‑12‑04. IPAs/APKs kept under <code>../phone_apps/</code>.</p>
+<h3 id="111-ios-gated-by-declared-external-accessory-protocols">11.1 iOS — gated by declared External Accessory protocols</h3>
+<p>iOS only lets an app see an accessory if one of the accessory's advertised protocol strings is listed
+in the app's <code>UISupportedExternalAccessoryProtocols</code>. iOS gives apps <strong>no raw Bluetooth SPP/RFCOMM
+access</strong>, so the legacy serial channel (§2–§8) is unreachable on iOS. What each app declares for
+Garmin:</p>
+<table>
+<thead>
+<tr>
+<th>iOS app (build)</th>
+<th>Garmin EA protocol(s) declared</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FltPlan Go <strong>for iPhone</strong> <code>com.Fltplan.Go.iPhone</code> 5.0.32 (1158)</td>
+<td><strong><code>com.garmin.connext</code> only</strong> (+ XGPS170, DAC GDC64 — other receivers)</td>
+</tr>
+<tr>
+<td>ForeFlight <code>com.foreflight.ForeFlightMobile</code> 18.9.5 (3209)</td>
+<td><strong><code>com.garmin.connext</code> only</strong> (+ nvc.bt.iap, Bad Elf, XGPS150, GDC64)</td>
+</tr>
+<tr>
+<td>Garmin Pilot <code>com.digitalcyclone.pilot</code> 26.11 (45)</td>
+<td><code>com.garmin.connext</code> <strong>+ <code>com.garmin.gdl39_a…_d</code></strong> (+ inReach, Bad Elf)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>The <code>com.garmin.gdl39_a…_d</code> strings Garmin Pilot carries are <strong>app‑side support for <em>older</em> GDL 39
+  firmware</strong> that advertised a legacy iAP protocol. <strong>This fw‑4.81 unit does not advertise them</strong> —
+  confirmed by AeroPulse's own accessory log (<code>protocols [com.garmin.connext]</code>) and by the fact that
+  declaring <code>gdl39_a…_d</code> in AeroPulse made iOS show <em>no</em> accessory at all.</li>
+<li><strong>Conclusion:</strong> on iPhone, every one of these apps reaches this GDL 39 <strong>only through
+  <code>com.garmin.connext</code></strong>. There is no legacy stream to use on iOS.</li>
+</ul>
+<h3 id="112-android-no-protocol-gate-apps-carry-both-transports">11.2 Android — no protocol gate; apps carry both transports</h3>
+<p>Android has no External‑Accessory allow‑list. An app opens classic‑Bluetooth <strong>SPP/RFCOMM</strong> or <strong>BLE</strong>
+directly, so apps simply ship whatever GDL 39 code they support. Both Android apps carry <strong>both</strong>
+protocols:</p>
+<table>
+<thead>
+<tr>
+<th>Android app</th>
+<th>Legacy SPP / Blowfish</th>
+<th>Connext</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FltPlan Go <code>com.fltplan.go</code> 5.0.21</td>
+<td>✅</td>
+<td>✅</td>
+<td><code>com.digcy.gdl39.auth.CipherBlowfish</code>, <code>createRfcommSocketToServiceRecord</code>, SPP UUID <code>00001101</code>; <strong>and</strong> <code>libDCI_CONNEXT.so</code>, <code>com.digcy.pilot.connext.*</code>, Connext UUID <code>58e1f790</code></td>
+</tr>
+<tr>
+<td>Garmin Pilot <code>com.digcy.pilot</code> 26.11</td>
+<td>✅</td>
+<td>✅</td>
+<td>same, plus <code>libConnextPackager.so</code> (first‑party Connext message serializer)</td>
+</tr>
+</tbody>
+</table>
+<p>Neither Android app contains the <code>com.garmin.*</code> EA strings — those are an iOS‑only concept.</p>
+<h3 id="113-the-takeaway-its-apples-sandbox-not-the-device">11.3 The takeaway: it's Apple's sandbox, not the device</h3>
+<p>The GDL 39 3D genuinely serves <strong>both</strong> protocols over classic Bluetooth at once (SDP shows SPP on
+RFCOMM ch 1 <strong>and</strong> the custom Connext service <code>58e1f790</code>). Android apps use both; iOS apps can use
+only Connext because Apple withholds raw SPP from third‑party apps. So the "Connext‑only" constraint
+on iPhone is an <strong>iOS limitation, not a GDL 39 limitation</strong>.</p>
+<h3 id="114-connext-is-reachable-from-a-pcwsl-for-development">11.4 Connext is reachable from a PC/WSL for development</h3>
+<p>The same custom RFCOMM Connext service the Android apps use (<code>58e1f790-aa26-11e3-a5e2-0800200c9a66</code>)
+is reachable from Windows/WSL (<code>tools/gdl39/btuuid.py</code>, Windows Bluetooth sockets). It sends a hello
+every ~1 s:</p>
+<pre><code>c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff &lt;counter32&gt; &lt;checksum&gt;
+</code></pre>
+<p>The framing relationship to iOS:
+- <strong>RFCOMM (PC/WSL):</strong> <code>c0</code> start flag + <code>01 &lt;len16 LE&gt; &lt;payload&gt;</code> + trailing checksum.
+- <strong>iOS iAP:</strong> the bare <code>01 &lt;len16 LE&gt; &lt;payload&gt;</code> (iAP supplies the outer framing).</p>
+<p>The <strong>inner Connext frame is identical on both transports</strong>, so the entire Connext stack (transport,
+ECDH bonding, passkey, AES/HKDF, message decode including attitude) can be developed and verified in
+Python against the real device from WSL, then ported to Swift — leaving only the iOS <code>EASession</code>
+shim, on‑device bonding/passkey, and app integration to do on the iPhone.</p>
+<hr />
+<h2 id="12-practical-notes">12. Practical notes</h2>
+<h3 id="111-connecting-from-wsl-windows-for-debugging">11.1 Connecting from WSL / Windows for debugging</h3>
+<p>WSL2 has no Bluetooth stack. Reach the SPP port through Windows:</p>
+<pre><code class="language-powershell"># one-time
+py -m pip install --user pyserial
+# live dump of every decoded stream
+py METARs\tools\gdl39\dump_all.py COM5 --seconds 16
+</code></pre>
+<p><code>dump_all.py</code> runs the full handshake (with the proactive‑wake kick) and prints identity, GPS,
+ownship, traffic targets, ground stations, and a raw sample of every message key. <code>fw_serial.py</code> is
+a smaller variant that just pulls firmware + serial.</p>
+<h3 id="112-firmware-safety">11.2 Firmware safety</h3>
+<p>GDL 39 firmware updates over Bluetooth were historically <strong>unauthenticated</strong> (CCS'14,
+"A Security Analysis of an In‑Cockpit…"). <strong>Never send the device unknown/fuzzed commands.</strong> Only
+the documented, verified handshake packets above are safe.</p>
+<h3 id="113-verified-device-values-20261204">11.3 Verified device values (2026‑12‑04)</h3>
+<ul>
+<li>System Software <strong>4.81</strong>, ATmega <strong>232</strong>, MT3329 GPS <strong>2.70</strong></li>
+<li>Serial / unit id <strong>3930203707</strong></li>
+<li>SPP on <code>COM5</code>, Garmin Bluetooth VID <code>0x0087</code>, MAC <code>14:8F:21:A2:87:4D</code></li>
+<li>No attitude on the legacy channel (Connext only).</li>
+</ul>
+<hr />
+<p><em>See <code>GDL39Protocol.swift</code> / <code>GDL39Manager.swift</code> (AeroPulse) and <code>tools/gdl39/</code> (Python) for the
+reference implementations.</em></p>
+<p class="foot">Generated 2026-12-04 from GDL39-Protocol.md · AeroPulse engineering notes.</p>
+</div></body></html>
