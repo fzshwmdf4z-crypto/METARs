@@ -1127,7 +1127,7 @@ struct MapScreen: View {
     @AppStorage("mapTrackUp") private var trackUp = true
     @AppStorage("mapFollow") private var follow = true
     @State private var followHold = false      // follow's own LocationTracker.start(), balanced on stop
-    @State private var panelOpen = true
+    @State private var panelOpen = false   // ☰ menu starts closed; tap ☰ to open
     @State private var query = ""
     @State private var message: String?
     @State private var userToken = 0
