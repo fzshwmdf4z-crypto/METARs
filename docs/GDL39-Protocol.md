@@ -420,26 +420,43 @@ The `cxp_t_*` transport layer is decoded and checksum‑verified (`tools/gdl39/d
 On the RFCOMM channel each frame is:
 
 ```
-C0 | 01 | len16 LE | id | flags | b6 b7 b8 | payload… | checksum
-└flag┘ └const┘ └total len┘ └9-byte header (confirmed in cxp_t_hdr_bld)┘        └2's-comp┘
+C0 | 01 | len16 LE | id | flags | payload… | checksum
+└flag┘ └const┘ └total len┘  │     │         └2's-comp┘
+                           id   flags
 ```
 
-- **Header = 9 bytes.** `cxp_t_hdr_bld` writes `[0]=0xC0`, `[1]=0x01`, `[2..3]=len16` (total frame
-  length, LE), `[4]=id`, `[5]=` a context/flags byte, `[6..8]=` sequence/token + sub‑length (byte 7
-  comes from a generator call; refine during bonding).
+- **Header = 6 bytes:** `[0]=0xC0`, `[1]=0x01`, `[2..3]=len16` (total frame length incl. `C0` and
+  checksum, LE), `[4]=id`, `[5]=flags`. (Corrected from an earlier 9‑byte guess — the `00 25 40`
+  that looked like header bytes is actually the first three bytes of the *sync payload*. Confirmed by
+  the device's 8‑byte ACK below, which leaves no room for a 9‑byte header.)
 - **Checksum** (last byte) = `cxp_t_checksum` = two's complement of the sum of every preceding byte
-  **including the `C0`**. Verified: the hello's `0xDF` = `(-Σ) & 0xFF`.
-- **The device's repeating hello** (`id=0x03`, ~1 Hz until answered) is the transport equivalent of
-  the legacy `10/178` wake:
+  **including the `C0`**. Verified on every frame seen.
+- **The device's repeating hello** (`id=0x03`, `flags=0x01`, ~1 Hz until answered) is the transport
+  equivalent of the legacy `10/178` wake:
   ```
-  C0 01 16 00 | 03 01 00 25 40 | 02 01 00 04 10 27 ff ff <counter32> | <cksum>
+  C0 01 16 00 | 03 01 | 00 25 40 02 01 00 04 10 27 ff ff <counter32> | <cksum>
+  └ header ──┘         └──────────── 15-byte sync payload ───────────┘
   ```
-  The trailing `counter32` increments with device uptime.
-- On iOS/iAP the `C0` flag and (likely) the outer checksum are supplied by the iAP transport; the app
-  sees the bare `01 <len16> …` frame. Framing reconciliation between the two is a porting detail.
+  The trailing `counter32` increments with device uptime. `ff ff` is a limit (max frame size,
+  0xFFFF); `10 27` = 0x2710 (10000), likely a timeout.
 
-Still ahead: the bonding exchange (`CXP_bonding_*`), ECDH P‑256 (`cxp_ecdh_*`), the passkey, and the
-AES/HKDF session (`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS).
+**Transport sync handshake — VERIFIED LIVE.** The client answers the hello with its own sync frame
+(same `id=0x03` structure, our counter), and the device accepts it and advances:
+
+```
+host→dev   C0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff 00 00 00 00 84   (client sync)
+dev→host   C0 01 08 00 02 02 01 32                                             (id=0x02 sync ACK)
+```
+
+The device then **stops the hello** and waits for the client to drive bonding (no retransmit when the
+client is quiet, so the ACK is one‑shot). So `id=0x02` is the transport ACK frame type. This is the
+first live step of the Connext client (`tools/gdl39/sync_probe.py`). It is a link‑layer sync, not an
+app‑layer `CXP_ID_*` command, so it is safe to send.
+
+Still ahead (the hard, multi‑session core): the bonding exchange (`CXP_bonding_*`, 194‑byte state),
+ECDH P‑256 (`cxp_ecdh_*`) with commitment exchange, the passkey, CRAM, and the AES/HKDF session
+(`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS). Layering:
+`connext_cxp_*` (top/JNI) → `CXP_bonding_*` / `CXP_app_*` → `CXP_t_*` (transport).
 
 ### 10.2 Attitude message — `ConnextMessageAHRS` (decompiled from Java)
 
