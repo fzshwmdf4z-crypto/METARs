@@ -27,31 +27,35 @@ enum AWC {
         .init(id: "ice", title: "Icing", systemImage: "snowflake", url: gfa("ice"))
     ]
 
-    /// Documented static GFA image pattern: data/products/gfa/FHH_gfa_[sfc|clouds]_[region].png
-    static func staticGFA(product: String, region: String, hour: Int) -> URL {
-        let hh = String(format: "%02d", hour)
-        return URL(string: "https://aviationweather.gov/data/products/gfa/F\(hh)_gfa_\(product)_\(region).png")!
-    }
 }
 
 struct ChartsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Prognostic") {
-                    link(AWC.progChart)
-                }
-                Section("GFA Forecast") {
-                    ForEach(AWC.gfaLayers) { link($0) }
-                }
-                Section {
-                    NavigationLink {
-                        StaticGFAView()
-                    } label: {
-                        Label("Static GFA Images", systemImage: "photo")
+                WxChartCacheSection()
+
+                Section("Charts (live or saved)") {
+                    ForEach(WxChartCatalog.all) { p in
+                        NavigationLink {
+                            WxChartViewer(product: p)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label(p.title, systemImage: p.systemImage)
+                                Text(p.subtitle + " · " + p.hours.map(p.label).joined(separator: " "))
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
                     }
+                }
+
+                Section {
+                    link(AWC.progChart)
+                    ForEach(AWC.gfaLayers) { link($0) }
+                } header: {
+                    Text("Interactive (live only)")
                 } footer: {
-                    Text("Charts load live from aviationweather.gov. Pinch to zoom.")
+                    Text("The interactive aviationweather.gov pages, including turbulence, temperature and winds aloft, draw their maps in the browser from live data, so they can't be saved for offline use.")
                 }
             }
             .navigationTitle("Charts")
@@ -85,56 +89,6 @@ struct WebChartView: View {
                     Link(destination: url) { Image(systemName: "safari") }
                 }
             }
-    }
-}
-
-struct StaticGFAView: View {
-    @AppStorage("gfaRegion") private var region = "ne"
-    @AppStorage("gfaProduct") private var product = "clouds"
-    @State private var hour = 3
-    @State private var reloadToken = 0
-    @State private var isLoading = true
-
-    private static let regions: [(code: String, name: String)] = [
-        ("us", "CONUS"), ("ne", "Northeast"), ("e", "East"), ("se", "Southeast"),
-        ("nc", "North Central"), ("c", "Central"), ("sc", "South Central"),
-        ("nw", "Northwest"), ("w", "West"), ("sw", "Southwest")
-    ]
-
-    private var url: URL { AWC.staticGFA(product: product, region: region, hour: hour) }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Picker("Product", selection: $product) {
-                Text("Clouds").tag("clouds")
-                Text("Surface").tag("sfc")
-            }
-            .pickerStyle(.segmented)
-
-            HStack {
-                Picker("Region", selection: $region) {
-                    ForEach(Self.regions, id: \.code) { Text($0.name).tag($0.code) }
-                }
-                Spacer()
-            }
-
-            Picker("Forecast hour", selection: $hour) {
-                ForEach([3, 6, 9, 12, 15], id: \.self) { Text("+\($0)h").tag($0) }
-            }
-            .pickerStyle(.segmented)
-
-            WebView(url: url, reloadToken: reloadToken, isLoading: $isLoading)
-                .overlay { if isLoading { ProgressView() } }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .padding(.horizontal)
-        .navigationTitle("Static GFA")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button { reloadToken += 1 } label: { Image(systemName: "arrow.clockwise") }
-            }
-        }
     }
 }
 
