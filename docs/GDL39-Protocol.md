@@ -487,6 +487,37 @@ call `CXP_new`, provide the transport's physical‑send callback (→ RFCOMM soc
 message‑delivery callback (← decoded messages incl. attitude), then let Garmin's own code run the
 handshake against the live GDL 39.
 
+**Update — `connext_cxp_new` works in emulation.** Driving `connext_cxp_new` (rather than `CXP_new`)
+builds the whole stack itself from a platform ops table and returns a live instance: it allocates the
+`0x10ec` manager, runs `CXP_bonding_new` (which **generates an ECDH keypair** via mbedtls, DRBG seeded
+from an emulated `/dev/urandom`), persists bonding state to NV, and initializes the protocol/message
+layers — ~221 native calls, no faults, and remarkably only **one** platform callback was needed; libc
+stubs cover the rest. The emulator (`tools/gdl39/cxpemu.py`) adds VFP/NEON, a robust trap‑return
+(emu_stop+restart), string/mem/NV stubs, and entropy. Harness proven on the `cxp_t_checksum` oracle.
+
+### 10.1.2 The driver contract — `ConnextProtocol` (Java JNI boundary)
+
+The real API the app uses is the Java class `com.digcy.pilot.connext.ConnextProtocol`, whose `native`
+methods bind 1:1 to the lib's `connext_cxp_*` functions. The signatures are simple and **pull/push via
+`ByteBuffer`** — there is *no* physical‑send callback to implement:
+
+| Java `native` method | Maps to | Role |
+|---|---|---|
+| `connextNew(short[] ids, String name) → long` | `connext_cxp_new` | create instance; `ids` = subscribed message IDs, `name` = device/NV name; returns a handle |
+| `connextAdd(long h, int, int) → boolean` | `connext_cxp_add` | add/configure a connection on the handle |
+| `connextIncoming(long h, ByteBuffer)` | `connext_cxp_incoming` | **feed bytes received from the device** |
+| `connextOutgoing(long h, ByteBuffer) → int` | `connext_cxp_outgoing` | **pull bytes to send to the device** (returns length) |
+| `connextDecrypt(long h, ByteBuffer, int)` | `connext_cxp_decrypt` | decrypt a message in place |
+| `connextAuthenticate(long h, long, ByteBuffer, ByteBuffer) → boolean` | `connext_cxp_auth` | auth challenge/response |
+| `connextNotify(long h, int)` / `connextRqst(long h, int)` / `connextRqstMode(long h, int,int,int)` | `connext_cxp_notify/rqst/rqst_mode` | notify/request message streams |
+| `MathCrc32Update(byte, long)` / `MathCrc32BlkUpdate(ByteBuffer, long, long)` | — | CRC helpers |
+
+So the loop is: `h = connextNew(ids, name)` → `connextAdd(h, …)` → then pump
+`connextOutgoing(h, buf)` to the socket and `connextIncoming(h, deviceBytes)` back in, and the lib runs
+`sync → bonding → ECDH → AES` internally; decoded messages (incl. `ConnextMessageAHRS`) come back out.
+This is exactly what the emulator will drive against the live RFCOMM channel (the JNI wrapper lib that
+translates `ByteBuffer`→`(ptr,len)` is what the emulator replaces).
+
 ### 10.2 Attitude message — `ConnextMessageAHRS` (decompiled from Java)
 
 The application messages are serialized/parsed in Java (`com.digcy.pilot.connext.messages.*`), decoded

@@ -617,6 +617,73 @@ calls Thumb functions. Validated: <code>cxp_t_checksum</code> returns the correc
 call <code>CXP_new</code>, provide the transport's physical‑send callback (→ RFCOMM socket) and the app's
 message‑delivery callback (← decoded messages incl. attitude), then let Garmin's own code run the
 handshake against the live GDL 39.</p>
+<p><strong>Update — <code>connext_cxp_new</code> works in emulation.</strong> Driving <code>connext_cxp_new</code> (rather than <code>CXP_new</code>)
+builds the whole stack itself from a platform ops table and returns a live instance: it allocates the
+<code>0x10ec</code> manager, runs <code>CXP_bonding_new</code> (which <strong>generates an ECDH keypair</strong> via mbedtls, DRBG seeded
+from an emulated <code>/dev/urandom</code>), persists bonding state to NV, and initializes the protocol/message
+layers — ~221 native calls, no faults, and remarkably only <strong>one</strong> platform callback was needed; libc
+stubs cover the rest. The emulator (<code>tools/gdl39/cxpemu.py</code>) adds VFP/NEON, a robust trap‑return
+(emu_stop+restart), string/mem/NV stubs, and entropy. Harness proven on the <code>cxp_t_checksum</code> oracle.</p>
+<h3 id="1012-the-driver-contract-connextprotocol-java-jni-boundary">10.1.2 The driver contract — <code>ConnextProtocol</code> (Java JNI boundary)</h3>
+<p>The real API the app uses is the Java class <code>com.digcy.pilot.connext.ConnextProtocol</code>, whose <code>native</code>
+methods bind 1:1 to the lib's <code>connext_cxp_*</code> functions. The signatures are simple and <strong>pull/push via
+<code>ByteBuffer</code></strong> — there is <em>no</em> physical‑send callback to implement:</p>
+<table>
+<thead>
+<tr>
+<th>Java <code>native</code> method</th>
+<th>Maps to</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>connextNew(short[] ids, String name) → long</code></td>
+<td><code>connext_cxp_new</code></td>
+<td>create instance; <code>ids</code> = subscribed message IDs, <code>name</code> = device/NV name; returns a handle</td>
+</tr>
+<tr>
+<td><code>connextAdd(long h, int, int) → boolean</code></td>
+<td><code>connext_cxp_add</code></td>
+<td>add/configure a connection on the handle</td>
+</tr>
+<tr>
+<td><code>connextIncoming(long h, ByteBuffer)</code></td>
+<td><code>connext_cxp_incoming</code></td>
+<td><strong>feed bytes received from the device</strong></td>
+</tr>
+<tr>
+<td><code>connextOutgoing(long h, ByteBuffer) → int</code></td>
+<td><code>connext_cxp_outgoing</code></td>
+<td><strong>pull bytes to send to the device</strong> (returns length)</td>
+</tr>
+<tr>
+<td><code>connextDecrypt(long h, ByteBuffer, int)</code></td>
+<td><code>connext_cxp_decrypt</code></td>
+<td>decrypt a message in place</td>
+</tr>
+<tr>
+<td><code>connextAuthenticate(long h, long, ByteBuffer, ByteBuffer) → boolean</code></td>
+<td><code>connext_cxp_auth</code></td>
+<td>auth challenge/response</td>
+</tr>
+<tr>
+<td><code>connextNotify(long h, int)</code> / <code>connextRqst(long h, int)</code> / <code>connextRqstMode(long h, int,int,int)</code></td>
+<td><code>connext_cxp_notify/rqst/rqst_mode</code></td>
+<td>notify/request message streams</td>
+</tr>
+<tr>
+<td><code>MathCrc32Update(byte, long)</code> / <code>MathCrc32BlkUpdate(ByteBuffer, long, long)</code></td>
+<td>—</td>
+<td>CRC helpers</td>
+</tr>
+</tbody>
+</table>
+<p>So the loop is: <code>h = connextNew(ids, name)</code> → <code>connextAdd(h, …)</code> → then pump
+<code>connextOutgoing(h, buf)</code> to the socket and <code>connextIncoming(h, deviceBytes)</code> back in, and the lib runs
+<code>sync → bonding → ECDH → AES</code> internally; decoded messages (incl. <code>ConnextMessageAHRS</code>) come back out.
+This is exactly what the emulator will drive against the live RFCOMM channel (the JNI wrapper lib that
+translates <code>ByteBuffer</code>→<code>(ptr,len)</code> is what the emulator replaces).</p>
 <h3 id="102-attitude-message-connextmessageahrs-decompiled-from-java">10.2 Attitude message — <code>ConnextMessageAHRS</code> (decompiled from Java)</h3>
 <p>The application messages are serialized/parsed in Java (<code>com.digcy.pilot.connext.messages.*</code>), decoded
 here with <code>androguard</code>. The AHRS/attitude message (<code>CXP_ID_ATTITUDE_OUT_5HZ/10HZ</code>) carries:</p>
