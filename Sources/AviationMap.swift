@@ -335,6 +335,9 @@ struct AviationMapView: UIViewRepresentable {
     var gfaImage: UIImage? = nil
     var gfaAlpha: Double = 0.65
     var gfaVersion: Int = 0
+    /// LAMP station layer (LAMPWeather.swift); rebuilt when lampVersion changes. Tapping a dot calls onLAMP.
+    var lampVersion: Int = 0
+    var onLAMP: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -447,6 +450,16 @@ struct AviationMapView: UIViewRepresentable {
                 } else {
                     map.insertOverlay(o, at: 0, level: .aboveLabels)
                 }
+            }
+        }
+
+        c.onLAMP = onLAMP
+        if c.lampVersion != lampVersion {
+            c.lampVersion = lampVersion
+            map.removeOverlays(map.overlays.filter { $0 is LAMPOverlay })
+            let lamp = LAMPStore.shared
+            if let p = lamp.product, !lamp.stations.isEmpty {
+                map.addOverlay(LAMPOverlay(stations: lamp.stations, product: p, hour: lamp.hourIndex, shade: lamp.shade), level: .aboveLabels)
             }
         }
 
@@ -661,6 +674,8 @@ struct AviationMapView: UIViewRepresentable {
         var onObstacle: (ObstacleInfo) -> Void = { _ in }
         var onUserPan: () -> Void = {}
         var gfaVersion = -1
+        var lampVersion = -1
+        var onLAMP: (String) -> Void = { _ in }
         // Camera steering (follow / track-up) must never fight the user or flood the map with work:
         // - no steering while a finger is on the map, and for a moment after it lifts;
         // - at most 4 camera moves a second, and only for visible changes (> 1.5° or > 4 pt);
@@ -940,6 +955,14 @@ struct AviationMapView: UIViewRepresentable {
                     return
                 }
             }
+            // LAMP airport dots: tap one for its full forecast.
+            if let lo = map.overlays.first(where: { $0 is LAMPOverlay }) as? LAMPOverlay {
+                let radius = 22 * map.visibleMapRect.width / Double(max(map.bounds.width, 1))
+                if let i = lo.nearest(to: mp, within: radius) {
+                    onLAMP(lo.dots[i].id)
+                    return
+                }
+            }
             // Airspace boundary lines (class, special use, ARTCC): tap the line for what it is.
             let tolerance = 18 * map.visibleMapRect.width / Double(max(map.bounds.width, 1))
             var hits: [AirspaceItem] = []
@@ -980,6 +1003,7 @@ struct AviationMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if overlay is GFAOverlay { return GFARenderer(overlay: overlay) }
+            if overlay is LAMPOverlay { return LAMPRenderer(overlay: overlay) }
             if let r = AeroColor.renderer(for: overlay) { return r }
             if overlay is ObstacleOverlay { return ObstacleRenderer(overlay: overlay) }
             if let terrain = overlay as? TerrainOverlay { return MKTileOverlayRenderer(tileOverlay: terrain) }
@@ -1146,6 +1170,9 @@ struct MapScreen: View {
     @AppStorage("mapShowUser") private var showUser = false
     @AppStorage("mapTrackUp") private var trackUp = true
     @ObservedObject private var gfa = GFAStore.shared
+    @ObservedObject private var lamp = LAMPStore.shared
+    @State private var lampStation: StationID?
+    @AppStorage("panelLAMPOpen") private var lampOpen = false
     @AppStorage("panelGFAOpen") private var gfaOpen = false
     @AppStorage("mapFollow") private var follow = true
     @State private var followHold = false      // follow's own LocationTracker.start(), balanced on stop
@@ -1225,7 +1252,8 @@ struct MapScreen: View {
                             glideVersion: glide.enabled ? glide.version : -2,
                             trackUp: trackUp, follow: follow,
                             onUserPan: { if follow { follow = false } },
-                            gfaImage: gfa.image, gfaAlpha: gfa.opacity, gfaVersion: gfa.version)
+                            gfaImage: gfa.image, gfaAlpha: gfa.opacity, gfaVersion: gfa.version,
+                            lampVersion: lamp.version, onLAMP: { lampStation = StationID(id: $0) })
                 .ignoresSafeArea(edges: .top)
 
             // Top-left: nearest suitable airport and the glide ring (opposite the ☰ menu).
@@ -1502,6 +1530,17 @@ struct MapScreen: View {
         }
         .onAppear { if follow && !followHold { tracker.start(); followHold = true } }
         .onAppear { if gfa.product != nil && gfa.image == nil { gfa.reload() } }
+        .task { if lamp.product != nil { await lamp.refreshIfNeeded() } }
+        .sheet(item: $lampStation) { s in
+            NavigationStack {
+                Group {
+                    if let st = lamp.stations.first(where: { $0.id == s.id }) { LAMPStationView(station: st) }
+                    else { Text("No LAMP forecast for \(s.id)") }
+                }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { lampStation = nil } } }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .onChange(of: follow) { on in
             if on && !followHold { tracker.start(); followHold = true }
             if !on && followHold { tracker.stop(); followHold = false }
@@ -1647,6 +1686,10 @@ struct MapScreen: View {
 
                 PanelSection(title: "Weather maps (GFA)", summary: gfa.product?.title ?? "Off", expanded: $gfaOpen) {
                     GFAPanelContent()
+                }
+
+                PanelSection(title: "LAMP (experimental)", summary: lamp.product?.title ?? "Off", expanded: $lampOpen) {
+                    LAMPPanelContent()
                 }
 
                 PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
