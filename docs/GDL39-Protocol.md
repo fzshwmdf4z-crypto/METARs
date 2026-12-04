@@ -453,6 +453,20 @@ client is quiet, so the ACK is one‑shot). So `id=0x02` is the transport ACK fr
 first live step of the Connext client (`tools/gdl39/sync_probe.py`). It is a link‑layer sync, not an
 app‑layer `CXP_ID_*` command, so it is safe to send.
 
+**Two frame shapes** (both start `C0 01 <len16>`; len includes `C0` and the trailing checksum):
+- **Control frames** — 6‑byte header `[C0, 01, len16, type, flags]` + payload + 1 checksum. Used by
+  sync (`type=0x03`) and ack (`type=0x02`). Verified live.
+- **Data frames** (`cxp_t_hdr_bld`, carry app/bonding PDUs) — 8‑byte header
+  `[C0, 01, len16, type|0x02, flags(=state+0x99), seq(=state+0x91), hdr_checksum]` + payload +
+  trailing checksum, where `hdr_checksum = cxp_t_checksum(buf, 7)` (a checksum over the first 7
+  header bytes) and `len = payload + 9`. The `seq` byte is an outgoing counter for the RTO/retransmit
+  system (`cxp_t_pkt_mngr_*`, `cxp_t_rto_*`); `type|0x02` appears to flag "ack‑required".
+
+Reversing aid: the lib's `bl`/`blx` calls go through ARM PLT veneers; resolve a stub to its symbol with
+`GOT = stub+8 + imm(w0) + imm(w1) + (w2&0xFFF)`, then look up `GOT` in `.rel.plt`. (`tools`‑side script
+in scratchpad.) This lets every function be read with real callee names (`CXP_put_u8`, `CXP_get_u16`,
+`cxp_t_checksum`, …).
+
 Still ahead (the hard, multi‑session core): the bonding exchange (`CXP_bonding_*`, 194‑byte state),
 ECDH P‑256 (`cxp_ecdh_*`) with commitment exchange, the passkey, CRAM, and the AES/HKDF session
 (`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS). Layering:
