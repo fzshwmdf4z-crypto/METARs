@@ -90,6 +90,30 @@ enum DataSource: String, CaseIterable, Identifiable {
 enum NetGate {
     private static let lock = NSLock()
     private static var _constrained = false
+    private static var _online = true
+    private static var _slowLink = false
+
+    /// False when iOS reports no usable network path (no Wi-Fi, cellular or satellite).
+    /// Callers skip network requests instead of waiting for them to time out.
+    static var online: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _online }
+        set { lock.lock(); _online = newValue; lock.unlock() }
+    }
+
+    /// True on a satellite (ultra-constrained) link: requests may still work, but slowly.
+    static var slowLink: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _slowLink }
+        set { lock.lock(); _slowLink = newValue; lock.unlock() }
+    }
+
+    struct Offline: LocalizedError {
+        var errorDescription: String? { "No internet connection." }
+    }
+
+    /// Throws `Offline` immediately when there's no network path.
+    static func requireOnline() throws {
+        if !online { throw Offline() }
+    }
 
     static var constrained: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _constrained }
@@ -178,6 +202,9 @@ final class NetworkModeStore: ObservableObject {
             else if path.usesInterfaceType(.wiredEthernet) { name = "Ethernet" }
             else if ok { name = "Other" }
             else { name = "No connection" }
+            // Set synchronously so a request started right after a change sees it.
+            NetGate.online = ok
+            NetGate.slowLink = ultra
             Task { @MainActor in
                 guard let self else { return }
                 self.ultraConstrained = ultra

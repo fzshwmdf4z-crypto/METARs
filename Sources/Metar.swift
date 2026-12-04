@@ -108,9 +108,11 @@ enum MetarService {
     static func fetch(query: [URLQueryItem]) async throws -> [Metar] {
         var comps = URLComponents(string: "https://aviationweather.gov/api/data/metar")!
         comps.queryItems = query + [URLQueryItem(name: "format", value: "json")]
+        try NetGate.requireOnline()
         var req = URLRequest(url: comps.url!)
         req.setValue("METARs-iOS/1.0", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 20
+        // Satellite links are slow; these run in the background, so give them longer.
+        req.timeoutInterval = NetGate.slowLink ? 60 : 20
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }

@@ -33,6 +33,10 @@ final class WindsStore: ObservableObject {
         guard !pts.isEmpty else { return }
         let key = pts.map { String(format: "%.1f,%.1f", $0.latitude, $0.longitude) }.joined(separator: ";") + "|\(Int(AppState.shared.plannedDeparture.timeIntervalSince1970 / 3600))"
         if !force, key == lastKey, let f = fetched, Date().timeIntervalSince(f) < 1800 { return }
+        guard NetGate.online else {
+            status = "Winds aloft: no connection. Planning without winds; tap Winds when online."
+            return
+        }
         loading = true
         defer { loading = false }
         var vars: [String] = []

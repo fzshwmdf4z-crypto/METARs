@@ -8,6 +8,8 @@ struct RouteMetarsSection: View {
     let single: NASRIndexEntry?
     @ObservedObject private var nasr = NASRStore.shared
     @ObservedObject private var tpp = TPPStore.shared
+    @ObservedObject private var net = NetworkModeStore.shared
+    @State private var waiting = false        // wanted while offline; retried when a connection returns
     @State private var rows: [(metar: Metar, detail: String)] = []
     @State private var loading = false
     @State private var failed: String?
@@ -19,9 +21,21 @@ struct RouteMetarsSection: View {
     var body: some View {
         if route.count >= 2 || single != nil {
             Section {
-                if loading && rows.isEmpty { HStack { ProgressView(); Text("Finding reporting stations…").foregroundStyle(.secondary) } }
+                if loading && rows.isEmpty {
+                    HStack {
+                        ProgressView()
+                        Text(net.ultraConstrained ? "Finding reporting stations over satellite…" : "Finding reporting stations…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if waiting {
+                    Text("No internet connection. METARs along the route will be pulled when a connection is available.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button { Task { await load() } } label: { Label("Pull METARs", systemImage: "arrow.clockwise") }
+                        .disabled(!net.connected || loading)
+                }
                 if let failed { Text(failed).font(.caption).foregroundStyle(.red) }
-                if !loading && rows.isEmpty && failed == nil { Text("No METARs within 50 NM").foregroundStyle(.secondary) }
+                if !loading && !waiting && rows.isEmpty && failed == nil { Text("No METARs within 50 NM").foregroundStyle(.secondary) }
                 ForEach(rows, id: \.metar.icaoId) { r in
                     let content = VStack(alignment: .leading, spacing: 2) {
                         MetarRow(metar: r.metar)
@@ -40,7 +54,8 @@ struct RouteMetarsSection: View {
                     if !rows.isEmpty { Text("\(rows.count)") }
                 }
             }
-            .task(id: key) { await load() }
+            // Re-runs when the route changes, and when the connection comes back.
+            .task(id: key + (net.connected ? "|on" : "|off")) { await load() }
         }
     }
 
@@ -48,6 +63,7 @@ struct RouteMetarsSection: View {
         guard NetGate.allows(.metar) else { failed = "Weather is off in constrained network mode."; return }
         let pts = route.count >= 2 ? route.compactMap(\.coordinate) : (single?.coordinate).map { [$0] } ?? []
         guard !pts.isEmpty else { rows = []; return }
+        guard net.connected else { waiting = true; failed = nil; return }
         loading = true
         defer { loading = false }
         let latPad = Self.radiusNM / 60 + 0.05
@@ -59,6 +75,7 @@ struct RouteMetarsSection: View {
         do {
             let ms = try await MetarService.fetch(query: [URLQueryItem(name: "bbox", value: box)])
             failed = nil
+            waiting = false
             if pts.count >= 2 {
                 let legs = RouteGeometry.legs(pts)
                 var out: [(Metar, Double, Double, String)] = []           // metar, along, off, detail
@@ -92,6 +109,12 @@ struct RouteMetarsSection: View {
                 }
                 rows = out.sorted { $0.1 < $1.1 }.map { (metar: $0.0, detail: $0.2) }
             }
+        } catch is NetGate.Offline {
+            waiting = true
+        } catch let err as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                                           .cannotConnectToHost, .dataNotAllowed, .internationalRoamingOff].contains(err.code) {
+            waiting = true
+            failed = nil
         } catch {
             failed = error.localizedDescription
         }

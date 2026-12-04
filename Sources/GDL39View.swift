@@ -115,6 +115,10 @@ struct GDL39View: View {
 
             Section {
                 Toggle("Log packets", isOn: $gdl.verboseLog)
+                Button {
+                    UIPasteboard.general.string = gdl.log.joined(separator: "\n")
+                } label: { Label("Copy log", systemImage: "doc.on.doc") }
+                    .disabled(gdl.log.isEmpty)
                 DisclosureGroup("Log (\(gdl.log.count))") {
                     ForEach(Array(gdl.log.suffix(150).enumerated().reversed()), id: \.offset) { _, line in
                         Text(line).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)

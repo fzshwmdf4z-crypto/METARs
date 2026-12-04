@@ -294,9 +294,12 @@ struct RoutePlanSection: View {
             Text(winds.status ?? winds.header ?? "Winds aloft not loaded")
         }
         .task(id: app.route.map(\.id).joined() + app.flightRules) {
-            await loadEndpoints()
+            // Run side by side: the plan shows right away and fills in as each finishes, so a slow
+            // or missing connection (winds, airport details) never holds up the rest.
+            async let endpoints: Void = loadEndpoints()
+            async let windsPull: Void = pullWinds(force: false)
             if app.flightRules == "IFR" { await ifrMin.compute(app.route) }
-            await pullWinds(force: false)
+            _ = await (endpoints, windsPull)
         }
         .alert("Save favorite route", isPresented: $showSave) {
             TextField("Name", text: $favName)

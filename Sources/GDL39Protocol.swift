@@ -3,7 +3,18 @@ import Foundation
 /// GDL 39 Bluetooth protocol (Garmin framing over iAP/RFCOMM), per the community
 /// reverse-engineering notes at github.com/daedalus/gdl39. Foundation-only so it can be unit-tested.
 enum GDL39 {
+    /// Documented GDL 39 session protocols (preferred, in order).
     static let protocols = ["com.garmin.gdl39_a", "com.garmin.gdl39_b", "com.garmin.gdl39_c", "com.garmin.gdl39_d"]
+    /// Every Garmin protocol the app declares (project.yml); any of these marks an accessory as a candidate.
+    static let declaredProtocols = protocols + ["com.garmin.gdl39", "com.garmin.gdl", "com.garmin.gdl39_3d",
+                                                "com.garmin.pilot", "com.garmin.aviation", "com.garmin.gdl50", "com.garmin.gdl52"]
+
+    /// Best protocol to open a session on, from what the accessory offers: a documented GDL 39 one,
+    /// else any Garmin one.
+    static func sessionProtocol(_ offered: [String]) -> String? {
+        protocols.first(where: offered.contains)
+            ?? offered.first { $0.lowercased().hasPrefix("com.garmin") }
+    }
     static let DLE: UInt8 = 0x10
     static let ETX: UInt8 = 0x03
     static let identityText = Array("Abcdef Ghijk".utf8)

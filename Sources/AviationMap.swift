@@ -326,6 +326,11 @@ struct AviationMapView: UIViewRepresentable {
     var onAirspace: ([AirspaceItem]) -> Void = { _ in }
     var glideRing: [CLLocationCoordinate2D]? = nil
     var glideVersion: Int = 0
+    /// Rotate the map so the direction of travel is up (false = north up).
+    var trackUp: Bool = false
+    /// Keep the ownship centered. Turned off (via onUserPan) when the user drags the map.
+    var follow: Bool = false
+    var onUserPan: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -573,8 +578,15 @@ struct AviationMapView: UIViewRepresentable {
             c.aero.update(map, layer: layer, routeIDs: Set(route.map(\.id) + [focus?.id].compactMap { $0 }))
         }
 
+        var showingTarget = false
         if c.focusToken != focusToken {
             c.focusToken = focusToken
+            // An explicit "show route / airport on map" (token > 0) wins over following the airplane.
+            if focusToken > 0 && follow {
+                showingTarget = true
+                let cb = onUserPan
+                DispatchQueue.main.async { cb() }
+            }
             if let line = map.overlays.first(where: { RouteLine.isRoute($0) }) {
                 map.setVisibleMapRect(line.boundingMapRect, edgePadding: UIEdgeInsets(top: 80, left: 50, bottom: 80, right: 200), animated: true)
             } else if let f = focus, let la = f.lat, let lo = f.lon {
@@ -589,6 +601,12 @@ struct AviationMapView: UIViewRepresentable {
                 map.setRegion(MKCoordinateRegion(center: loc, span: MKCoordinateSpan(latitudeDelta: 0.35, longitudeDelta: 0.35)), animated: true)
             }
         }
+
+        // Orientation and follow. Rotation is set by the North-up / Track-up button, not by two-finger twist.
+        c.onUserPan = onUserPan
+        if map.isRotateEnabled { map.isRotateEnabled = false }
+        c.steerCamera(map, heading: trackUp ? (heading ?? map.camera.heading) : 0,
+                      center: follow && !showingTarget ? ownship : nil)
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
@@ -623,6 +641,44 @@ struct AviationMapView: UIViewRepresentable {
         private var band: RubberBandLine?
         var onNet: (NetAircraft) -> Void = { _ in }
         var onObstacle: (ObstacleInfo) -> Void = { _ in }
+        var onUserPan: () -> Void = {}
+        /// A pinch/pan is in progress; don't move the camera under the user's fingers.
+        private var gestureActive = false
+
+        /// Point the camera at `heading` and, when following, center it on `center`.
+        func steerCamera(_ map: MKMapView, heading: Double, center: CLLocationCoordinate2D?) {
+            guard !gestureActive, map.bounds.width > 0 else { return }
+            let cam = map.camera
+            let turn = HeadingFilter.diff(cam.heading, heading)
+            var offset: CGFloat = 0
+            if let c = center {
+                let p = map.convert(c, toPointTo: map)
+                offset = hypot(p.x - map.bounds.midX, p.y - map.bounds.midY)
+            }
+            guard turn > 0.5 || offset > 1 else { return }
+            let next = cam.copy() as! MKMapCamera
+            next.heading = heading
+            if let c = center { next.centerCoordinate = c }
+            // Small steady updates snap (smooth at GPS/heading rates); big changes, like switching
+            // modes or turning Follow back on, animate.
+            map.setCamera(next, animated: turn > 20 || offset > 60)
+        }
+
+        private func userGestures(_ map: MKMapView) -> [UIGestureRecognizer] {
+            ((map.gestureRecognizers ?? []) + (map.subviews.first?.gestureRecognizers ?? []))
+                .filter { !($0 is UITapGestureRecognizer) && !($0 is UILongPressGestureRecognizer) }
+                .filter { $0.state == .began || $0.state == .changed }
+        }
+
+        func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
+            let active = userGestures(mapView)
+            gestureActive = !active.isEmpty
+            // A one-finger drag means "let me look around": stop following. Pinch-zoom keeps following.
+            if active.contains(where: { $0 is UIPanGestureRecognizer && $0.numberOfTouches == 1 }) {
+                let cb = onUserPan
+                DispatchQueue.main.async { cb() }
+            }
+        }
 
         func applyHeading(_ map: MKMapView) {
             for case let a as TrafficAnnotation in map.annotations {
@@ -637,6 +693,7 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            gestureActive = false
             applyHeading(mapView)
             onRegion(mapView.region)
             ChartAutoFill.shared.viewed(mapView, layer: layer)
@@ -1028,6 +1085,9 @@ struct MapScreen: View {
     @State private var namingWaypoint: AeroTarget?
     @State private var waypointName = ""
     @AppStorage("mapShowUser") private var showUser = false
+    @AppStorage("mapTrackUp") private var trackUp = true
+    @AppStorage("mapFollow") private var follow = true
+    @State private var followHold = false      // follow's own LocationTracker.start(), balanced on stop
     @State private var panelOpen = true
     @State private var query = ""
     @State private var message: String?
@@ -1079,10 +1139,10 @@ struct MapScreen: View {
     var body: some View {
         VStack(spacing: 0) {
         ZStack(alignment: .topTrailing) {
-            AviationMapView(layer: layer, radar: radar && !netMode.active, showUser: showUser,
+            AviationMapView(layer: layer, radar: radar && !netMode.active, showUser: showUser || follow,
                             focus: app.focus, route: app.route,
                             focusToken: app.mapFocusToken, userToken: userToken,
-                            heading: tracker.heading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
+                            heading: tracker.travelHeading, plate: app.mapPlate, plateOpacity: app.plateOpacity,
                             tfrs: showTFRs ? tfrStore.tfrs : [],
                             wxVersion: wx.version,
                             ownship: tracker.location?.coordinate,
@@ -1101,7 +1161,9 @@ struct MapScreen: View {
                             onAero: { radial = $0 },
                             onAirspace: { aeroSheet = .items($0) },
                             glideRing: glide.enabled ? glide.ring : nil,
-                            glideVersion: glide.enabled ? glide.version : -2)
+                            glideVersion: glide.enabled ? glide.version : -2,
+                            trackUp: trackUp, follow: follow,
+                            onUserPan: { if follow { follow = false } })
                 .ignoresSafeArea(edges: .top)
 
             // Top-left: nearest suitable airport and the glide ring (opposite the ☰ menu).
@@ -1148,6 +1210,27 @@ struct MapScreen: View {
                         .background(glide.enabled ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.ultraThinMaterial),
                                     in: RoundedRectangle(cornerRadius: 10))
                     }
+                    Button { follow.toggle() } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: follow ? "location.fill" : "location").font(.system(size: 17, weight: .bold))
+                            Text("FOLLOW").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .foregroundStyle(follow ? Color.white : Color.primary)
+                        .background(follow ? AnyShapeStyle(Color.blue) : AnyShapeStyle(.ultraThinMaterial),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel(follow ? "Following my airplane" : "Follow my airplane")
+                    Button { trackUp.toggle() } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: trackUp ? "location.north.line.fill" : "location.north.fill")
+                                .font(.system(size: 17, weight: .bold))
+                            Text(trackUp ? "TRK UP" : "N UP").font(.system(size: 8, weight: .heavy))
+                        }
+                        .frame(width: 46, height: 46)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel(trackUp ? "Map: track up. Tap for north up" : "Map: north up. Tap for track up")
                 }
                 if glide.enabled {
                     HStack(spacing: 6) {
@@ -1351,7 +1434,15 @@ struct MapScreen: View {
                                     usingGPS: tracker.location != nil)
             }
         }
-        .onDisappear { if showUser { tracker.stop() } }
+        .onDisappear {
+            if showUser { tracker.stop() }
+            if followHold { tracker.stop(); followHold = false }
+        }
+        .onAppear { if follow && !followHold { tracker.start(); followHold = true } }
+        .onChange(of: follow) { on in
+            if on && !followHold { tracker.start(); followHold = true }
+            if !on && followHold { tracker.stop(); followHold = false }
+        }
     }
 
     @AppStorage("panelChartOpen") private var chartOpen = false

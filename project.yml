@@ -21,7 +21,9 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UIDesignRequiresCompatibility: true
-        UISupportedExternalAccessoryProtocols: [com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d]
+        # The four documented GDL 39 protocols, plus other Garmin names in case newer firmware uses them.
+        # iOS hides an accessory from the app unless one of its protocols is listed here.
+        UISupportedExternalAccessoryProtocols: [com.garmin.gdl39_a, com.garmin.gdl39_b, com.garmin.gdl39_c, com.garmin.gdl39_d, com.garmin.gdl39, com.garmin.gdl, com.garmin.gdl39_3d, com.garmin.pilot, com.garmin.aviation, com.garmin.gdl50, com.garmin.gdl52]
         BuildTimestamp: "$(BUILD_TIMESTAMP)"
         BuildCommit: "$(BUILD_COMMIT)"
         NSMotionUsageDescription: "Uses the phone's motion sensors and barometer for the attitude indicator and altimeter."

@@ -111,15 +111,78 @@ enum GeoPDF {
     }
 }
 
+/// Smooths the phone's compass so the airplane symbol turns with the airplane, not with a jostled phone.
+///
+/// Two stages:
+/// 1. A 1 s circular low-pass (on the unit vector, so 359°→1° doesn't spin) that averages out jitter;
+///    a heading change settles in about 3 s.
+/// 2. A turn-rate cap. A real airplane turns at ~3°/s (standard rate); a phone swung by hand turns at
+///    100°/s or more. Capping at 12°/s (4× standard rate) passes real turns with about 1 s of lag,
+///    while a 60° swing of the phone and back moves the airplane only ~14°, and a ±20° jiggle ~1°.
+struct HeadingFilter {
+    var timeConstant = 1.0      // seconds
+    var maxRate = 12.0          // degrees per second
+    private(set) var value: Double?
+    private var x = 0.0, y = 0.0
+
+    mutating func reset() { value = nil }
+
+    /// Advance by `dt` seconds toward the latest raw reading; returns the smoothed heading (0..<360).
+    mutating func step(toward raw: Double, dt: Double) -> Double {
+        let r = raw * .pi / 180
+        guard let v = value else {
+            x = cos(r); y = sin(r); value = raw
+            return raw
+        }
+        let a = 1 - exp(-max(dt, 0) / timeConstant)
+        x += a * (cos(r) - x)
+        y += a * (sin(r) - y)
+        let target = HeadingFilter.norm(atan2(y, x) * 180 / .pi)
+        var d = target - v
+        if d > 180 { d -= 360 } else if d < -180 { d += 360 }
+        let limit = maxRate * dt
+        let out = HeadingFilter.norm(v + min(max(d, -limit), limit))
+        value = out
+        return out
+    }
+
+    static func norm(_ d: Double) -> Double {
+        let m = d.truncatingRemainder(dividingBy: 360)
+        return m < 0 ? m + 360 : m
+    }
+
+    /// Smallest absolute difference between two headings.
+    static func diff(_ a: Double, _ b: Double) -> Double {
+        let d = abs(norm(a) - norm(b))
+        return min(d, 360 - d)
+    }
+}
+
 /// Shared GPS position source.
 @MainActor
 final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = LocationTracker()
     @Published var location: CLLocation?
-    /// Phone compass heading, degrees true (falls back to magnetic).
+    /// Phone compass heading, degrees true (falls back to magnetic). Smoothed (see HeadingFilter).
     @Published var heading: CLLocationDirection?
-    /// Phone compass heading, degrees magnetic (for the HSI).
+    /// Phone compass heading, degrees magnetic (for the HSI). Smoothed the same way.
     @Published var magneticHeading: CLLocationDirection?
+
+    /// Direction of travel for track-up maps and the airplane symbol: the GPS course when moving
+    /// (≥ 10 kt, where the course is reliable), otherwise the smoothed compass heading.
+    var travelHeading: CLLocationDirection? {
+        if let l = location, l.speed >= 5, l.course >= 0 { return l.course }
+        return heading
+    }
+
+    // Latest raw compass readings and their filters, advanced by a 10 Hz timer so the smoothed value
+    // keeps converging even when the compass stops reporting (it only reports changes ≥ 1°).
+    private var rawTrue: Double?
+    private var rawMag: Double?
+    private var trueFilter = HeadingFilter()
+    private var magFilter = HeadingFilter()
+    private var smoothTimer: Timer?
+    private var lastTick = Date()
     @Published var denied = false
     /// "iPhone" or "GDL 39"
     @Published var source = "iPhone"
@@ -155,6 +218,12 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         manager.requestWhenInUseAuthorization()
         manager.startUpdatingLocation()
         if CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
+        if smoothTimer == nil {
+            lastTick = Date()
+            smoothTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tickHeading() }
+            }
+        }
     }
 
     func stop() {
@@ -162,6 +231,28 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         if users == 0 {
             manager.stopUpdatingLocation()
             manager.stopUpdatingHeading()
+            smoothTimer?.invalidate()
+            smoothTimer = nil
+            trueFilter.reset(); magFilter.reset()
+            rawTrue = nil; rawMag = nil
+        }
+    }
+
+    private func tickHeading() {
+        let now = Date()
+        let dt = min(now.timeIntervalSince(lastTick), 0.5)
+        lastTick = now
+        if let r = rawMag {
+            let m = magFilter.step(toward: r, dt: dt)
+            if magneticHeading.map({ HeadingFilter.diff($0, m) >= 0.3 }) ?? true { magneticHeading = m }
+        }
+        if let r = rawTrue {
+            let h = trueFilter.step(toward: r, dt: dt)
+            // In motion with the GDL 39, the airplane points along the GPS track instead (set in setExternal).
+            if !(externalActive && (location?.speed ?? 0) > 2.5),
+               heading.map({ HeadingFilter.diff($0, h) >= 0.3 }) ?? true {
+                heading = h
+            }
         }
     }
 
@@ -174,8 +265,9 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
         let m = newHeading.magneticHeading >= 0 ? newHeading.magneticHeading : nil
         Task { @MainActor in
-            self.magneticHeading = m
-            if !(self.externalActive && (self.location?.speed ?? 0) > 2.5) { self.heading = h }
+            // Store the raw reading; tickHeading() publishes the smoothed value.
+            self.rawMag = m
+            self.rawTrue = h
         }
     }
 

@@ -94,16 +94,18 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     var gdlAccessory: EAAccessory? {
         EAAccessoryManager.shared().connectedAccessories.first { acc in
-            acc.protocolStrings.contains { GDL39.protocols.contains($0) }
+            GDL39.sessionProtocol(acc.protocolStrings) != nil || acc.name.uppercased().contains("GDL")
         }
     }
 
     private static func describe(_ acc: EAAccessory) -> String {
-        "\(acc.name) [\(acc.protocolStrings.joined(separator: ", "))]"
+        "\(acc.name) by \(acc.manufacturer), model \(acc.modelNumber), fw \(acc.firmwareRevision), protocols [\(acc.protocolStrings.joined(separator: ", "))]"
     }
 
     /// Called at app launch and when the GDL 39 screen appears.
     func start() {
+        let all = EAAccessoryManager.shared().connectedAccessories
+        addLog("iOS lists \(all.count) accessor\(all.count == 1 ? "y" : "ies") to this app\(all.isEmpty ? "" : ": " + all.map(Self.describe).joined(separator: "; "))")
         refreshDetection()
         autoConnectIfPossible()
     }
@@ -147,7 +149,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         guard let acc = gdlAccessory else {
             let msg: String
             if all.isEmpty {
-                msg = "iOS isn't reporting a GDL 39 to the app. In iPhone Settings → Bluetooth the GDL 39 must say \"Connected\" (not just \"Not Connected\"). Tap it there to connect, make sure no other phone, tablet or PC is connected to it, then the app will connect automatically."
+                msg = "iOS isn't reporting any accessory to the app. If Settings → Bluetooth shows the GDL 39 as Connected: force-quit AeroPulse (swipe it away) and reopen it; if that doesn't help, turn the GDL 39 off and on and wait for Settings to say Connected. If it still says this, send the Diagnostics log."
             } else {
                 msg = "iOS reports \(all.map(\.name).joined(separator: ", ")) but no GDL 39. Check that the GDL 39 says \"Connected\" in iPhone Settings → Bluetooth."
             }
@@ -156,8 +158,14 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             addLog("Connect failed: no accessory with a GDL 39 protocol")
             return
         }
-        guard let proto = acc.protocolStrings.first(where: { GDL39.protocols.contains($0) }),
-              let s = EASession(accessory: acc, forProtocol: proto) else {
+        guard let proto = GDL39.sessionProtocol(acc.protocolStrings) else {
+            status = .failed("Found \(acc.name) but it offers no Garmin protocol: [\(acc.protocolStrings.joined(separator: ", "))]. Send the Diagnostics log.")
+            lastAttempt = "\(stamp): accessory has no usable protocol"
+            addLog("Connect failed: no Garmin protocol on \(Self.describe(acc))")
+            return
+        }
+        if !GDL39.protocols.contains(proto) { addLog("Using undocumented protocol \(proto)") }
+        guard let s = EASession(accessory: acc, forProtocol: proto) else {
             status = .failed("iOS refused a session with the GDL 39. Another app (Garmin Pilot, ForeFlight) may be using it — close that app completely and tap Retry.")
             lastAttempt = "\(stamp): iOS refused the session"
             addLog("Connect failed: EASession refused for \(Self.describe(acc))")

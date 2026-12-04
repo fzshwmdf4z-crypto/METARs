@@ -245,6 +245,7 @@ final class NASRStore: ObservableObject {
 
     private static func fetch(_ name: String) async throws -> Data {
         try NetGate.check(.nasr)
+        try NetGate.requireOnline()      // fail at once offline instead of waiting out the 120 s timeout
         var req = URLRequest(url: base.appendingPathComponent(name))
         req.timeoutInterval = 120
         req.cachePolicy = .reloadIgnoringLocalCacheData

@@ -7,7 +7,10 @@ struct ContentView: View {
     @ObservedObject private var tpp = TPPStore.shared
     @ObservedObject private var datis = DATISStore.shared
     @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var net = NetworkModeStore.shared
     @State private var datisStation: StationID?
+    /// METARs were wanted while offline; pull them when a connection comes back.
+    @State private var metarsWaiting = false
     @State private var metars: [Metar] = []
     @State private var errorMessage: String?
     @State private var loading = false
@@ -69,6 +72,18 @@ struct ContentView: View {
 
                 RouteMetarsSection(route: app.route, single: app.route.count >= 2 ? nil : (app.route.first.flatMap { $0.isAirport ? $0 : nil } ?? singleAirport))
 
+                if metarsWaiting {
+                    Section {
+                        Label(net.connected ? "Connection is back." : "No internet connection. Your route works offline; METARs will be pulled when a connection is available.",
+                              systemImage: net.connected ? "wifi" : "wifi.slash")
+                            .font(.subheadline)
+                        Button { Task { await load() } } label: {
+                            Label("Pull METARs", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(!net.connected || loading)
+                    }
+                }
+
                 if let errorMessage {
                     Section { Text(errorMessage).foregroundStyle(.red) }
                 }
@@ -100,6 +115,9 @@ struct ContentView: View {
             }
             .refreshable { await load() }
             .task { await load() }
+            .onChange(of: net.connected) { online in
+                if online && metarsWaiting { Task { await load() } }
+            }
             // Same route everywhere: edits on the map or in the editor bring their airports' METARs here too.
             .onChange(of: app.route.map(\.id)) { _ in
                 let ids = app.route.filter(\.isAirport).map(NASRStore.metarID)
@@ -127,7 +145,8 @@ struct ContentView: View {
             } else {
                 VStack(alignment: .leading) {
                     Text(id).font(.headline.monospaced())
-                    Text(loading ? "Loading…" : "No recent METAR")
+                    Text(loading ? (net.ultraConstrained ? "Loading over satellite…" : "Loading…")
+                         : metarsWaiting ? "Waiting for a connection" : "No recent METAR")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -190,14 +209,29 @@ struct ContentView: View {
         Task { await load() }
     }
 
+    /// Pulls METARs for the saved stations. Never blocks the route: callers run it in a Task, and with
+    /// no connection it returns at once and leaves a "Pull METARs" button (auto-retried on reconnect).
+    /// On a satellite link it still tries, in the background, with a longer timeout.
     private func load() async {
         guard !stations.isEmpty else { metars = []; return }
+        guard net.connected else {
+            metarsWaiting = true
+            errorMessage = nil
+            return
+        }
         loading = true
         defer { loading = false }
         do {
             metars = try await MetarService.fetch(stations)
             errorMessage = nil
+            metarsWaiting = false
             lastUpdated = Date()
+        } catch is NetGate.Offline {
+            metarsWaiting = true
+        } catch let err as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                                           .cannotConnectToHost, .dataNotAllowed, .internationalRoamingOff].contains(err.code) {
+            metarsWaiting = true      // connection is unusable right now; offer the retry button
+            errorMessage = nil
         } catch let err {
             errorMessage = err.localizedDescription
         }
