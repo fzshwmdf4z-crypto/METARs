@@ -472,6 +472,21 @@ ECDH P‑256 (`cxp_ecdh_*`) with commitment exchange, the passkey, CRAM, and the
 (`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS). Layering:
 `connext_cxp_*` (top/JNI) → `CXP_bonding_*` / `CXP_app_*` → `CXP_t_*` (transport).
 
+### 10.1.1 Emulating the native stack (the strategy for the crypto)
+
+Rather than reimplement Garmin's ECDH/HKDF/CRAM/AES, we **emulate the real `libDCI_CONNEXT.so`** (mbedtls
+is statically linked into it) and bridge its byte output to the live device. `tools/gdl39/cxpemu.py`
+(Unicorn) loads the `.so`, applies ARM relocations, stubs the 72 libc imports via a trap‑page hook, and
+calls Thumb functions. Validated: `cxp_t_checksum` returns the correct frame checksums.
+
+The stack is built by **`CXP_new(layers[], count)`** (count 1–5) from three self‑contained layer vtables
+(static data in the lib, each a 5‑function struct `{active, delete, incoming, new, outgoing}`):
+`CXP_t_layer_callbacks` (transport) → `CXP_bonding_layer_callbacks` → `CXP_app_layer_callbacks`.
+`incoming` flows up (device→app), `outgoing` flows down (app→device). Plan: construct the 3‑vtable array,
+call `CXP_new`, provide the transport's physical‑send callback (→ RFCOMM socket) and the app's
+message‑delivery callback (← decoded messages incl. attitude), then let Garmin's own code run the
+handshake against the live GDL 39.
+
 ### 10.2 Attitude message — `ConnextMessageAHRS` (decompiled from Java)
 
 The application messages are serialized/parsed in Java (`com.digcy.pilot.connext.messages.*`), decoded

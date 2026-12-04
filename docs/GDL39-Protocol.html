@@ -605,6 +605,18 @@ in scratchpad.) This lets every function be read with real callee names (<code>C
 ECDH P‑256 (<code>cxp_ecdh_*</code>) with commitment exchange, the passkey, CRAM, and the AES/HKDF session
 (<code>connext_cxp_decrypt</code>) — then message decode (<code>CXP_ID_ATTITUDE_OUT_*</code> for AHRS). Layering:
 <code>connext_cxp_*</code> (top/JNI) → <code>CXP_bonding_*</code> / <code>CXP_app_*</code> → <code>CXP_t_*</code> (transport).</p>
+<h3 id="1011-emulating-the-native-stack-the-strategy-for-the-crypto">10.1.1 Emulating the native stack (the strategy for the crypto)</h3>
+<p>Rather than reimplement Garmin's ECDH/HKDF/CRAM/AES, we <strong>emulate the real <code>libDCI_CONNEXT.so</code></strong> (mbedtls
+is statically linked into it) and bridge its byte output to the live device. <code>tools/gdl39/cxpemu.py</code>
+(Unicorn) loads the <code>.so</code>, applies ARM relocations, stubs the 72 libc imports via a trap‑page hook, and
+calls Thumb functions. Validated: <code>cxp_t_checksum</code> returns the correct frame checksums.</p>
+<p>The stack is built by <strong><code>CXP_new(layers[], count)</code></strong> (count 1–5) from three self‑contained layer vtables
+(static data in the lib, each a 5‑function struct <code>{active, delete, incoming, new, outgoing}</code>):
+<code>CXP_t_layer_callbacks</code> (transport) → <code>CXP_bonding_layer_callbacks</code> → <code>CXP_app_layer_callbacks</code>.
+<code>incoming</code> flows up (device→app), <code>outgoing</code> flows down (app→device). Plan: construct the 3‑vtable array,
+call <code>CXP_new</code>, provide the transport's physical‑send callback (→ RFCOMM socket) and the app's
+message‑delivery callback (← decoded messages incl. attitude), then let Garmin's own code run the
+handshake against the live GDL 39.</p>
 <h3 id="102-attitude-message-connextmessageahrs-decompiled-from-java">10.2 Attitude message — <code>ConnextMessageAHRS</code> (decompiled from Java)</h3>
 <p>The application messages are serialized/parsed in Java (<code>com.digcy.pilot.connext.messages.*</code>), decoded
 here with <code>androguard</code>. The AHRS/attitude message (<code>CXP_ID_ATTITUDE_OUT_5HZ/10HZ</code>) carries:</p>
