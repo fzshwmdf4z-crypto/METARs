@@ -3,8 +3,9 @@ import CoreLocation
 
 /// The Route tab's METARs, and only for what's being planned right now:
 /// - a route: the departure's METAR first, the destination's last, and in between only reporting
-///   stations along the way (within 50 NM of the route and between its two ends), in route order;
-/// - a single airport, navaid or fix: every METAR within 50 NM of it, nearest first.
+///   stations along the way (within the set distance of the route and between its two ends), in route order;
+/// - a single airport, navaid or fix: every METAR within the set distance of it, nearest first.
+/// The distance is a setting (About → Route METARs), 5–50 NM, default 25.
 struct RouteMetarsSection: View {
     let route: [NASRIndexEntry]
     let single: NASRIndexEntry?
@@ -22,7 +23,9 @@ struct RouteMetarsSection: View {
     @State private var datisStation: StationID?
     @State private var updated: Date?
 
-    static let radiusNM = 50.0
+    /// Allowed "off route" distances, NM each side (also the radius around a single station).
+    static let corridorChoices: [Double] = [5, 10, 15, 20, 25, 30, 40, 50]
+    @AppStorage("metarCorridorNM") private var radiusNM = 25.0
 
     private var isRoute: Bool { route.count >= 2 }
     private var key: String { isRoute ? route.map(\.id).joined(separator: ",") : single?.id ?? "" }
@@ -45,7 +48,7 @@ struct RouteMetarsSection: View {
                 }
                 if let failed { Text(failed).font(.caption).foregroundStyle(.red) }
                 if !loading && !waiting && rows.isEmpty && failed == nil {
-                    Text(isRoute ? "No METARs along this route" : "No METARs within 50 NM").foregroundStyle(.secondary)
+                    Text(isRoute ? "No METARs along this route" : "No METARs within \(Int(radiusNM)) NM").foregroundStyle(.secondary)
                 }
                 ForEach(notes, id: \.self) { n in
                     Label(n, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
@@ -62,7 +65,7 @@ struct RouteMetarsSection: View {
                     Text("Updated \(updated.formatted(date: .omitted, time: .shortened)) · Pull down to refresh")
                 }
             }
-            .task(id: key + (net.connected ? "|on" : "|off") + "|\(reloadToken)") { await load() }
+            .task(id: key + (net.connected ? "|on" : "|off") + "|\(reloadToken)|\(Int(radiusNM))") { await load() }
             .sheet(item: $datisStation) { s in
                 NavigationStack {
                     DATISView(station: s.id)
@@ -74,8 +77,8 @@ struct RouteMetarsSection: View {
     }
 
     private var title: String {
-        if isRoute, let a = route.first, let b = route.last { return "METARs \(a.id) → \(b.id) (±50 NM)" }
-        return "METARs within 50 NM of \(single?.id ?? "")"
+        if isRoute, let a = route.first, let b = route.last { return "METARs \(a.id) → \(b.id) (±\(Int(radiusNM)) NM)" }
+        return "METARs within \(Int(radiusNM)) NM of \(single?.id ?? "")"
     }
 
     @ViewBuilder private func row(_ r: (metar: Metar, detail: String)) -> some View {
@@ -109,7 +112,7 @@ struct RouteMetarsSection: View {
         guard net.connected else { waiting = true; failed = nil; return }
         loading = true
         defer { loading = false }
-        let latPad = Self.radiusNM / 60 + 0.05
+        let latPad = radiusNM / 60 + 0.05
         let midLat = pts.map(\.latitude).reduce(0, +) / Double(pts.count)
         let lonPad = latPad / max(cos(midLat * .pi / 180), 0.3)
         let box = String(format: "%.3f,%.3f,%.3f,%.3f",
@@ -157,7 +160,7 @@ struct RouteMetarsSection: View {
             }
             // En route only: within the corridor and between the two ends (not behind the departure or
             // beyond the destination).
-            guard let b = best, b.off <= Self.radiusNM, b.along >= 0, b.along <= total else { continue }
+            guard let b = best, b.off <= radiusNM, b.along >= 0, b.along <= total else { continue }
             let side = b.off < 2 ? "on route" : "\(Int(b.off.rounded())) NM \(b.side >= 0 ? "right" : "left")"
             middle.append((m, b.along, "\(Int(b.along.rounded())) NM along route · \(side)"))
         }
@@ -170,7 +173,7 @@ struct RouteMetarsSection: View {
         notes = n
     }
 
-    /// Everything within 50 NM of one airport, navaid or fix, nearest first.
+    /// Everything within the set distance of one airport, navaid or fix, nearest first.
     private func buildSingle(_ ms: [Metar], _ c: CLLocationCoordinate2D) {
         guard let s = single else { return }
         let ownID = s.isAirport ? NASRStore.metarID(s) : nil
@@ -179,7 +182,7 @@ struct RouteMetarsSection: View {
             guard let la = m.lat, let lo = m.lon else { continue }
             let p = CLLocationCoordinate2D(latitude: la, longitude: lo)
             let d = RouteGeometry.nm(c, p)
-            guard d <= Self.radiusNM else { continue }
+            guard d <= radiusNM else { continue }
             let brg = RoutePlanner.bearing(c, p)
             let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
             let detail = m.icaoId == ownID || d < 1 ? "at \(s.id)" : "\(Int(d.rounded())) NM \(dirs[Int((brg + 22.5) / 45) % 8]) of \(s.id)"

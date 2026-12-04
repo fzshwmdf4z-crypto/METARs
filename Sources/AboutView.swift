@@ -65,6 +65,8 @@ struct AboutView: View {
                     Text("Aircraft performance drives Route time, fuel and altitude planning; aircraft and pilot details fill the flight plan summary.")
                 }
 
+                RouteMetarSettingsSection()
+
                 Section {
                     NavigationLink {
                         ConstrainedNetworkView()
@@ -308,5 +310,23 @@ struct AboutView: View {
 
     private func bytes(_ n: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+}
+
+
+/// About → Route METARs: how far off the route (or around a single station) METARs are shown.
+struct RouteMetarSettingsSection: View {
+    @AppStorage("metarCorridorNM") private var corridorNM = 25.0
+
+    var body: some View {
+        Section {
+            Picker("Distance off route", selection: $corridorNM) {
+                ForEach(RouteMetarsSection.corridorChoices, id: \.self) { Text("\(Int($0)) NM").tag($0) }
+            }
+        } header: {
+            Text("Route METARs")
+        } footer: {
+            Text("The Route tab shows METARs within this distance each side of the route (between departure and destination), or around a single airport, navaid or fix.")
+        }
     }
 }
