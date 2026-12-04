@@ -6,7 +6,8 @@ and what is kept on the phone. It also covers the GitHub Actions jobs that repac
 government datasets, so the phone never downloads them raw.
 
 Sizes marked **measured** come from the files published in this repository's releases for the
-2026-11-26 cycle (checked November 30, 2026). Other sizes are typical figures, marked **approx.**
+2026-11-26 cycle (checked November 30, 2026) or from downloads on December 4, 2026. Other sizes are
+typical figures. **§2 is the one-page summary**; each row links to its details.
 
 Every network request goes through one gate (`NetGate`, `Sources/ConstrainedNetwork.swift`), which
 enforces constrained-network mode (§8).
@@ -17,50 +18,63 @@ enforces constrained-network mode (§8).
 
 | Pattern | What happens | Examples |
 |---|---|---|
-| **Live** | The phone calls the provider's API when the data is shown, sometimes on a timer. Little or nothing is kept. | METARs, TAFs, map weather, TFRs, winds aloft, terrain samples for IFR minimums, adsb.fi traffic, D-ATIS text, NOTAMs |
+| **Live** | The phone calls the provider's API when the data is shown, sometimes on a timer. Little or nothing is kept. | METARs, TAFs, map weather, TFRs, winds aloft, terrain samples for IFR minimums, adsb.fi traffic, D-ATIS text, NOTAMs, GFA weather maps, LAMP |
 | **Repackaged and cached** | A GitHub Actions job downloads the official file, converts it into small compressed files and publishes them as a GitHub **release**. The phone downloads them once per data cycle and keeps them. | FAA NASR airport data, D-ATIS list; navaids, fixes, airspace, special use airspace, approaches, airways, preferred routes; FAA obstacles; SRTM terrain |
-| **Fetched once and saved** | The phone downloads the official file directly and keeps it until the cycle ends. | d-TPP chart index, chart PDFs for offline airports, FAA chart tiles (VFR/TAC/IFR), TFR shapes |
-| **Embedded web page** | The app shows the provider's own page in an in-app browser. Data use depends on the page. | 1800wxBrief, AWC GFA and prog charts, LiveATC, FAA NOTAM Search, tfr.faa.gov detail pages |
-| **Local** | No internet. | Garmin GDL 39 over Bluetooth (GPS, traffic, FIS-B) |
+| **Fetched once and saved** | The phone downloads the official file directly and keeps it until the cycle ends. | d-TPP chart index, chart PDFs for offline airports, FAA chart tiles (VFR/TAC/IFR), TFR shapes, weather charts, GFA weather maps, LAMP |
+| **Embedded web page** | The app shows the provider's own page in an in-app browser. Data use depends on the page. | 1800wxBrief, interactive AWC pages, LiveATC, FAA NOTAM Search, tfr.faa.gov detail pages |
+| **Local** | No internet. | Garmin GDL 39, Bad Elf / Dual XGPS GPS over Bluetooth; diagnostic logs |
 
 Repackaged files are served from
 `https://github.com/fzshwmdf4z-crypto/METARs/releases/download/<release-tag>/<file>`.
 
 ---
 
-## 2. Summary table
+## 2. At a glance: every data source
 
-| # | Data | Provider | Mechanism | When | Size per pull | On the phone |
-|---|---|---|---|---|---|---|
-| 1 | METARs (Route tab) | aviationweather.gov | Live JSON | Open, Go, pull-to-refresh | ~1–2 KB per station (approx.) | None |
-| 2 | Weather sheet (radial menu → WX) | aviationweather.gov | Live: METAR, nearest METARs by area if the field has none, raw TAF | When opened | ~2–20 KB (approx.) | None |
-| 3 | Flight-category badge in the radial menu | aviationweather.gov | Live METAR | When the menu opens on an airport | ~1 KB | None |
-| 4 | Map weather: METAR/TAF/PIREP/NAVAID | aviationweather.gov | Live GeoJSON, visible area | When the map stops (1.2 s), per enabled layer | 20–400 KB per layer (approx.) | None |
-| 5 | Map weather: SIGMET/AIRMET, G-AIRMET | aviationweather.gov | Live GeoJSON, national | Every 5 min while the map is open | 50–500 KB each (approx.) | None |
-| 6 | Winds aloft | Open-Meteo GFS/HRRR | Live JSON | Route change, Winds button, departure time; reused 30 min | 30–150 KB per route (approx.) | Memory |
-| 7 | Terrain for IFR minimums (outside downloaded terrain) | Open-Meteo elevation API | Live JSON, 100 points per call | When an IFR route changes | ~1–2 KB per 100 points; ~35 calls per 100 NM of off-airway route (approx.) | Memory |
-| 8 | TFRs | tfr.faa.gov | Live list + shapes | Every 10 min while the map is open | List ~10 KB; shapes ~0.5–2 MB (approx.) | Shapes saved to Caches |
-| 9 | Live traffic | adsb.fi | Live JSON, radius query | Every 5–60 s (default 10 s) when enabled | 5–150 KB per poll (approx.) | None |
-| 10 | D-ATIS text | atis.info | Live JSON | When you open a D-ATIS or the WX sheet | ~1–3 KB | None |
-| 11 | NOTAMs | FAA NOTAM API (your keys) | Live JSON | When an airport page opens | 5–200 KB (approx.) | None |
-| 12 | Airport data (NASR) + D-ATIS list | Release `nasr-latest` (FAA NASR) | Cached per 28-day cycle | Index at launch / new cycle; a state file when you open an airport | Index **526 KB**, state **1–590 KB** (NY 182 KB), D-ATIS list **3 KB**; all files **6.7 MB measured** | Index + opened states |
-| 13 | Navaids, fixes, ARTCC, class B/C/D/E airspace, special use airspace, center frequencies, approaches, airways + MEAs, OROCA, preferred routes | Release `aero-latest` (FAA NASR, CIFP, AIS, fly.faa.gov) | Cached per 28-day cycle | At launch when missing, expired or republished (300-byte check) | **6.0 MB measured** (see §4.4) | 6.0 MB; ~40–60 MB in memory |
-| 14 | Chart index (d-TPP) | aeronav.faa.gov | Fetched once per 28-day cycle | First use / new cycle | ~10–15 MB XML (approx.) | ~1–2 MB JSON |
-| 15 | Chart PDFs | aeronav.faa.gov | Live, or saved for offline airports | When a chart opens | 100–500 KB per chart (approx.) | Offline airports only |
-| 16 | AOPA kneeboard | aopa.org (your sign-in) | Live, or saved for offline airports | When opened | 200 KB–1 MB (approx.) | Offline airports only |
-| 17 | Chart tiles: VFR sectional, TAC, IFR low, IFR high | FAA AIS tile services | Saved per 56-day cycle: as you browse, fill-in around the view, area download | Pan/zoom; fill-in 2 s after the map stops (≤ 350 tiles); area download on demand | 15–60 KB per tile; fill-in ~5–12 MB per view (approx.) | Application Support, auto-save limit 2 GB |
-| 18 | Topo tiles | USGS National Map | Live tiles | Pan/zoom | 15–60 KB per tile (approx.) | URL cache |
-| 19 | Radar tiles | Iowa Environmental Mesonet | Live tiles | Pan/zoom with Radar on | 5–40 KB per tile (approx.) | URL cache |
-| 20 | Obstacles (DOF) | Release `dof-latest` (FAA DOF) | Cached per 56-day cycle, manual | Download / Re-pull in About | **10.2 MB measured** | 10.2 MB; ~25 MB in memory while used |
-| 21 | Terrain (SRTM) | Release `terrain-ne` (NASA SRTM GL1) | Cached, manual, never expires | Download Northeast in About | **84 MB measured** (98 tiles) | 84 MB + ~23 MB of levels built on the phone |
-| 22 | Static GFA images | aviationweather.gov | Live image | When viewed | 100–300 KB (approx.) | Web cache |
-| 23 | GDL 39 (GPS, traffic, FIS-B) | Garmin GDL 39, Bluetooth | Local stream | GPS 1 Hz, traffic ~3 s, FIS-B product every 8 s | No internet | Memory |
-| 24 | App builds | Release `build-N` | Manual (Safari + SideStore) | When you update | **2.2 MB measured** (build-54) | n/a |
+**Kind:** *Live* = downloaded when shown; *Cached* = downloaded once per data cycle and kept;
+*Saved* = kept on the phone after viewing or an explicit download; *Local* = Bluetooth, no internet.
+**Satellite** = constrained-network mode (§8): *Yes* = still fetched live, *Saved only* = shows what's
+on the phone, *No* = off. Everything works on **Wi-Fi** and **cellular**; ⚠ marks large downloads
+best done on Wi-Fi. Sizes are per pull; **measured** where noted, otherwise approximate.
+
+| # | Data | Source | Size per pull | Kind | Wi-Fi | Cellular | Satellite | Details |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Route METARs (route corridor or one airport/navaid/fix, 5–50 NM) | aviationweather.gov | 5–60 KB per route | Live | Yes | Yes | Yes | [§3.1](#src-awc) |
+| 2 | WX sheet (METAR, nearest METARs, TAF) | aviationweather.gov | 2–20 KB | Live | Yes | Yes | Yes | [§3.1](#src-awc) |
+| 3 | Radial-menu flight-category badge | aviationweather.gov | ~1 KB | Live | Yes | Yes | Yes | [§3.1](#src-awc) |
+| 4 | Map layers: METAR, TAF, PIREP, NAVAID | aviationweather.gov | 20–400 KB per layer | Live | Yes | Yes | METAR/TAF (view ≤ 2°), PIREP; NAVAID no | [§3.1](#src-awc) |
+| 5 | Map layers: SIGMET/AIRMET, G-AIRMET | aviationweather.gov | 50–500 KB each | Live | Yes | Yes | SIGMET every 15 min; G-AIRMET no | [§3.1](#src-awc) |
+| 6 | GFA weather maps on the map (cig/vis, clouds, precip, thunderstorms, temps, winds, turbulence, icing) | aviationweather.gov (web-app endpoint) | 12–122 KB per image **measured** | Live, saved 30 min | Yes | Yes | Saved only | [§3.11](#src-gfa) |
+| 7 | LAMP (experimental): flight category, ceiling, visibility, probabilities, 38 h | NOAA NOMADS (NWS MDL) | 4.5 MB per hourly run **measured** | Live, saved until a newer run | Yes | Yes ⚠ | Saved only | [§3.12](#src-lamp) |
+| 8 | Weather charts (Charts tab): GFA surface & clouds, icing, prog charts | aviationweather.gov | 120–670 KB per image **measured**; "Save all" ~10 MB | Live or Saved | Yes | Yes | Saved only | [§3.13](#src-wxcharts) |
+| 9 | Interactive AWC pages, 1800wxBrief, LiveATC, FAA pages | those sites | page-dependent (MB) | Live (web) | Yes | Yes | No | [§3.10](#src-web) |
+| 10 | Winds aloft | Open-Meteo | 30–150 KB per route | Live (30 min in memory) | Yes | Yes | Yes | [§3.2](#src-openmeteo) |
+| 11 | Terrain samples for IFR minimums | Open-Meteo elevation | 1–2 KB per 100 points | Live | Yes | Yes | Yes | [§3.2](#src-openmeteo) |
+| 12 | TFRs (list + shapes) | tfr.faa.gov | list ~10 KB, shapes 0.5–2 MB | Live; shapes saved | Yes | Yes | List only (saved shapes) | [§3.3](#src-tfr) |
+| 13 | Live traffic | adsb.fi | 5–150 KB per poll | Live | Yes | Yes ⚠ | No | [§3.4](#src-adsbfi) |
+| 14 | D-ATIS text | atis.info | 1–3 KB | Live | Yes | Yes | Yes | [§3.5](#src-datis) |
+| 15 | NOTAMs | FAA NOTAM API (your keys) | 5–200 KB | Live | Yes | Yes | Yes | [§3.6](#src-notam) |
+| 16 | Airport data (NASR) + D-ATIS list | GitHub release `nasr-latest` | index 526 KB, state 1–590 KB, all 6.7 MB **measured** | Cached (28 days) | Yes | Yes | Saved only | [§4.1](#src-nasr) |
+| 17 | Navaids, fixes, airspace, SUA, approaches, airways, preferred routes | GitHub release `aero-latest` | 6.0 MB **measured** | Cached (28 days) | Yes | Yes | Saved only | [§4.4](#src-aero) |
+| 18 | Chart index (d-TPP) | aeronav.faa.gov | 10–15 MB XML | Cached (28 days) | Yes | Yes ⚠ | Saved only | [§3.7](#src-tpp) |
+| 19 | Approach plates / diagrams (PDF) | aeronav.faa.gov | 100–500 KB per chart | Live, or saved for offline airports | Yes | Yes | Saved only | [§3.7](#src-tpp) |
+| 20 | AOPA kneeboard | aopa.org (your sign-in) | 0.2–1 MB | Live, or saved for offline airports | Yes | Yes | Saved only | [§3.7](#src-tpp) |
+| 21 | Chart tiles: VFR sectional, TAC, IFR low/high | FAA AIS tile services | 15–60 KB per tile; area downloads up to ~220 MB | Saved (56-day cycle) | Yes | Yes ⚠ | Saved only | [§3.8](#src-tiles), [§6](#src-tiles-notes) |
+| 22 | Topo tiles | USGS National Map | 15–60 KB per tile | Live (web cache) | Yes | Yes | Whatever the cache kept | [§3.8](#src-tiles) |
+| 23 | Radar tiles | Iowa Environmental Mesonet | 5–40 KB per tile | Live (web cache) | Yes | Yes | No | [§3.8](#src-tiles) |
+| 24 | Apple satellite / street base map | Apple MapKit | managed by iOS | Live (iOS cache) | Yes | Yes | iOS decides | [§3.8](#src-tiles) |
+| 25 | Obstacles (DOF) | GitHub release `dof-latest` | 10.2 MB **measured** | Saved, manual (56 days) | Yes | Yes ⚠ | Saved only | [§4.2](#src-dof) |
+| 26 | Terrain (SRTM, Northeast) | GitHub release `terrain-ne` | 84 MB **measured** | Saved, manual (never expires) | Yes | Yes ⚠ | Saved only | [§4.3](#src-terrain) |
+| 27 | Garmin GDL 39 | Bluetooth | no internet | Local | n/a | n/a | Works (no internet) | [§3.9](#src-gdl39) |
+| 28 | External GPS (Bad Elf, Dual XGPS) | Bluetooth | no internet | Local | n/a | n/a | Works (no internet) | [§3.14](#src-extgps) |
+| 29 | App builds | GitHub release `build-N` | 2.8 MB **measured** (build 79) | Manual | Yes | Yes | n/a | [§4.5](#src-build) |
+| 30 | Diagnostic logs | on the phone | up to 25 MB, only when you share | Local | n/a | n/a | n/a | [§5](#src-storage) |
 
 ---
 
 ## 3. Live sources
 
+<a id="src-awc"></a>
 ### 3.1 aviationweather.gov Data API (NOAA Aviation Weather Center)
 
 * **Base URL:** `https://aviationweather.gov/api/data/`
@@ -69,7 +83,8 @@ Repackaged files are served from
 
 | Endpoint | Used for |
 |---|---|
-| `metar?ids=K5B2,KBED&format=json` | Route tab METARs, WX sheet, radial-menu flight category |
+| `metar?bbox=minLat,minLon,maxLat,maxLon&format=json` | Route tab: one box around the route (or one airport/navaid/fix) padded by the off-route distance (About → Route METARs, 5–50 NM, default 25). The app keeps departure first, destination last and only stations within the distance and between the ends. Skipped instantly with no connection; pulled when one returns. |
+| `metar?ids=K5B2,KBED&format=json` | WX sheet, radial-menu flight category |
 | `metar?bbox=minLat,minLon,maxLat,maxLon&format=json` | WX sheet: three nearest reports when a field has no METAR (box ±0.8° lat) |
 | `taf?ids=KALB&format=raw` | WX sheet TAF |
 | `metar` / `taf` / `pirep` (`age=2`) / `navaid` `?format=geojson&bbox=…` | Map layers, visible area |
@@ -80,6 +95,7 @@ Repackaged files are served from
 * **Retired:** `windtemp` (FB winds-aloft tables) returns HTTP 400 since the NAM retirement
   (NWS SCN 26-47, Nov 3 2026). Replaced by §3.2.
 
+<a id="src-openmeteo"></a>
 ### 3.2 Open-Meteo (winds aloft and terrain elevation)
 
 * **Winds aloft:** `https://api.open-meteo.com/v1/gfs?latitude=…&longitude=…&hourly=wind_speed_<p>hPa,wind_direction_<p>hPa,geopotential_height_<p>hPa…&wind_speed_unit=kn&timezone=GMT&forecast_days=2`
@@ -91,6 +107,7 @@ Repackaged files are served from
   * Grid: every 0.5 NM along the leg and every 0.5 NM across ±4 NM (17 points per step), 100 points per call.
 * **Terms:** free for non-commercial use, no key, under 10,000 calls/day; CC BY 4.0 attribution.
 
+<a id="src-tfr"></a>
 ### 3.3 TFRs – tfr.faa.gov
 
 * **List:** `https://tfr.faa.gov/tfrapi/getTfrList`
@@ -100,6 +117,7 @@ Repackaged files are served from
   the 10 KB list.
 * **When:** on map open, then every 10 minutes while the map is shown.
 
+<a id="src-adsbfi"></a>
 ### 3.4 Live traffic – adsb.fi Open Data API
 
 * **URL:** `https://opendata.adsb.fi/api/v2/lat/<lat>/lon/<lon>/dist/<nm>`. Centre is the map
@@ -107,12 +125,14 @@ Repackaged files are served from
 * **When:** only while enabled and the map is open, every 5–60 s. Never more than 1 request/s.
 * **Terms:** free, no key, personal/non-commercial use.
 
+<a id="src-datis"></a>
 ### 3.5 D-ATIS – atis.info
 
 * **Which airports:** `nasr-latest/datis.json` (FAA NASR ATIS records marked D-ATIS; 95 airports).
 * **Text:** `https://atis.info/api/<ICAO>`, fetched when you tap D-ATIS or open the WX sheet of a
   D-ATIS airport. Not cached.
 
+<a id="src-notam"></a>
 ### 3.6 NOTAMs – FAA NOTAM API
 
 * **URL:** `https://external-api.faa.gov/notamapi/v1/notams?domesticLocation=<ID>&responseFormat=geoJson&pageSize=200&pageNum=N`
@@ -120,6 +140,7 @@ Repackaged files are served from
 * **When:** each time an airport page opens (up to 10 pages). Without keys: FAA NOTAM Search in
   the in-app browser.
 
+<a id="src-tpp"></a>
 ### 3.7 FAA charts (d-TPP) – aeronav.faa.gov
 
 * **Index:** `https://aeronav.faa.gov/d-tpp/<cycle>/xml_data/d-tpp_Metafile.xml`, once per 28-day
@@ -128,6 +149,7 @@ Repackaged files are served from
 * **AOPA kneeboard:** `https://www.aopa.org/Kneeboard/Kneeboard/GeneratePdf?airportId=<id>`,
   using your aopa.org cookies from the in-app browser.
 
+<a id="src-tiles"></a>
 ### 3.8 Map tiles
 
 | Layer | URL template | Native max zoom | Kept |
@@ -142,16 +164,76 @@ Repackaged files are served from
 
 Tiles past a layer's native zoom are made by enlarging the parent tile, with no extra download.
 
+<a id="src-gdl39"></a>
 ### 3.9 Garmin GDL 39 (Bluetooth, no internet)
 
-iOS External Accessory session on `com.garmin.gdl39_a…d`, following the community-documented
-protocol (github.com/daedalus/gdl39). NMEA GPS at 1 Hz, `/RAM/TRAFFIC_STATE` every ~3 s,
-`/RAM/GROUND_STATION_LOG` every 10 s, one FIS-B text product every 8 s.
+* **iPhone:** iOS External Accessory. A GDL 39 3D on firmware 4.81 offers only `com.garmin.connext`
+  (Garmin Connext), which is encrypted (ECDH key exchange, then AES). AeroPulse opens the session,
+  records the first 10 s for the diagnostic log, then releases the unit and shows "not supported yet".
+  Older firmware offering `com.garmin.gdl39_a…d` uses the community protocol below.
+* **Community protocol** (github.com/daedalus/gdl39; verified from a PC over Bluetooth serial):
+  NMEA GPS at 1 Hz, `/RAM/TRAFFIC_STATE` every ~3 s, `/RAM/GROUND_STATION_LOG` every 10 s, one
+  FIS-B text product every 8 s.
+* **Full research:** `aeropulse/gdl39_research/README.md`.
 
+<a id="src-web"></a>
 ### 3.10 Embedded web pages
 
-1800wxBrief, AWC GFA and prog charts, LiveATC (`liveatc.net/search/?icao=…`), FAA NOTAM Search,
+1800wxBrief, the interactive AWC pages (GFA, prog charts) in the Charts tab, LiveATC (`liveatc.net/search/?icao=…`), FAA NOTAM Search,
 tfr.faa.gov detail pages, api.faa.gov. Data use depends on those sites.
+
+<a id="src-gfa"></a>
+### 3.11 GFA weather maps on the map (aviationweather.gov)
+
+* **What:** Map → ☰ → *Weather maps (GFA)*. One product at a time, drawn on AeroPulse's map:
+  flight category, ceiling, visibility, cloud cover/tops/bases, precipitation, thunderstorms,
+  temperature, winds, turbulence (GTG), icing severity. Altitude where it applies; now to +18 h.
+* **Request:** `https://aviationweather.gov/api/site/model?model=gfaak&level=<level>&type=<product>&date=<YYYYMMDDHHmm valid>`
+  (the request AWC's own GFA page makes; not a documented public API). Returns a transparent
+  1570×1110 Web Mercator GIF placed at [[-0.196746, -215.69104], [76.97271, -39.508957]].
+  HTTP 204 means no forecast for that time.
+* **Size (measured):** 12–122 KB per image (flight category 44 KB, thunderstorms 12 KB, icing 65 KB,
+  turbulence 122 KB).
+* **Pacing:** slider changes are debounced (0.45 s); at most one request every 1.5 s.
+* **Kept:** `Caches/gfa/`, reused for 30 min; shown with its age when offline or on satellite.
+* **Research:** `aeropulse/awc_research/README.md`.
+
+<a id="src-lamp"></a>
+### 3.12 NWS LAMP (experimental) – NOAA NOMADS
+
+* **What:** Map → ☰ → *LAMP (experimental)*: airport dots (optional 25 NM shading) for flight
+  category, ceiling, visibility, and the chance of ceiling < 1,000 ft, ceiling < 3,000 ft and
+  visibility < 3 SM, hourly for 38 h. Tap a dot for that airport's full forecast.
+* **Request:** `https://nomads.ncep.noaa.gov/pub/data/nccf/com/lmp/prod/lmp.<YYYYMMDD>/lmp.t<HH>30z.fltcat.f001-f038.txt`
+  (official NWS MDL product; the same LAMP bulletins AWC's ceiling & visibility dashboard uses).
+* **Size (measured):** 4.5 MB per run (1,818 airports × 38 h). Runs hourly at HH:30, posted a few
+  minutes later; the app downloads only when a newer run should exist.
+* **Kept:** `Caches/lamp/fltcat.txt` until the next run. Positions come from the NASR index.
+* **Not used (too large for the phone):** gridded LAMP GRIB2, 11–21 MB per field. See
+  `aeropulse/awc_research/README.md`.
+
+<a id="src-wxcharts"></a>
+### 3.13 Weather charts (Charts tab)
+
+* **What:** a *Live* / *Saved (offline)* toggle and **Save all charts for offline**: GFA surface
+  (ceiling & visibility, precipitation, thunderstorms, surface winds) and GFA clouds for the chosen
+  region (+3 to +18 h), FIP icing severity and probability (0 to +18 h), WPC prog charts (analysis to
+  +6 days).
+* **Requests:** `https://aviationweather.gov/data/products/` +
+  `gfa/F<hh>_gfa_{sfc,clouds}_<region>.png`, `icing/F<hh>_fip_max_{sev,prob}.gif`,
+  `progs/F000_wpc_sfc.gif`, `progs/F<hhh>_wpc_prog.gif`.
+* **Size (measured):** GFA 460–670 KB per image, icing ~120 KB, prog ~135–145 KB; "Save all" ≈ 50
+  images ≈ 10 MB.
+* **Pacing:** one image at a time with a 0.6 s pause; stops on HTTP 429/5xx; no repeat full download
+  within 15 min; live viewing reuses copies fetched in the last 10 min.
+* **Kept:** `Caches/wxcharts/`, shown with its age (warning after 6 h).
+
+<a id="src-extgps"></a>
+### 3.14 External GPS – Bad Elf, Dual XGPS (Bluetooth, no internet)
+
+* iOS External Accessory protocols `com.bad-elf.gps` and `com.dualav.xgps170`. The app reads NMEA
+  (checksum-checked) for position, speed, track and altitude. The GDL 39 takes priority when it has a
+  fix. XGPS170 ADS-B data isn't decoded.
 
 ---
 
@@ -161,6 +243,7 @@ These run on GitHub's servers. Each downloads the official files, converts them 
 result to a release (`gh release upload --clobber`). Data files are raw-DEFLATE JSON, decoded on
 the phone with `NSData.decompressed(using: .zlib)`.
 
+<a id="src-nasr"></a>
 ### 4.1 `nasr.yml` – FAA NASR airport data → `nasr-latest`
 
 * **Schedule:** daily 11:17 UTC; republishes when a new 28-day cycle appears (or the script changes).
@@ -175,6 +258,7 @@ the phone with `NSData.decompressed(using: .zlib)`.
   * **Total 6.7 MB.** The phone downloads the index plus the states you open, or all states when
     preparing for constrained mode.
 
+<a id="src-dof"></a>
 ### 4.2 `dof.yml` – FAA Digital Obstacle File → `dof-latest`
 
 * **Schedule:** weekly (Wednesdays 12:41 UTC); the FAA publishes every 56 days.
@@ -182,6 +266,7 @@ the phone with `NSData.decompressed(using: .zlib)`.
 * **Output (measured):** `dof.bin.z` **10.2 MB** (1,283,147 obstacles, 14-byte records) plus
   `dof-meta.json` (next release date = expiry in the app).
 
+<a id="src-terrain"></a>
 ### 4.3 `terrain.yml` – SRTM terrain → `terrain-ne`
 
 * **Trigger:** manual / script change (terrain doesn't change).
@@ -193,6 +278,7 @@ the phone with `NSData.decompressed(using: .zlib)`.
 * **Output (measured):** 98 `.ter` files + index, **84 MB**.
 * **On the phone:** a max-elevation pyramid is built per tile; the coarse levels are saved (~23 MB).
 
+<a id="src-aero"></a>
 ### 4.4 `aero.yml` – map, airspace and procedure data → `aero-latest`
 
 * **Schedule:** daily 11:37 UTC; republishes when a new 28-day cycle appears (or a script changes).
@@ -220,13 +306,15 @@ the phone with `NSData.decompressed(using: .zlib)`.
 * **Filtering:** navaids drop VOTs, fan markers, marine NDBs and decommissioned stations; fixes keep
   only charted ones; Class E keeps E2–E5 (E6/E7 en-route/offshore areas are dropped).
 
+<a id="src-build"></a>
 ### 4.5 `build.yml` – app → `build-N`
 
-On every app change: protocol self-tests, Xcode 26 build of an unsigned `.ipa` (2.2 MB), ad-hoc
+On every app change: protocol self-tests, Xcode 26 build of an unsigned `.ipa` (2.8 MB as of build 79), ad-hoc
 signing to embed the entitlements, release. A failed build opens an issue with the compiler errors.
 
 ---
 
+<a id="src-storage"></a>
 ## 5. What is stored on the phone
 
 | Item | Location | Typical size | Expires / refresh |
@@ -241,6 +329,10 @@ signing to embed the entitlements, release. A failed build opens an issue with t
 | Topo / radar tiles | URL cache | up to 300 MB | Managed by iOS |
 | Obstacles (DOF) | Application Support/Obstacles | 10.2 MB | Next FAA release |
 | Terrain + pyramid | Application Support/Terrain | ~84 MB + ~23 MB | Never |
+| GFA weather map images | Caches/gfa | 12–122 KB each | Reused 30 min; replaced as viewed |
+| LAMP station file | Caches/lamp | 4.5 MB | Replaced by the next hourly run |
+| Saved weather charts (Charts tab) | Caches/wxcharts | ~10 MB per "Save all" | Overwritten by the next save; age shown |
+| Diagnostic logs | Documents/Logs (visible in the Files app) | up to 25 MB per file | Until you delete them (About → Diagnostics) |
 | User waypoints, favorites, aircraft, settings | UserDefaults | under 100 KB | n/a |
 | Pilot profile, NOTAM API keys | Keychain (this device only) | under 10 KB | n/a |
 
@@ -251,6 +343,7 @@ Application Support data is removed only from About or by deleting the app.
 
 ## 6. Feature notes that affect data use
 
+<a id="src-tiles-notes"></a>
 ### Chart tiles (About → Chart downloads)
 
 * **How tiles are saved:** as PNG files in `ChartTiles/<layer>/c<yyyyMMdd>/<z>/<x>_<y>.png`
@@ -314,6 +407,9 @@ Application Support data is removed only from About or by deleting the app.
 | Prepare for constrained mode (all NASR states, aero, indexes, TFRs, offline airports, charts) | ~20 MB + selected chart areas |
 | Live traffic, 10 s polling, 40 NM, one hour | ~4–30 MB |
 | Winds for a route | ~0.05–0.15 MB |
+| GFA weather map, stepping through 18 hours of one product | ~0.2–2 MB |
+| LAMP, one run (covers 38 hours) | ~4.5 MB per hour it's refreshed |
+| Weather charts "Save all" (Charts tab) | ~10 MB |
 | GDL 39 in flight | No internet |
 
 **Offline (no connection), these keep working:**
@@ -324,9 +420,11 @@ Application Support data is removed only from About or by deleting the app.
 - Obstacles and terrain
 - Chart tiles saved this cycle (last cycle's tiles too, flagged expired)
 - TFR shapes as last saved
+- GFA weather maps, LAMP and weather charts as last saved (with their age)
 - GDL 39 GPS and traffic
 
 METARs, TAFs, map weather, TFR updates, winds, D-ATIS, NOTAMs and adsb.fi need a connection.
+With no connection the Route tab still plans the route and shows a *Pull METARs* button.
 
 ---
 
@@ -339,8 +437,8 @@ Turns on automatically when iOS reports an ultra-constrained (carrier satellite)
 | Policy | Sources |
 |---|---|
 | **Live** (small) | METARs, WX sheet, map METAR/TAF (view ≤ 2°), PIREPs, SIGMET/AIRMET (every 15 min), D-ATIS text, NOTAMs, TFR list (~10 KB), winds aloft, Open-Meteo terrain samples for IFR minimums |
-| **Local** | GDL 39 |
-| **Saved data only** | TFR shapes, NASR airport data, aero data (map data, approaches, airways, preferred routes), d-TPP index, chart PDFs and kneeboards (offline airports), saved chart tiles, obstacles, terrain |
+| **Local** | GDL 39, Bad Elf / Dual XGPS |
+| **Saved data only** | TFR shapes, NASR airport data, aero data (map data, approaches, airways, preferred routes), d-TPP index, chart PDFs and kneeboards (offline airports), saved chart tiles, obstacles, terrain, GFA weather maps, LAMP, weather charts (Charts tab) |
 | **Off** | G-AIRMETs, NAVAID layer, adsb.fi, radar tiles, embedded web pages |
 | **Not controlled** | Apple satellite/street base map (iOS manages it) |
 
