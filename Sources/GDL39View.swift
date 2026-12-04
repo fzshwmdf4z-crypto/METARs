@@ -8,21 +8,58 @@ struct GDL39View: View {
     var body: some View {
         List {
             Section {
+                HStack(alignment: .top) {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Circle().fill(statusColor).frame(width: 10, height: 10).padding(.top, 5)
+                    }
+                    Text(gdl.status.text)
+                        .font(.subheadline)
+                        .foregroundStyle(isFailed ? .red : .primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let info = gdl.accessoryInfo, gdl.status.isConnected {
+                    Text(info).font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
-                    Circle().fill(statusColor).frame(width: 10, height: 10)
-                    Text(gdl.status.text).font(.subheadline)
+                    Text("GDL 39 seen by iPhone").foregroundStyle(.secondary)
+                    Spacer()
+                    if let d = gdl.detectedAccessory {
+                        Label(d, systemImage: "checkmark.circle.fill").foregroundStyle(.green).labelStyle(.titleAndIcon)
+                    } else {
+                        Label("No", systemImage: "xmark.circle").foregroundStyle(.secondary)
+                    }
                 }
-                if let info = gdl.accessoryInfo { Text(info).font(.caption).foregroundStyle(.secondary) }
+                .font(.subheadline)
+
                 if gdl.status.isConnected {
-                    Button("Disconnect", role: .destructive) { gdl.disconnect(reason: nil) }
+                    Button("Disconnect", role: .destructive) { gdl.userDisconnect() }
                 } else {
-                    Button("Connect") { gdl.connect() }
-                    Button("Pair a GDL 39…") { gdl.showPairing() }
+                    Button {
+                        gdl.userConnect()
+                    } label: {
+                        HStack {
+                            Text(isFailed ? "Retry" : "Connect")
+                            if busy { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(busy)
                 }
+                if let a = gdl.lastAttempt {
+                    Text(a).font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("Connect automatically", isOn: $gdl.autoConnect)
             } header: {
                 Text("Connection")
             } footer: {
-                Text("Pair the GDL 39 in iPhone Settings → Bluetooth first. Only one app can use it at a time — close Garmin Pilot or ForeFlight before connecting.")
+                Text("""
+                1. Pair the GDL 39 once in iPhone Settings → Bluetooth.
+                2. Make sure it shows "Connected" there. If it says "Not Connected", tap it.
+                3. The app connects by itself whenever the GDL 39 is connected. Use Connect only to retry.
+
+                The GDL 39 talks to one device at a time. Disconnect it from other phones, tablets and PCs, and close Garmin Pilot or ForeFlight.
+                """)
             }
 
             Section("GPS") {
@@ -89,8 +126,21 @@ struct GDL39View: View {
                 Text("Uses the community-documented GDL 39 protocol (github.com/daedalus/gdl39). Not supported or endorsed by Garmin; for situational awareness only.")
             }
         }
+        .onAppear { gdl.start() }
         .navigationTitle("Garmin GDL 39")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var busy: Bool {
+        switch gdl.status {
+        case .connecting, .handshake: return true
+        default: return false
+        }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = gdl.status { return true }
+        return false
     }
 
     private var statusColor: Color {

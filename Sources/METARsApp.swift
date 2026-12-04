@@ -53,6 +53,7 @@ struct RootView: View {
             OrientationLock.allowLandscape(t == .terrain)
         }
         .task {
+            GDL39Manager.shared.start()   // auto-connect to a GDL 39 if iOS reports one
             _ = NetworkModeStore.shared   // start watching the network path
             _ = ChartDownloadStore.shared // scan saved chart tiles
             await NASRStore.shared.loadIndex()

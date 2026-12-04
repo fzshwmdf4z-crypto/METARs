@@ -34,7 +34,14 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     @Published private(set) var fisbUpdated: [String: Date] = [:]
     @Published private(set) var log: [String] = []
     @Published var verboseLog = false
+    /// What iOS currently reports to the app: nil = no GDL 39 visible, else its name.
+    @Published private(set) var detectedAccessory: String?
+    /// Last thing the Connect button did, shown under it so every tap has visible feedback.
+    @Published private(set) var lastAttempt: String?
     @AppStorage("gdlUseGPS") var useGPS = true
+    /// Connect by itself whenever iOS reports the GDL 39 (app launch, or when it comes in range).
+    @AppStorage("gdlAutoConnect") var autoConnect = true
+    private var userDisconnected = false   // suppress auto-connect after the user taps Disconnect
 
     private var session: EASession?
     private var decoder = GDL39.Decoder()
@@ -65,11 +72,22 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     override init() {
         super.init()
         EAAccessoryManager.shared().registerForLocalNotifications()
+        NotificationCenter.default.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] n in
+            let acc = n.userInfo?[EAAccessoryKey] as? EAAccessory
+            Task { @MainActor in
+                guard let self else { return }
+                if let acc { self.addLog("iOS reports accessory connected: \(Self.describe(acc))") }
+                self.refreshDetection()
+                self.autoConnectIfPossible()
+            }
+        }
         NotificationCenter.default.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: .main) { [weak self] n in
             let acc = n.userInfo?[EAAccessoryKey] as? EAAccessory
             Task { @MainActor in
-                guard let self, let s = self.session, acc == nil || acc?.connectionID == s.accessory?.connectionID else { return }
-                self.disconnect(reason: "GDL 39 disconnected")
+                guard let self else { return }
+                self.refreshDetection()
+                guard let s = self.session, acc == nil || acc?.connectionID == s.accessory?.connectionID else { return }
+                self.disconnect(reason: "GDL 39 disconnected (Bluetooth link dropped or it was turned off)")
             }
         }
     }
@@ -80,27 +98,74 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         }
     }
 
-    func showPairing() {
-        EAAccessoryManager.shared().showBluetoothAccessoryPicker(withNameFilter: nil) { [weak self] _ in
-            Task { @MainActor in self?.addLog("Bluetooth picker closed") }
+    private static func describe(_ acc: EAAccessory) -> String {
+        "\(acc.name) [\(acc.protocolStrings.joined(separator: ", "))]"
+    }
+
+    /// Called at app launch and when the GDL 39 screen appears.
+    func start() {
+        refreshDetection()
+        autoConnectIfPossible()
+    }
+
+    func refreshDetection() {
+        detectedAccessory = gdlAccessory.map { "\($0.name) (fw \($0.firmwareRevision))" }
+    }
+
+    private func autoConnectIfPossible() {
+        guard autoConnect, !userDisconnected, session == nil, gdlAccessory != nil else { return }
+        switch status {
+        case .idle, .failed: break
+        default: return
         }
+        addLog("GDL 39 available; connecting automatically")
+        connect()
     }
 
     // MARK: Connect / disconnect
 
+    /// User tapped Connect/Retry.
+    func userConnect() {
+        userDisconnected = false
+        connect()
+    }
+
+    /// User tapped Disconnect.
+    func userDisconnect() {
+        userDisconnected = true
+        disconnect(reason: nil)
+        lastAttempt = "Disconnected. Tap Connect to reconnect."
+    }
+
     func connect() {
         disconnect(reason: nil)
+        status = .connecting
+        let stamp = Date().formatted(date: .omitted, time: .standard)
+        let all = EAAccessoryManager.shared().connectedAccessories
+        addLog("Connect: iOS lists \(all.count) accessor\(all.count == 1 ? "y" : "ies")\(all.isEmpty ? "" : ": " + all.map(Self.describe).joined(separator: "; "))")
+        refreshDetection()
         guard let acc = gdlAccessory else {
-            status = .failed("No GDL 39 found. Pair it in iPhone Settings → Bluetooth (or tap Pair), make sure Garmin Pilot isn't connected to it, then try again.")
+            let msg: String
+            if all.isEmpty {
+                msg = "iOS isn't reporting a GDL 39 to the app. In iPhone Settings → Bluetooth the GDL 39 must say \"Connected\" (not just \"Not Connected\"). Tap it there to connect, make sure no other phone, tablet or PC is connected to it, then the app will connect automatically."
+            } else {
+                msg = "iOS reports \(all.map(\.name).joined(separator: ", ")) but no GDL 39. Check that the GDL 39 says \"Connected\" in iPhone Settings → Bluetooth."
+            }
+            status = .failed(msg)
+            lastAttempt = "\(stamp): no GDL 39 available"
+            addLog("Connect failed: no accessory with a GDL 39 protocol")
             return
         }
         guard let proto = acc.protocolStrings.first(where: { GDL39.protocols.contains($0) }),
               let s = EASession(accessory: acc, forProtocol: proto) else {
-            status = .failed("iOS refused a session with the GDL 39. Close Garmin Pilot/ForeFlight and retry.")
+            status = .failed("iOS refused a session with the GDL 39. Another app (Garmin Pilot, ForeFlight) may be using it — close that app completely and tap Retry.")
+            lastAttempt = "\(stamp): iOS refused the session"
+            addLog("Connect failed: EASession refused for \(Self.describe(acc))")
             return
         }
         accessoryInfo = "\(acc.name) · fw \(acc.firmwareRevision) · s/n \(acc.serialNumber)"
         addLog("Session opened on \(proto) (\(acc.name), fw \(acc.firmwareRevision))")
+        lastAttempt = "\(stamp): session opened, handshaking…"
         session = s
         resetProtocolState()
         for st in [s.inputStream, s.outputStream].compactMap({ $0 }) as [Stream] {
@@ -271,6 +336,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
                 bigLength = true
                 stage = 20
                 status = .connected
+                lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): connected"
                 addLog("Connected; enabling GPS and traffic")
                 send(0, ext: 309, [0x01])
                 send(0, ext: 306, [0x01, 0x03])          // 1 Hz, GPGGA + GPRMC
@@ -403,7 +469,8 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             if !status.isConnected {
                 if stage == 11 { sendRaw(GDL39.packetSizeFinalizeRaw) }   // keep nudging until acked (as in the reference client)
                 if Date().timeIntervalSince(handshakeStarted) > 25, case .handshake(let s) = status {
-                    disconnect(reason: "Handshake timed out (\(s)). Make sure no other app is connected to the GDL 39 and its firmware is 4.0 or later.")
+                    disconnect(reason: "Handshake timed out (\(s)). The GDL 39 didn't answer as expected. Make sure no other app or device is connected to it, then tap Retry.")
+                    lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): handshake timed out"
                     return
                 }
                 continue
