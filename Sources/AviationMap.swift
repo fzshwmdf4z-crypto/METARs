@@ -331,6 +331,10 @@ struct AviationMapView: UIViewRepresentable {
     /// Keep the ownship centered. Turned off (via onUserPan) when the user drags the map.
     var follow: Bool = false
     var onUserPan: () -> Void = {}
+    /// GFA gridded weather image (GFAWeather.swift); redrawn when gfaVersion changes.
+    var gfaImage: UIImage? = nil
+    var gfaAlpha: Double = 0.65
+    var gfaVersion: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect, onTFR: onTFR, onWx: onWx, onRegion: onRegion) }
 
@@ -429,6 +433,20 @@ struct AviationMapView: UIViewRepresentable {
                 let r = RadarOverlay(urlTemplate: "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png")
                 r.maximumZ = 12
                 map.addOverlay(r, level: .aboveLabels)
+            }
+        }
+
+        if c.gfaVersion != gfaVersion {
+            c.gfaVersion = gfaVersion
+            map.removeOverlays(map.overlays.filter { $0 is GFAOverlay })
+            if let img = gfaImage {
+                let o = GFAOverlay(image: img, alpha: CGFloat(gfaAlpha))
+                // Just above the chart tiles, below TFRs, weather areas and the route.
+                if let chart = map.overlays.first(where: { $0 is ChartTileOverlay }) {
+                    map.insertOverlay(o, above: chart)
+                } else {
+                    map.insertOverlay(o, at: 0, level: .aboveLabels)
+                }
             }
         }
 
@@ -642,6 +660,7 @@ struct AviationMapView: UIViewRepresentable {
         var onNet: (NetAircraft) -> Void = { _ in }
         var onObstacle: (ObstacleInfo) -> Void = { _ in }
         var onUserPan: () -> Void = {}
+        var gfaVersion = -1
         // Camera steering (follow / track-up) must never fight the user or flood the map with work:
         // - no steering while a finger is on the map, and for a moment after it lifts;
         // - at most 4 camera moves a second, and only for visible changes (> 1.5° or > 4 pt);
@@ -960,6 +979,7 @@ struct AviationMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if overlay is GFAOverlay { return GFARenderer(overlay: overlay) }
             if let r = AeroColor.renderer(for: overlay) { return r }
             if overlay is ObstacleOverlay { return ObstacleRenderer(overlay: overlay) }
             if let terrain = overlay as? TerrainOverlay { return MKTileOverlayRenderer(tileOverlay: terrain) }
@@ -1125,6 +1145,8 @@ struct MapScreen: View {
     @State private var waypointName = ""
     @AppStorage("mapShowUser") private var showUser = false
     @AppStorage("mapTrackUp") private var trackUp = true
+    @ObservedObject private var gfa = GFAStore.shared
+    @AppStorage("panelGFAOpen") private var gfaOpen = false
     @AppStorage("mapFollow") private var follow = true
     @State private var followHold = false      // follow's own LocationTracker.start(), balanced on stop
     @State private var panelOpen = false   // ☰ menu starts closed; tap ☰ to open
@@ -1202,7 +1224,8 @@ struct MapScreen: View {
                             glideRing: glide.enabled ? glide.ring : nil,
                             glideVersion: glide.enabled ? glide.version : -2,
                             trackUp: trackUp, follow: follow,
-                            onUserPan: { if follow { follow = false } })
+                            onUserPan: { if follow { follow = false } },
+                            gfaImage: gfa.image, gfaAlpha: gfa.opacity, gfaVersion: gfa.version)
                 .ignoresSafeArea(edges: .top)
 
             // Top-left: nearest suitable airport and the glide ring (opposite the ☰ menu).
@@ -1478,6 +1501,7 @@ struct MapScreen: View {
             if followHold { tracker.stop(); followHold = false }
         }
         .onAppear { if follow && !followHold { tracker.start(); followHold = true } }
+        .onAppear { if gfa.product != nil && gfa.image == nil { gfa.reload() } }
         .onChange(of: follow) { on in
             if on && !followHold { tracker.start(); followHold = true }
             if !on && followHold { tracker.stop(); followHold = false }
@@ -1619,6 +1643,10 @@ struct MapScreen: View {
                     }
                     .font(.subheadline)
                     .disabled(wx.loading)
+                }
+
+                PanelSection(title: "Weather maps (GFA)", summary: gfa.product?.title ?? "Off", expanded: $gfaOpen) {
+                    GFAPanelContent()
                 }
 
                 PanelSection(title: "Show", summary: showSummary, expanded: $showOpen) {
