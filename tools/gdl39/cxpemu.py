@@ -18,7 +18,7 @@ class Emu:
         self.HEAP=0x60000000;  self.HEAP_SZ=0x800000; self.heap_ptr=self.HEAP
         self.TRAP=0x50000000;  self.TRAP_SZ=0x4000
         self.STOP=0xAAAA0000
-        self.trap_by_name={}; self.name_by_trap={}; self._resume=None; self.stubs={}
+        self.trap_by_name={}; self.name_by_trap={}; self._resume=None; self.stubs={}; self.files={}
         self._map_image(); self._map_aux(); self._symbols(); self._relocate(); self._hooks()
     # ---- memory ----
     def _map_image(self):
@@ -150,9 +150,18 @@ class Emu:
             return self._ret(0)
         # filesystem / NV storage: in-memory, empty (fresh, unbonded device)
         if nm in ('access','stat'): return self._ret(0xffffffff)   # ENOENT
-        if nm=='fopen': return self._ret(0x7F000001)               # fake FILE* handle
+        if nm=='fopen':
+            path=self._cstr(a[0]).decode('latin1','replace')
+            h=0x7F000000 + len(self.files) + 1
+            self.files[h]={'path':path,'rand':('random' in path)}
+            return self._ret(h)
         if nm=='opendir': return self._ret(0)                      # NULL dir
-        if nm in ('fread','fgets','__fgets_chk','readdir'): return self._ret(0)  # EOF/empty
+        if nm=='fread':                                            # ptr,size,nmemb,stream
+            n=a[1]*a[2]; f=self.files.get(a[3])
+            if f and f['rand']:
+                import os; self.mu.mem_write(a[0], os.urandom(n)); return self._ret(a[2])
+            return self._ret(0)                                    # NV file: EOF/empty
+        if nm in ('fgets','__fgets_chk','readdir'): return self._ret(0)
         if nm=='fwrite': return self._ret(a[2])                    # pretend full write
         if nm in ('fclose','fseek','fflush','closedir','close'): return self._ret(0)
         if nm=='ftell': return self._ret(0)
