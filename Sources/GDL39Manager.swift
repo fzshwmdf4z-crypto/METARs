@@ -47,6 +47,10 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private var decoder = GDL39.Decoder()
     private var bigLength = false
     private var outBuffer: [UInt8] = []
+    // Always log the start of each session (raw bytes and packet types) so a new protocol variant,
+    // like Connext, can be worked out from a copied log without turning on "Log packets".
+    private var rawLogged = 0
+    private var packetsLogged = 0
     private var stage = 0          // handshake stages, then 10 = packet-size phase, 20 = running
     private var seen = Set<String>()
     private var remoteVersion: [UInt8] = []
@@ -164,7 +168,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             addLog("Connect failed: no Garmin protocol on \(Self.describe(acc))")
             return
         }
-        if !GDL39.protocols.contains(proto) { addLog("Using undocumented protocol \(proto)") }
+        addLog(proto == GDL39.connext ? "Using Garmin Connext (\(proto))" : "Using legacy GDL 39 protocol \(proto)")
         guard let s = EASession(accessory: acc, forProtocol: proto) else {
             status = .failed("iOS refused a session with the GDL 39. Another app (Garmin Pilot, ForeFlight) may be using it — close that app completely and tap Retry.")
             lastAttempt = "\(stamp): iOS refused the session"
@@ -213,6 +217,8 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         finalizeAcks = 0
         transfers = [:]
         completed = [:]
+        rawLogged = 0
+        packetsLogged = 0
         pending = [:]
         handshakeStarted = Date()
         lastWakeReply = .distantPast
@@ -253,7 +259,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     }
 
     private func send(_ id: UInt8, ext: UInt16 = 0, _ payload: [UInt8] = []) {
-        if verboseLog { addLog("→ \(id == 0 ? "0_\(ext)" : "\(id)") \(hex(payload.prefix(24)))") }
+        if verboseLog || packetsLogged < 80 { addLog("→ \(id == 0 ? "0_\(ext)" : "\(id)") \(hex(payload.prefix(24)))") }
         outBuffer += GDL39.encode(id: id, ext: ext, payload: payload, bigLength: bigLength)
         flush()
     }
@@ -271,11 +277,21 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     // MARK: Inbound
 
     private func ingest(_ bytes: [UInt8]) {
+        if rawLogged < 1536 {
+            let take = Array(bytes.prefix(1536 - rawLogged))
+            rawLogged += take.count
+            for i in stride(from: 0, to: take.count, by: 48) {
+                addLog("raw ← \(hex(take[i..<min(i + 48, take.count)]))")
+            }
+        }
         for p in decoder.feed(bytes, bigLength: bigLength) { handle(p) }
     }
 
     private func handle(_ p: GDL39.Packet) {
-        if verboseLog { addLog("← \(p.key) \(hex(p.payload.prefix(24)))") }
+        if verboseLog || packetsLogged < 80 {
+            packetsLogged += 1
+            addLog("← \(p.key) \(hex(p.payload.prefix(24)))\(p.payload.count > 24 ? " …(\(p.payload.count) B)" : "")")
+        }
 
         // The GDL 39 sends the 10/178 wake every ~1 s until answered. Seeing it again well after we
         // answered means it dropped our session (e.g. after a Bluetooth stall), so start over.
@@ -507,7 +523,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         log.append("\(f.string(from: Date())) \(s)")
-        if log.count > 300 { log.removeFirst(log.count - 300) }
+        if log.count > 800 { log.removeFirst(log.count - 800) }
     }
 
     private func hex<S: Sequence>(_ b: S) -> String where S.Element == UInt8 {
