@@ -46,6 +46,8 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private let connext = ConnextClient()
     private var lastStreamUILog = Date.distantPast
     private var connextRawFrames = 0
+    private var cxSpaceLogged = false
+    private var cxWritesLogged = 0
     @Published private(set) var log: [String] = []
     @Published var verboseLog = false
     /// What iOS currently reports to the app: nil = no GDL 39 visible, else its name.
@@ -214,6 +216,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             attitude = nil; pressureAltFeet = nil
             connextAuthenticated = false; connextStreaming = false; connextMessageCounts = [:]
             connextRawFrames = 0; dataStream = []
+            cxSpaceLogged = false; cxWritesLogged = 0
             addLog("Connext session: native client — transport SYNC → MD5 auth → requesting attitude, GPS, pressure, traffic.")
             sendRaw(connext.start())
         }
@@ -272,9 +275,18 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         case .hasSpaceAvailable:
             Task { @MainActor in self.flush() }
         case .errorOccurred:
-            Task { @MainActor in self.disconnect(reason: "Bluetooth stream error") }
+            let which = aStream is OutputStream ? "output" : "input"
+            let err = aStream.streamError?.localizedDescription ?? "unknown"
+            Task { @MainActor in
+                if self.connextMode { self.addLog("cx: \(which) stream error — \(err)") }
+                self.disconnect(reason: "Bluetooth stream error")
+            }
         case .endEncountered:
-            Task { @MainActor in self.disconnect(reason: "GDL 39 closed the connection") }
+            let which = aStream is OutputStream ? "output" : "input"
+            Task { @MainActor in
+                if self.connextMode { self.addLog("cx: \(which) stream endEncountered (peer closed)") }
+                self.disconnect(reason: "GDL 39 closed the connection")
+            }
         default:
             break
         }
@@ -282,9 +294,14 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     private func flush() {
         guard let out = session?.outputStream else { return }
+        if connextMode && !cxSpaceLogged && out.hasSpaceAvailable {
+            cxSpaceLogged = true
+            addLog("cx: output stream ready (hasSpaceAvailable)")
+        }
         while !outBuffer.isEmpty && out.hasSpaceAvailable {
             let n = outBuffer.withUnsafeBufferPointer { out.write($0.baseAddress!, maxLength: $0.count) }
             if n <= 0 { break }
+            if connextMode && cxWritesLogged < 12 { cxWritesLogged += 1; addLog("cx: wrote \(n) B to GDL 39") }
             outBuffer.removeFirst(n)
         }
     }
@@ -313,6 +330,9 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         AppLog.shared.log("CXRAW", "\(dir)[\(bytes.count)] \(h)\(more)")
         dataStream.append("\(dir) raw[\(bytes.count)] \(h)\(more)")
         if dataStream.count > 600 { dataStream.removeFirst(dataStream.count - 600) }
+        // Mirror the first several frames into the MAIN log too, so a copy of the diagnostic log (not
+        // just the data-stream view) shows the on-wire bytes.
+        if connextRawFrames <= 12 { addLog("cx \(dir)[\(bytes.count)] \(bytes.prefix(48).map { String(format: "%02x", $0) }.joined())\(bytes.count > 48 ? "…" : "")") }
     }
 
     private func requestFile(_ type: UInt8, _ path: String) {
