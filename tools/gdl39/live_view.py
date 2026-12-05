@@ -117,7 +117,9 @@ def parse_nmea(txt, gps):
         if len(p) >= 12 and p[10]:
             gps["magvar"] = p[10] + " " + p[11]
     elif p[0].endswith("GSA") and len(p) >= 18:
+        gps["gsa_mode"] = {"A": "AUTO", "M": "MANUAL"}.get(p[1], p[1])
         gps["fixtype"] = {"1": "none", "2": "2D", "3": "3D"}.get(p[2], p[2])
+        gps["sats_used"] = [x for x in p[3:15] if x]        # PRNs in the position solution
         gps["pdop"] = p[15]; gps["vdop"] = p[17].split('*')[0]
 
 
@@ -187,6 +189,55 @@ def fmt_age(t):
     return "%4.1fs" % dt if dt < 99 else ">99s"
 
 
+_MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+
+
+def fmt_gps_date(d):
+    """NMEA RMC date ddmmyy -> 05-DEC-26."""
+    if not d or len(d) < 6 or not d[:6].isdigit():
+        return "--"
+    dd, mm, yy = d[0:2], d[2:4], d[4:6]
+    mon = _MON[int(mm) - 1] if 1 <= int(mm) <= 12 else mm
+    return "%s-%s-%s" % (dd, mon, yy)
+
+
+def fmt_gps_time(u):
+    """NMEA UTC hhmmss(.ss) -> 22:30:04."""
+    if not u or len(u) < 6 or not u[:6].isdigit():
+        return "--"
+    return "%s:%s:%s" % (u[0:2], u[2:4], u[4:6])
+
+
+def gps_status_lines(g, w):
+    """GPS STATUS panel: satellites in the solution, fix/DOP, date/time. The GDL 39 sends only
+    GGA/RMC/GSA (no GPGSV), so there is no azimuth/elevation or per-satellite SNR -> no sky plot
+    or signal bars; we show the satellites-used PRN list instead."""
+    if g.get("lat") is None and not g.get("sats_used"):
+        return ["(no GPS fix yet - needs sky view)"]
+    used = g.get("sats_used", [])
+    lines = [
+        "Mode %-6s Fix %-4s   Sats %s" % (g.get("gsa_mode", "--"), g.get("fixtype", "?"), g.get("sats", "?")),
+        "DOP  P %-4s H %-4s V %-4s" % (g.get("pdop", "-"), g.get("hdop", "-"), g.get("vdop", "-")),
+        "",
+        "Satellites in solution (%d):" % len(used),
+    ]
+    # PRN rows, up to ~11 PRNs per line to stay inside the box.
+    row = ""
+    for prn in used:
+        cell = " %s" % prn
+        if len(row) + len(cell) > w - 3:
+            lines.append(" " + row.strip()); row = ""
+        row += cell
+    if row:
+        lines.append(" " + row.strip())
+    if not used:
+        lines.append(" (none)")
+    lines.append("")
+    lines.append("DATE %-11s TIME %s UTC" % (fmt_gps_date(g.get("date")), fmt_gps_time(g.get("utc"))))
+    lines.append("(no GPGSV: az/el & signal bars not sent)")
+    return lines
+
+
 def render(st):
     W = 44
     left = []
@@ -197,8 +248,9 @@ def render(st):
         "  SYNC %s   AUTH %s   STREAM %s" % ("[x]" if st.sync else "[ ]",
                                              "[x]" if st.auth else "[ ]",
                                              "[x]" if st.stream else "[ ]"),
-        "Firmware: %-8s Serial: %s" % (st.fw or "--", st.serial or "--"),
-        "Part no : %s" % (st.partno or "--"),
+        "Firmware: %s" % (st.fw or "n/a (not sent over Connext)"),
+        "Serial  : %s" % (st.serial or "n/a (not sent over Connext)"),
+        "Part no : %s" % (st.partno or "n/a  (device info is iAP-only)"),
     ]
     left += box("CONNECTION", conn_lines, W)
     req = []
@@ -252,6 +304,7 @@ def render(st):
     else:
         gl = ["(no GPS yet - needs sky view)"]
     right += box("GPS", gl, W)
+    right += box("GPS STATUS", gps_status_lines(g, W), W)
 
     fl = []
     row = []
@@ -263,13 +316,13 @@ def render(st):
     if row:
         fl.append("  ".join(row))
     fl.append("link: %s" % ("active " + fmt_age(st.fisb_any) if st.fisb_any else "no uplink (needs ground station)"))
-    right += box("FIS-B  (weather, best-effort)", fl, W)
+    left += box("FIS-B  (weather, best-effort)", fl, W)
 
     tl = [
         "Status : %s" % ("receiving" if st.tisb_n else "no messages"),
         "Reports: %-5d   last %s" % (st.tisb_n, fmt_age(st.tisb_last)),
     ]
-    right += box("TIS-B / TRAFFIC", tl, W)
+    left += box("TIS-B / TRAFFIC", tl, W)
 
     # compose side by side
     n = max(len(left), len(right))
