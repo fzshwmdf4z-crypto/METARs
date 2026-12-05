@@ -37,6 +37,9 @@ final class ConnextClient {
     private var sawDeviceData = false
     private var requestsSent = false
     private var attitudeCount = 0
+    private var syncBytes: [UInt8] = []
+    private var lastSyncAt = Date.distantPast
+    private var gotAnything = false
 
     private let token: [UInt8]
     private let eBlob: [UInt8]
@@ -54,14 +57,18 @@ final class ConnextClient {
         txSeq = 1; rxExpected = 1; outstanding = nil; queue = []
         sawDeviceData = false; requestsSent = false; attitudeCount = 0
         let ms = UInt16(truncatingIfNeeded: Int(Date().timeIntervalSince1970 * 1000))
+        sawDeviceData = false; gotAnything = false
         let payload: [UInt8] = [0x01, 0x03, 0x01, 0x00, 0x04, 0xDC, 0x05, 0x96, 0x00,
                                 UInt8(ms & 0xFF), UInt8(ms >> 8), 0x00, 0x00]
-        return Connext.encodeFrame(Connext.Frame(type: .sync, flags: 1, seq: 0, payload: payload))
+        syncBytes = Connext.encodeFrame(Connext.Frame(type: .sync, flags: 1, seq: 0, payload: payload))
+        lastSyncAt = Date()
+        return syncBytes
     }
 
     /// Feed bytes from the device; returns bytes to send plus any decoded events.
     func receive(_ bytes: [UInt8]) -> Output {
         var out = Output()
+        if !bytes.isEmpty { gotAnything = true }
         for frame in reader.feed(bytes) {
             handle(frame, &out)
         }
@@ -72,6 +79,15 @@ final class ConnextClient {
     /// Call periodically (~0.2 s): retransmit an unacked frame, or nudge the queue.
     func tick() -> Output {
         var out = Output()
+        // Until the device responds at all, keep re-sending our SYNC ~1 Hz. Over RFCOMM the device
+        // broadcasts SYNC continuously so this is moot, but over iOS iAP a freshly-opened session may
+        // wait for us, and a single lost SYNC would otherwise strand the link until the device times out.
+        if !gotAnything, Date().timeIntervalSince(lastSyncAt) > 1.0 {
+            lastSyncAt = Date()
+            out.send += syncBytes
+            out.log.append("Connext: no response yet — re-sending transport SYNC")
+            return out
+        }
         if let o = outstanding, Date().timeIntervalSince(o.sentAt) > 0.4 {
             outstanding?.sentAt = Date()
             out.send += o.bytes

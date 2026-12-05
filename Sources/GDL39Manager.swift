@@ -45,6 +45,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     @Published private(set) var dataStream: [String] = []
     private let connext = ConnextClient()
     private var lastStreamUILog = Date.distantPast
+    private var connextRawFrames = 0
     @Published private(set) var log: [String] = []
     @Published var verboseLog = false
     /// What iOS currently reports to the app: nil = no GDL 39 visible, else its name.
@@ -212,6 +213,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         if connextMode {
             attitude = nil; pressureAltFeet = nil
             connextAuthenticated = false; connextStreaming = false; connextMessageCounts = [:]
+            connextRawFrames = 0; dataStream = []
             addLog("Connext session: native client — transport SYNC → MD5 auth → requesting attitude, GPS, pressure, traffic.")
             sendRaw(connext.start())
         }
@@ -294,8 +296,23 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     }
 
     private func sendRaw(_ bytes: [UInt8]) {
+        if connextMode { logConnextRaw("TX", bytes) }
         outBuffer += bytes
         flush()
+    }
+
+    /// Raw-byte visibility for the Connext handshake (diagnostic). Logs full hex of the first frames in
+    /// each direction so an exported capture shows the exact on-wire framing (crucial for confirming the
+    /// iOS iAP frame layout vs. the RFCOMM capture the client was built from). Capped so 5 Hz streaming
+    /// doesn't flood once it works.
+    private func logConnextRaw(_ dir: String, _ bytes: [UInt8]) {
+        guard connextRawFrames < 400 else { return }
+        connextRawFrames += 1
+        let h = bytes.prefix(256).map { String(format: "%02x", $0) }.joined()
+        let more = bytes.count > 256 ? "…" : ""
+        AppLog.shared.log("CXRAW", "\(dir)[\(bytes.count)] \(h)\(more)")
+        dataStream.append("\(dir) raw[\(bytes.count)] \(h)\(more)")
+        if dataStream.count > 600 { dataStream.removeFirst(dataStream.count - 600) }
     }
 
     private func requestFile(_ type: UInt8, _ path: String) {
@@ -308,6 +325,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private func ingest(_ bytes: [UInt8]) {
         if connextMode {
             connextBytes += bytes.count
+            logConnextRaw("RX", bytes)
             applyConnext(connext.receive(bytes))
             return
         }
