@@ -288,6 +288,26 @@ def detect_fisb(body, st):
             st.fisb[n] = time.time()
 
 
+# ---------------- transport ACK (pure-Python, for the fast steady-state loop) ----------------
+def _cksum(b):
+    return (256 - (sum(b) & 0xFF)) & 0xFF
+
+
+def confirm_frame(flags, seq, cxpids):
+    """The reply the GDL 39 waits for in stop-and-wait: a transport DATA frame carrying an app-layer
+    'received these ids' message. Matches Garmin's library byte-for-byte:
+        transport:  C0 01 <len16> 02 <flags> <seq> <hdrCk>  <app> <ck>
+        app (type 02, cxpId 0):  01 <len16> 02 00000000  [ 04 <cxpId32 LE> ] *
+    flags = next device seq we expect; seq = our next send seq."""
+    body = b"".join(bytes([0x04]) + struct.pack("<I", c) for c in cxpids)
+    alen = 8 + len(body)
+    app = bytes([0x01, alen & 0xFF, (alen >> 8) & 0xFF, 0x02, 0, 0, 0, 0]) + body
+    tot = 8 + len(app) + 1
+    hdr = [0xC0, 0x01, tot & 0xFF, (tot >> 8) & 0xFF, 0x02, flags & 0xFF, seq & 0xFF]
+    hdr.append(_cksum(hdr))
+    return bytes(hdr) + app + bytes([_cksum(app)])
+
+
 # ---------------- main loop ----------------
 def connect():
     print("[*] building Connext stack + authenticating ...")
@@ -308,22 +328,34 @@ def connect():
 
 
 def run(secs, view):
-    """One acquisition loop; `view` is 'dash' or 'log' and can be switched live with the d / l keys."""
+    """Hybrid acquisition loop.
+
+    Phase A (emulator): Garmin's library drives the handshake/auth and the stream subscriptions
+      (byte-perfect ARQ), feeding every frame -- correct but capped at ~6 frames/s.
+    Phase B (pure-Python): once sensor data is flowing, hand off to a pure-Python cumulative-ACK
+      loop. We parse frames + decode ourselves and send our own ACK (C0 01 08 00 02 flags seq ck),
+      with NO emulator in the hot path, so it keeps up with the full 5 Hz streams in real time.
+
+    `view` ('dash'/'log') switches live with d/l; stream keys 1-5 subscribe/unsubscribe in phase A
+    and filter the display in phase B (the device keeps streaming; pure-Python handles the volume)."""
     st = State()
     st_stack, s = connect()
     if s is None:
         print("could not connect - power-cycle the GDL 39 and try again."); return
     s.settimeout(0.2); rd = FrameReader(s)
     st.status = "connected"; st.stage = "transport sync"; st.sync = True
+    cid2key = {c: key for key, _, cids, _ in TOGGLES for c in cids}
+    arq = {"rx": 1, "tx": 1}        # rx = next device seq we expect; tx = our last-sent data seq
+    pure = False
 
     def drain():
         for p in st_stack.drain_all():
             s.send(p)
+            if len(p) >= 8 and p[4] == 0x02 and (p[2] | (p[3] << 8)) > 9:   # our DATA frame with payload
+                arq["tx"] = p[6]
 
     def subscribe(cids, on):
-        # Each app_rqst_mode is a heavy emulated call (tens of millions of instructions), so only call
-        # it when something actually changes (initial request, a key toggle, or a one-time stall retry)
-        # -- NEVER on a periodic timer, or it starves the socket/frame loop and the device re-syncs.
+        # app_rqst_mode is a heavy emulated call, so only on an actual change (phase A only).
         for c in cids:
             st_stack.app_rqst_mode(c, 1 if on else 0)
             (st.subscribed.add if on else st.subscribed.discard)(c)
@@ -356,6 +388,39 @@ def run(secs, view):
                 log_last[cxp] = now
                 print("%s  PROD fw %s  serial %s" % (time.strftime("%H:%M:%S"), st.fw or "--", st.serial or "--"), flush=True)
 
+    def process(f):
+        """Decode one transport frame's app messages; advance the ARQ rx counter; return the list of
+        app-message cxpIds present (so the caller can confirm them to the device)."""
+        seq = f[6]; payload = f[8:-1]
+        if payload and seq == arq["rx"]:
+            arq["rx"] = (seq + 1) & 0xFF
+        st.stage = "streaming (live)" if pure else "streaming"
+        st.auth = True; st.stream = True
+        ids = []
+        for cxp, body in split_app(bytes(payload)):
+            ids.append(cxp)
+            key = cid2key.get(cxp)
+            if key and not st.want[key]:        # stream toggled off -> filter from display (still confirmed)
+                continue
+            st.note_rx(cxp)
+            if cxp == PRODUCT:
+                dec_product(body, st)
+            elif cxp in (0x2100, 0x2101):
+                st.att = dec_attitude(body) or st.att
+            elif cxp == 0x2200:
+                st.press = dec_pressure(body)
+            elif cxp in (0x2000, 0x2002, 0x2004):
+                txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
+                if txt.startswith('$'):
+                    parse_nmea(txt, st.gps)
+            elif cxp == 0x3000:
+                st.tisb_n += 1; st.tisb_last = time.time()
+            elif cxp == 0x3010:
+                detect_fisb(body, st)
+            if view == "log":
+                log_emit(cxp, body)
+        return ids
+
     def switch(new):
         nonlocal view
         if new != view:
@@ -383,43 +448,42 @@ def run(secs, view):
                         for key, _, cids, _ in TOGGLES:
                             if ch == key:
                                 st.want[key] = not st.want[key]
-                                subscribe(cids, st.want[key])
+                                if not pure:        # phase A: actually (un)subscribe on the device
+                                    subscribe(cids, st.want[key])
             rd.pump(0.02)
             frames = rd.frames()
-            for f in frames:
-                st.stage = "streaming"; st.auth = True; st.stream = True
-                for cxp, body in split_app(bytes(f[8:-1])):
-                    st.note_rx(cxp)
-                    if cxp == PRODUCT:
-                        dec_product(body, st)
-                    elif cxp in (0x2100, 0x2101):
-                        st.att = dec_attitude(body) or st.att
-                    elif cxp == 0x2200:
-                        st.press = dec_pressure(body)
-                    elif cxp in (0x2000, 0x2002, 0x2004):
-                        txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
-                        if txt.startswith('$'):
-                            parse_nmea(txt, st.gps)
-                    elif cxp == 0x3000:
-                        st.tisb_n += 1; st.tisb_last = time.time()
-                    elif cxp == 0x3010:
-                        detect_fisb(body, st)
-                    if view == "log":
-                        log_emit(cxp, body)
-                st_stack.feed(f)
-            # One cumulative ACK per loop (not per frame): the device's cumulative-ack transport only
-            # needs the highest in-order seq, so this is correct and roughly halves the emulated calls.
-            if frames:
-                drain()
-            # request the wanted streams ONCE, after the handshake settles; one retry if still stalled.
-            el = time.time() - t0
-            sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2200, 0x2000, 0x2002))
-            if not requested and el > 3.0:
-                requested = True; request_all()
-            elif requested and not retried and el > 10.0 and sensors == 0:
-                retried = True; request_all()
-            drain()
-            if view == "dash" and time.time() - last_draw > 0.25:
+
+            if not pure:
+                # ---- Phase A: emulator drives transport/ARQ ----
+                for f in frames:
+                    process(f)
+                    st_stack.feed(f)
+                if frames:
+                    drain()
+                el = time.time() - t0
+                sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2200, 0x2000, 0x2002))
+                if not requested and el > 3.0:
+                    requested = True; request_all()
+                elif requested and not retried and el > 10.0 and sensors == 0:
+                    retried = True; request_all()
+                # hand off once streams are flowing and the subscription has settled
+                if requested and sensors > 0 and el > 6.0:
+                    pure = True
+                    drain()     # flush any last emulator output
+            else:
+                # ---- Phase B: pure-Python stop-and-wait, no emulator ----
+                # The device sends one frame then waits for our app-layer confirm of the ids it sent.
+                for f in frames:
+                    if f[4] == 0x03:        # device re-SYNC -> our pure state is stale
+                        st.stage = "re-sync (restart needed)"
+                        continue
+                    ids = process(f)
+                    data_ids = [c for c in ids if c >= 0x1000]
+                    if data_ids:
+                        arq["tx"] = (arq["tx"] + 1) & 0xFF
+                        s.send(confirm_frame(arq["rx"], arq["tx"], data_ids))
+
+            if view == "dash" and time.time() - last_draw > 0.2:
                 last_draw = time.time(); render(st)
     except KeyboardInterrupt:
         pass
