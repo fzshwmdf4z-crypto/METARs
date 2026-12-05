@@ -1,0 +1,435 @@
+"""Live GDL 39 Connext viewer - connect over RFCOMM and show DECODED data.
+
+Two display modes:
+  dashboard (default): an ASCII dashboard - connection/handshake status, device fw/serial, toggleable
+                       stream subscriptions, attitude + air-data, GPS, and FIS-B / TIS-B status boxes.
+  log                : the original rolling one-line-per-message log.
+
+Drives Garmin's own library under emulation (byte-perfect transport/ARQ), so no hand-rolled handshake.
+Runs under Windows Python (needs ws2_32 Bluetooth sockets via btuuid; keys via msvcrt).
+
+    python.exe live_view.py            # dashboard (default)
+    python.exe live_view.py d          # dashboard   (alias: dash)
+    python.exe live_view.py l          # rolling log (alias: log)
+    python.exe live_view.py d 120      # dashboard, stop after 120 s
+
+Keys (either view):  1 GPS  2 Attitude  3 Pressure  4 Traffic/TIS-B  5 FIS-B weather
+                     l = log view   d = dashboard view   q = quit
+(Traffic and FIS-B are OFF by default: they arrive as large frames the emulator decodes slowly.)
+
+SAFETY: only well-known read-only stream ids are requested; no firmware/settings ids; never fuzzed.
+"""
+import sys, os, time, json, struct, math
+import btuuid
+from connext_stack import ConnextStack
+from live_data import FrameReader, UUID, DEFAULT_SO, AUTH_JSON
+
+try:
+    import msvcrt            # Windows non-blocking key reads
+except ImportError:
+    msvcrt = None
+
+R = 9.587379924285257e-05    # radian per count (attitude)
+TR = 1.0 / 1024.0            # deg/s per count (turn rate)
+AC = 0.009999999776482582    # g per count (accel)
+DEG = 180.0 / math.pi
+
+PRODUCT = 0x1000
+
+# key, label, [cxpIds], default-on
+TOGGLES = [
+    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004], True),
+    ("2", "Attitude (AHRS)",   [0x2100],                 True),
+    ("3", "Pressure altitude", [0x2200],                 True),
+    ("4", "Traffic / TIS-B",   [0x3000],                 False),
+    ("5", "FIS-B weather",     [0x3010],                 False),
+]
+FISB_PRODUCTS = ["METAR", "TAF", "SPECI", "NOTAM", "AIRMET", "SIGMET", "PIREP", "WINDS", "NEXRAD"]
+
+ESC = "\x1b"
+
+
+# ---------------- parsing ----------------
+def split_app(pl):
+    out, i = [], 0
+    while i + 8 <= len(pl):
+        if pl[i] != 0x01:
+            i += 1; continue
+        total = pl[i + 1] | (pl[i + 2] << 8)
+        if total < 8 or i + total > len(pl):
+            break
+        cxp = pl[i + 4] | (pl[i + 5] << 8) | (pl[i + 6] << 16) | (pl[i + 7] << 24)
+        out.append((cxp, bytes(pl[i + 8:i + total])))
+        i += total
+    return out
+
+
+def dec_attitude(b):
+    if len(b) < 16:
+        return None
+    i = lambda o: struct.unpack_from('<h', b, o)[0]
+    u = lambda o: struct.unpack_from('<H', b, o)[0]
+    return dict(roll=i(8) * R * DEG, pitch=i(6) * R * DEG, hdg=i(4) * R * DEG,
+                turn=i(14) * TR, g=i(12) * AC, latg=i(10) * AC,
+                stage=b[0], conv=b[1], status=u(2))
+
+
+def dec_pressure(b):
+    return struct.unpack_from('<f', b, 0)[0] if len(b) >= 4 else None
+
+
+def _nmea_latlon(v, hemi):
+    if not v:
+        return None
+    deg = int(float(v) / 100)
+    mins = float(v) - deg * 100
+    d = deg + mins / 60.0
+    if hemi in ("S", "W"):
+        d = -d
+    return d
+
+
+def parse_nmea(txt, gps):
+    p = txt.split('*')[0].split(',')
+    if p[0].endswith("GGA") and len(p) >= 10:
+        gps["utc"] = p[1]
+        gps["lat"] = _nmea_latlon(p[2], p[3]); gps["lat_h"] = p[3]
+        gps["lon"] = _nmea_latlon(p[4], p[5]); gps["lon_h"] = p[5]
+        gps["fixq"] = {"0": "no fix", "1": "GPS", "2": "DGPS", "4": "RTK", "5": "RTK-flt",
+                       "6": "dead-reck", "9": "SBAS"}.get(p[6], p[6])
+        gps["sats"] = p[7]; gps["hdop"] = p[8]
+        gps["alt_m"] = p[9]
+        gps["geoid"] = p[11] if len(p) >= 12 else ""
+        try:    # geometric (height above ellipsoid) = orthometric MSL + geoid separation
+            gps["hae_m"] = float(p[9]) + float(p[11])
+        except (ValueError, IndexError):
+            gps["hae_m"] = None
+    elif p[0].endswith("RMC") and len(p) >= 9:
+        gps["spd_kt"] = p[7]; gps["course"] = p[8]
+        if len(p) >= 10:
+            gps["date"] = p[9]
+        if len(p) >= 12 and p[10]:
+            gps["magvar"] = p[10] + " " + p[11]
+    elif p[0].endswith("GSA") and len(p) >= 18:
+        gps["fixtype"] = {"1": "none", "2": "2D", "3": "3D"}.get(p[2], p[2])
+        gps["pdop"] = p[15]; gps["vdop"] = p[17].split('*')[0]
+
+
+# ---------------- dashboard state ----------------
+class State:
+    def __init__(self):
+        self.status = "connecting"
+        self.device = "GDL 39 3D  (%012X)" % btuuid.ADDR
+        self.stage = "connecting"
+        self.sync = self.auth = self.stream = False
+        self.fw = None; self.serial = None; self.partno = None
+        self.att = None; self.press = None
+        self.gps = {}
+        self.rx = {}                 # cxpId -> (count, last_time)
+        self.want = {t[0]: t[3] for t in TOGGLES}    # key -> desired on/off
+        self.subscribed = set()      # cxpIds currently subscribed
+        self.fisb = {n: 0.0 for n in FISB_PRODUCTS}  # name -> last rx time
+        self.fisb_any = 0.0
+        self.tisb_n = 0; self.tisb_last = 0.0
+
+    def note_rx(self, cxp):
+        c, _ = self.rx.get(cxp, (0, 0))
+        self.rx[cxp] = (c + 1, time.time())
+
+
+def dec_product(b, st):
+    """Best-effort: pull ASCII runs; guess firmware (d+.d+), serial (longest digit run), part no (###-#####-##)."""
+    runs, cur = [], bytearray()
+    for by in b:
+        if 32 <= by < 127:
+            cur.append(by)
+        else:
+            if len(cur) >= 3:
+                runs.append(cur.decode('ascii'))
+            cur = bytearray()
+    if len(cur) >= 3:
+        runs.append(cur.decode('ascii'))
+    import re
+    for s in runs:
+        m = re.search(r'\d{3}-\d{4,5}-\d{2}', s)
+        if m and not st.partno:
+            st.partno = m.group(0)
+        m = re.search(r'\b\d+\.\d+\b', s)
+        if m and not st.fw:
+            st.fw = m.group(0)
+    digits = sorted((re.sub(r'\D', '', s) for s in runs), key=len, reverse=True)
+    for d in digits:
+        if len(d) >= 6:
+            st.serial = d; break
+
+
+# ---------------- rendering ----------------
+def box(title, lines, w):
+    """Draw a box whose every line is exactly w+2 chars wide (incl. the +/| borders)."""
+    top = "+-[ %s ]" % title
+    out = [top + "-" * max(0, w - len(top) + 1) + "+"]
+    for ln in lines:
+        out.append("|" + (" " + ln)[:w].ljust(w) + "|")
+    out.append("+" + "-" * w + "+")
+    return out
+
+
+def fmt_age(t):
+    if not t:
+        return "--"
+    dt = time.time() - t
+    return "%4.1fs" % dt if dt < 99 else ">99s"
+
+
+def render(st):
+    W = 44
+    left = []
+    conn_lines = [
+        "Status : %s" % st.status.upper(),
+        "Device : %s" % st.device,
+        "Stage  : %s" % st.stage,
+        "  SYNC %s   AUTH %s   STREAM %s" % ("[x]" if st.sync else "[ ]",
+                                             "[x]" if st.auth else "[ ]",
+                                             "[x]" if st.stream else "[ ]"),
+        "Firmware: %-8s Serial: %s" % (st.fw or "--", st.serial or "--"),
+        "Part no : %s" % (st.partno or "--"),
+    ]
+    left += box("CONNECTION", conn_lines, W)
+    req = []
+    for key, label, cids, _ in TOGGLES:
+        on = st.want[key]
+        tot = sum(st.rx.get(c, (0, 0))[0] for c in cids)
+        last = max((st.rx.get(c, (0, 0))[1] for c in cids), default=0)
+        req.append("[%s] %s %-18s rx %-5d %s" % ("x" if on else " ", key, label, tot, fmt_age(last)))
+    req.append("")
+    req.append("toggle 1-5   view: l=log d=dash   q=quit")
+    left += box("REQUESTED STREAMS", req, W)
+
+    right = []
+    a = st.att
+    if a:
+        s = a["status"]
+        valid = "valid" if (s & 0x06) == 0x06 else "coasting"
+        href = "MAG" if s & 0x1000 else ("TRUE" if s & 0x0800 else "?")
+        warn = []
+        if s & 0x0040: warn.append("HW-FAIL")
+        if s & 0x0100: warn.append("NO-GPS")
+        if s & 0x0080: warn.append("MAG-INVALID")
+        air = [
+            "Roll    %+7.1f deg" % a["roll"],
+            "Pitch   %+7.1f deg" % a["pitch"],
+            "Yaw/Hdg %7.1f deg  (%s)" % (a["hdg"], href),
+            "Turn    %+6.2f deg/s" % a["turn"],
+            "Accel   normal %+4.2f g   lateral %+4.2f g" % (a["g"], a["latg"]),
+            "AHRS    stage %d  conv %d%%  (%s)" % (a["stage"], a["conv"], valid),
+            "Warnings: %s" % (" ".join(warn) if warn else "none"),
+            "Press Alt  %s" % ("%.0f ft" % st.press if st.press is not None else "--"),
+        ]
+    else:
+        air = ["(waiting for attitude 0x2100 ...)",
+               "Press Alt  %s" % ("%.0f ft" % st.press if st.press is not None else "--")]
+    right += box("ATTITUDE / AIR DATA", air, W)
+
+    g = st.gps
+    if g.get("lat") is not None:
+        hae = ("%.1f m" % g["hae_m"]) if g.get("hae_m") is not None else "--"
+        gl = [
+            "Fix : %-4s %-8s sats %s" % (g.get("fixtype", "?"), g.get("fixq", ""), g.get("sats", "?")),
+            "Lat : %11.6f %s" % (abs(g["lat"]), g.get("lat_h", "")),
+            "Lon : %11.6f %s" % (abs(g["lon"]), g.get("lon_h", "")),
+            "Alt : %s m MSL   geom(HAE) %s" % (g.get("alt_m", "--"), hae),
+            "Geoid sep %s m" % (g.get("geoid", "--") or "--"),
+            "Spd : %s kt   Track %s deg" % (g.get("spd_kt", "--"), g.get("course", "--")),
+            "DOP : H %s  V %s  P %s" % (g.get("hdop", "-"), g.get("vdop", "-"), g.get("pdop", "-")),
+            "MagVar %s   UTC %s %s" % (g.get("magvar", "--"), g.get("date", ""), g.get("utc", "--")),
+        ]
+    else:
+        gl = ["(no GPS yet - needs sky view)"]
+    right += box("GPS", gl, W)
+
+    fl = []
+    row = []
+    for n in FISB_PRODUCTS:
+        got = st.fisb.get(n, 0)
+        row.append("%-7s %s" % (n, "RX " + fmt_age(got) if got else " -- "))
+        if len(row) == 2:
+            fl.append("  ".join(row)); row = []
+    if row:
+        fl.append("  ".join(row))
+    fl.append("link: %s" % ("active " + fmt_age(st.fisb_any) if st.fisb_any else "no uplink (needs ground station)"))
+    right += box("FIS-B  (weather, best-effort)", fl, W)
+
+    tl = [
+        "Status : %s" % ("receiving" if st.tisb_n else "no messages"),
+        "Reports: %-5d   last %s" % (st.tisb_n, fmt_age(st.tisb_last)),
+    ]
+    right += box("TIS-B / TRAFFIC", tl, W)
+
+    # compose side by side
+    n = max(len(left), len(right))
+    left += [""] * (n - len(left))
+    right += [""] * (n - len(right))
+    buf = [ESC + "[H" + ESC + "[2J"]
+    buf.append("  GDL 39 Connext live dashboard".ljust(W + 4) + "   " + time.strftime("%Y-%m-%d %H:%M:%S"))
+    for lrow, rrow in zip(left, right):
+        buf.append(lrow.ljust(W + 2) + "   " + rrow)
+    sys.stdout.write("\n".join(buf) + "\n")
+    sys.stdout.flush()
+
+
+def detect_fisb(body, st):
+    st.fisb_any = time.time()
+    try:
+        txt = body.decode('latin1').upper()
+    except Exception:
+        txt = ""
+    for n in FISB_PRODUCTS:
+        if n in txt:
+            st.fisb[n] = time.time()
+
+
+# ---------------- main loop ----------------
+def connect():
+    print("[*] building Connext stack + authenticating ...")
+    st_stack = ConnextStack(DEFAULT_SO)
+    all_cids = [PRODUCT] + [c for _, _, cids, _ in TOGGLES for c in cids]
+    for c in all_cids:
+        st_stack.app_add(c, 0)
+    a = json.load(open(AUTH_JSON))
+    st_stack.auth(a["user_id"], bytes.fromhex(a["token_hex"]), bytes.fromhex(a["e_hex"]))
+    print("[*] connecting to GDL 39 (power-cycle it if this hangs; retrying) ...")
+    s = None
+    for _ in range(15):
+        try:
+            s = btuuid.connect(UUID); break
+        except Exception:
+            time.sleep(3)
+    return st_stack, s
+
+
+def run(secs, view):
+    """One acquisition loop; `view` is 'dash' or 'log' and can be switched live with the d / l keys."""
+    st = State()
+    st_stack, s = connect()
+    if s is None:
+        print("could not connect - power-cycle the GDL 39 and try again."); return
+    s.settimeout(0.2); rd = FrameReader(s)
+    st.status = "connected"; st.stage = "transport sync"; st.sync = True
+
+    def drain():
+        for p in st_stack.drain_all():
+            s.send(p)
+
+    def subscribe(cids, on):
+        # Each app_rqst_mode is a heavy emulated call (tens of millions of instructions), so only call
+        # it when something actually changes (initial request, a key toggle, or a one-time stall retry)
+        # -- NEVER on a periodic timer, or it starves the socket/frame loop and the device re-syncs.
+        for c in cids:
+            st_stack.app_rqst_mode(c, 1 if on else 0)
+            (st.subscribed.add if on else st.subscribed.discard)(c)
+        drain()
+
+    def request_all():
+        st_stack.app_rqst(PRODUCT); st.subscribed.add(PRODUCT)
+        for key, _, cids, _ in TOGGLES:
+            if st.want[key]:
+                subscribe(cids, True)
+
+    log_last = {}
+    def log_emit(cxp, body):
+        now = time.time()
+        if cxp in (0x2100, 0x2101) and (a := dec_attitude(body)):
+            if now - log_last.get(cxp, 0) >= 0.5:
+                log_last[cxp] = now
+                print("%s  ATT  roll=%+6.1f pitch=%+6.1f hdg=%5.1f turn=%+5.2f g=%4.2f conv=%d%%"
+                      % (time.strftime("%H:%M:%S"), a["roll"], a["pitch"], a["hdg"], a["turn"], a["g"], a["conv"]), flush=True)
+        elif cxp == 0x2200 and (p := dec_pressure(body)) is not None:
+            if now - log_last.get(cxp, 0) >= 0.5:
+                log_last[cxp] = now
+                print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), p), flush=True)
+        elif cxp in (0x2000, 0x2002, 0x2004):
+            txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
+            if txt:
+                print("%s  GPS  %s" % (time.strftime("%H:%M:%S"), txt), flush=True)
+        elif cxp == 0x1000 and (st.fw or st.serial):
+            if now - log_last.get(cxp, 0) >= 5:
+                log_last[cxp] = now
+                print("%s  PROD fw %s  serial %s" % (time.strftime("%H:%M:%S"), st.fw or "--", st.serial or "--"), flush=True)
+
+    def switch(new):
+        nonlocal view
+        if new != view:
+            view = new
+            sys.stdout.write(ESC + "[2J" + ESC + "[H")
+            if view == "log":
+                print("[*] LOG view  (d = dashboard, 1-5 toggle streams, q quit)\n", flush=True)
+
+    drain(); t0 = time.time(); last_draw = 0
+    requested = False; retried = False
+    if view == "log":
+        print("[*] CONNECTED - LOG view  (d = dashboard, q quit)\n", flush=True)
+    try:
+        while time.time() - t0 < secs:
+            if msvcrt:
+                while msvcrt.kbhit():
+                    ch = msvcrt.getch().decode('latin1', 'ignore').lower()
+                    if ch == 'q':
+                        raise KeyboardInterrupt
+                    elif ch == 'l':
+                        switch("log")
+                    elif ch == 'd':
+                        switch("dash")
+                    else:
+                        for key, _, cids, _ in TOGGLES:
+                            if ch == key:
+                                st.want[key] = not st.want[key]
+                                subscribe(cids, st.want[key])
+            rd.pump(0.05)
+            for f in rd.frames():
+                st.stage = "streaming"; st.auth = True; st.stream = True
+                for cxp, body in split_app(bytes(f[8:-1])):
+                    st.note_rx(cxp)
+                    if cxp == PRODUCT:
+                        dec_product(body, st)
+                    elif cxp in (0x2100, 0x2101):
+                        st.att = dec_attitude(body) or st.att
+                    elif cxp == 0x2200:
+                        st.press = dec_pressure(body)
+                    elif cxp in (0x2000, 0x2002, 0x2004):
+                        txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
+                        if txt.startswith('$'):
+                            parse_nmea(txt, st.gps)
+                    elif cxp == 0x3000:
+                        st.tisb_n += 1; st.tisb_last = time.time()
+                    elif cxp == 0x3010:
+                        detect_fisb(body, st)
+                    if view == "log":
+                        log_emit(cxp, body)
+                st_stack.feed(f); drain()
+            # request the wanted streams ONCE, after the handshake settles; one retry if still stalled.
+            el = time.time() - t0
+            sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2200, 0x2000, 0x2002))
+            if not requested and el > 3.0:
+                requested = True; request_all()
+            elif requested and not retried and el > 10.0 and sensors == 0:
+                retried = True; request_all()
+            drain()
+            if view == "dash" and time.time() - last_draw > 0.25:
+                last_draw = time.time(); render(st)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        s.close()
+        sys.stdout.write(ESC + "[0m\n[*] stopped.\n")
+
+
+def main():
+    args = [x.lower() for x in sys.argv[1:]]
+    # initial view: l / log = rolling log, d / dash = dashboard (default). Switch live with d / l keys.
+    view = "log" if any(a in ("l", "log") for a in args) else "dash"
+    secs = next((float(x) for x in args if x.replace('.', '', 1).isdigit()), 1e12)
+    run(secs, view)
+
+
+if __name__ == "__main__":
+    main()
