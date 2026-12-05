@@ -384,8 +384,9 @@ def run(secs, view):
                             if ch == key:
                                 st.want[key] = not st.want[key]
                                 subscribe(cids, st.want[key])
-            rd.pump(0.05)
-            for f in rd.frames():
+            rd.pump(0.02)
+            frames = rd.frames()
+            for f in frames:
                 st.stage = "streaming"; st.auth = True; st.stream = True
                 for cxp, body in split_app(bytes(f[8:-1])):
                     st.note_rx(cxp)
@@ -405,7 +406,11 @@ def run(secs, view):
                         detect_fisb(body, st)
                     if view == "log":
                         log_emit(cxp, body)
-                st_stack.feed(f); drain()
+                st_stack.feed(f)
+            # One cumulative ACK per loop (not per frame): the device's cumulative-ack transport only
+            # needs the highest in-order seq, so this is correct and roughly halves the emulated calls.
+            if frames:
+                drain()
             # request the wanted streams ONCE, after the handshake settles; one retry if still stalled.
             el = time.time() - t0
             sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2200, 0x2000, 0x2002))
