@@ -563,6 +563,49 @@ Bonding sequence (from the Stratux #75 reverse‑engineers + the native symbol n
 Development approach: build and verify this in Python against the live RFCOMM channel (§11.4), deriving
 every sent byte from the lib's logic — not fuzzing — then port the verified client to Swift.
 
+### 10.3.1 Emulated full stack (2026‑12‑04)
+
+Driving `connext_cxp_new` under the Unicorn harness (`tools/gdl39/cxpemu.py`) now builds the **complete
+three‑layer CXP** — app + bonding + transport — provided the platform ops callbacks return the right
+values: `ops[0x2ac] → 6` and `ops[0x2e8] → a 12‑byte transport‑config struct`
+`{u8@0,u8@2,u8@4, u16@6,u16@8,u16@0xa}` = `{packets_out, retry, cumul_ack, packet_size, timeout_retry,
+timeout_cack}`. With those, `connext_cxp_new → CXP_new` builds and chains:
+
+| idx | layer | vtable |
+|----|-------|--------|
+| 0 | app | `CXP_app_layer_callbacks` (data = cxp) |
+| 1 | bonding | `CXP_bonding_layer_callbacks` (ECDH keypair generated) |
+| 2 | transport | `CXP_t_layer_callbacks` (`CXP_t_new`, physical callbacks at `phys_ops[0]` offsets 0/8/0x10) |
+
+`CXP_bonding_get_our_uuid` returns a real 16‑byte client UUID. Message I/O is a 16‑byte `CXP_msg`
+`{cur, base, end, flags}` (`CXP_msg_init`); `CXP_outgoing(cxp, msg)` drains the top layer into the buffer.
+Subscriptions go through `connext_cxp_add(cxp, _, _, _, cxpId, rate)` (6‑arg; `cxpId ≥ 0x1000`), e.g.
+`CXP_ID_ATTITUDE_OUT_10HZ = 0x2101`.
+
+### 10.3.2 Live transport handshake — **verified against the GDL 39** (2026‑12‑04)
+
+Tool: `tools/gdl39/live_handshake.py`. The device idles, broadcasting its sync (`id=0x03`) ~1 Hz. The
+handshake that advances it, sending only lib‑derived frames:
+
+1. **→ our sync** `c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff 00 00 00 00 84` — device **instantly
+   replies** transport ACK `c0 01 08 00 02 02 01 32` and **stops broadcasting the hello**.
+2. **→ our ACK** `c0 01 08 00 02 02 01 32` — device then sends a transport **data frame carrying the
+   bonding layer's first message**:
+   ```
+   c0 01 18 00 02 02 01 22 | 01 0f 00 02 00 00 00 00 00 00 00 00 00 01 14 | d9
+   └ 8-byte data header ───┘ └──── 15-byte bonding payload ────────────┘ └ck┘
+   ```
+   Header: `[C0 01 | len=0x18 | type=0x02 | flags=0x02 | seq=0x01 | hdrck=0x22]` where
+   `0x22 = cxp_t_checksum(first 7 bytes)` ✓. The device **retransmits this every ~10 s**
+   (= `timeout_retry` 0x2710 ms) until we ACK its sequence and respond — i.e. the device is now driving
+   the **bonding** exchange. (The 15‑byte payload is an early bonding stage — too short for a P‑256
+   pubkey.)
+
+**Endgame:** bridge the emulated full stack's `CXP_incoming` (feed received frames) / `CXP_outgoing`
+(drain to socket) to the live RFCOMM socket, so Garmin's own transport + bonding + ECDH + AES code drives
+the real device (handling acks/sequencing itself). That avoids hand‑rolling the fragile transport
+sequencing.
+
 ---
 
 ## 11. How each app and OS connects (IPA + APK survey)

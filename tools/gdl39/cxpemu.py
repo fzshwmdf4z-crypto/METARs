@@ -175,7 +175,15 @@ class Emu:
     def call(self, func_addr, args=(), timeout=5_000_000):
         regs=[UC_ARM_REG_R0,UC_ARM_REG_R1,UC_ARM_REG_R2,UC_ARM_REG_R3]
         for i,v in enumerate(args[:4]): self.mu.reg_write(regs[i], v&0xffffffff)
-        self.mu.reg_write(UC_ARM_REG_SP, self.STACK+self.STACK_SZ-0x1000)
+        sp=self.STACK+self.STACK_SZ-0x1000
+        extra=args[4:]
+        if extra:
+            import struct as _st
+            # AAPCS: args 5+ on stack at [sp],[sp+4],...; keep sp 8-byte aligned
+            area=(len(extra)*4 + 7)&~7
+            sp-=area
+            self.mu.mem_write(sp, b''.join(_st.pack('<I', v&0xffffffff) for v in extra))
+        self.mu.reg_write(UC_ARM_REG_SP, sp)
         self.mu.reg_write(UC_ARM_REG_LR, self.STOP|1)
         self.mu.reg_write(UC_ARM_REG_CPSR, self.mu.reg_read(UC_ARM_REG_CPSR)|(1<<5))
         pc=(func_addr&~1)|1  # thumb

@@ -754,6 +754,62 @@ GPS, traffic, weather — has an equivalent <code>ConnextMessage*</code> class r
 6. Application messages flow, AES‑encrypted and optionally zlib‑compressed.</p>
 <p>Development approach: build and verify this in Python against the live RFCOMM channel (§11.4), deriving
 every sent byte from the lib's logic — not fuzzing — then port the verified client to Swift.</p>
+<h3 id="1031-emulated-full-stack-20261204">10.3.1 Emulated full stack (2026‑12‑04)</h3>
+<p>Driving <code>connext_cxp_new</code> under the Unicorn harness (<code>tools/gdl39/cxpemu.py</code>) now builds the <strong>complete
+three‑layer CXP</strong> — app + bonding + transport — provided the platform ops callbacks return the right
+values: <code>ops[0x2ac] → 6</code> and <code>ops[0x2e8] → a 12‑byte transport‑config struct</code>
+<code>{u8@0,u8@2,u8@4, u16@6,u16@8,u16@0xa}</code> = <code>{packets_out, retry, cumul_ack, packet_size, timeout_retry,
+timeout_cack}</code>. With those, <code>connext_cxp_new → CXP_new</code> builds and chains:</p>
+<table>
+<thead>
+<tr>
+<th>idx</th>
+<th>layer</th>
+<th>vtable</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>app</td>
+<td><code>CXP_app_layer_callbacks</code> (data = cxp)</td>
+</tr>
+<tr>
+<td>1</td>
+<td>bonding</td>
+<td><code>CXP_bonding_layer_callbacks</code> (ECDH keypair generated)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>transport</td>
+<td><code>CXP_t_layer_callbacks</code> (<code>CXP_t_new</code>, physical callbacks at <code>phys_ops[0]</code> offsets 0/8/0x10)</td>
+</tr>
+</tbody>
+</table>
+<p><code>CXP_bonding_get_our_uuid</code> returns a real 16‑byte client UUID. Message I/O is a 16‑byte <code>CXP_msg</code>
+<code>{cur, base, end, flags}</code> (<code>CXP_msg_init</code>); <code>CXP_outgoing(cxp, msg)</code> drains the top layer into the buffer.
+Subscriptions go through <code>connext_cxp_add(cxp, _, _, _, cxpId, rate)</code> (6‑arg; <code>cxpId ≥ 0x1000</code>), e.g.
+<code>CXP_ID_ATTITUDE_OUT_10HZ = 0x2101</code>.</p>
+<h3 id="1032-live-transport-handshake-verified-against-the-gdl-39-20261204">10.3.2 Live transport handshake — <strong>verified against the GDL 39</strong> (2026‑12‑04)</h3>
+<p>Tool: <code>tools/gdl39/live_handshake.py</code>. The device idles, broadcasting its sync (<code>id=0x03</code>) ~1 Hz. The
+handshake that advances it, sending only lib‑derived frames:</p>
+<ol>
+<li><strong>→ our sync</strong> <code>c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff 00 00 00 00 84</code> — device <strong>instantly
+   replies</strong> transport ACK <code>c0 01 08 00 02 02 01 32</code> and <strong>stops broadcasting the hello</strong>.</li>
+<li><strong>→ our ACK</strong> <code>c0 01 08 00 02 02 01 32</code> — device then sends a transport <strong>data frame carrying the
+   bonding layer's first message</strong>:
+   <code>c0 01 18 00 02 02 01 22 | 01 0f 00 02 00 00 00 00 00 00 00 00 00 01 14 | d9
+   └ 8-byte data header ───┘ └──── 15-byte bonding payload ────────────┘ └ck┘</code>
+   Header: <code>[C0 01 | len=0x18 | type=0x02 | flags=0x02 | seq=0x01 | hdrck=0x22]</code> where
+   <code>0x22 = cxp_t_checksum(first 7 bytes)</code> ✓. The device <strong>retransmits this every ~10 s</strong>
+   (= <code>timeout_retry</code> 0x2710 ms) until we ACK its sequence and respond — i.e. the device is now driving
+   the <strong>bonding</strong> exchange. (The 15‑byte payload is an early bonding stage — too short for a P‑256
+   pubkey.)</li>
+</ol>
+<p><strong>Endgame:</strong> bridge the emulated full stack's <code>CXP_incoming</code> (feed received frames) / <code>CXP_outgoing</code>
+(drain to socket) to the live RFCOMM socket, so Garmin's own transport + bonding + ECDH + AES code drives
+the real device (handling acks/sequencing itself). That avoids hand‑rolling the fragile transport
+sequencing.</p>
 <hr />
 <h2 id="11-how-each-app-and-os-connects-ipa-apk-survey">11. How each app and OS connects (IPA + APK survey)</h2>
 <p>To settle <em>which</em> protocol other EFB apps actually use with this GDL 39 3D, the shipping apps were
