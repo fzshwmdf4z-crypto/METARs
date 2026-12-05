@@ -721,6 +721,37 @@ AeroPulse currently decodes attitude and pressure from Connext; GPS, traffic and
 existing legacy decoders once the corresponding `ConnextMessage*` bodies are mapped (the field layouts
 match the legacy binary structures).
 
+#### 10.12.1 Complete GPS catalog (live‑probed, fw 4.81)
+
+The device's capability directory advertises exactly these GPS‑range ids, and nothing else:
+
+| id | content |
+|---|---|
+| `0x2000` / `0x2001` | **GPGGA** at 1 Hz / 5 Hz (identical sentence, different rate) |
+| `0x2002` / `0x2003` | **GPRMC** at 1 Hz / 5 Hz |
+| `0x2004` / `0x2005` | **GPGSA** at 1 Hz / 5 Hz |
+| `0x2010` | binary **PVT** — returns only a 2‑byte stub (`3f 05`); not usable |
+
+The GPS messages are plain NMEA ASCII (`$GPGGA,…`, `$GPRMC,…`, `$GPGSA,…`). GPGSA gives the
+satellites‑used PRN list (up to 12) and PDOP/HDOP/VDOP; GPGGA gives fix quality, satellite count and
+HDOP; GPRMC gives UTC date/time, speed and track.
+
+> **There is no GPGSV and no satellite‑status message.** Per‑satellite **azimuth/elevation and SNR are
+> not available over Connext**, so a sky‑plot or signal‑strength bar chart (e.g. a Garmin 696 "GPS STATUS"
+> page) **cannot** be built — only a fix/DOP/satellites‑used status panel. `tools/gdl39/live_view.py` shows
+> exactly this in its GPS STATUS box.
+
+**Subscribing a stream.** The stream‑request message (app type `0x02`, cxp 0) is `01` followed by one
+entry per stream: `00 00 <id32 LE> 01` (the trailing `01` = periodic mode). The ids must also appear in
+the directory echo sent during provisioning (§10.6). Adding `0x2004` (GPGSA) to both is what makes the
+satellites‑used list available (done in `pyconnext.py`).
+
+**Device identity is NOT on Connext.** Firmware, serial and part number are *not* carried by any Connext
+message — the capability directory has no product string, `CXP_app_rqst(0x1000/0x1001/0x1003)` returns
+nothing (confirmed with Garmin's own library), and Windows exposes only the Bluetooth name + MAC. On iOS
+the app gets firmware/serial from the **iAP accessory metadata** (`EAAccessory.firmwareRevision` /
+`.serialNumber`), not from Connext. A Connext‑only client (the Python dashboard) therefore cannot show them.
+
 ### 10.13 iOS / iAP specifics
 
 Over iAP everything from §10.4 onward is identical **except** the transport wrapper is gone (§10.2) and one
