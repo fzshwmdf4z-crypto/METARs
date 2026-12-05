@@ -267,13 +267,22 @@ final class ConnextClient {
                 out.statusText = "Connext: authenticated"
             case Connext.CxpId.attitude5Hz, Connext.CxpId.attitude10Hz:
                 if let att = Connext.decodeAttitude(m.body) {
-                    out.attitude = att
+                    out.attitude = att                 // always surface the decoded value for display
                     attitudeCount += 1
-                    if stage != .streaming { stage = .streaming; out.statusText = "Connext: streaming" }
-                    out.streaming = true
+                    // Do NOT flip to .streaming on an early/stray sensor frame. Over iAP the device
+                    // emits a leftover attitude frame BEFORE the handshake; jumping to .streaming here
+                    // skips advertise/auth/provision (which gate on .helloed/.advertised/.authed), so the
+                    // device waits for auth and then drops us. Only "stream" once requests have gone out.
+                    if requestsSent {
+                        if stage != .streaming { stage = .streaming; out.statusText = "Connext: streaming" }
+                        out.streaming = true
+                    }
                 }
             case Connext.CxpId.pressureAlt:
-                if let ft = Connext.decodePressureAltFeet(m.body) { out.pressureAltFeet = ft; out.streaming = true }
+                if let ft = Connext.decodePressureAltFeet(m.body) {
+                    out.pressureAltFeet = ft
+                    if requestsSent { out.streaming = true }
+                }
             default:
                 break
             }
@@ -282,12 +291,11 @@ final class ConnextClient {
         // Drive the handshake forward off milestones in what the device sent. Keyed on CONTENT so it
         // works for either message ordering the device uses (see docs/GDL39-Protocol.md §10.4.1).
 
-        // Advertise our auth identity after the device's first data. Over RFCOMM, trigger specifically
-        // on its directory message (type 0x0c, cxpId 0) — firing on the hello echo (type 0x02) there
-        // desyncs the transport so it never issues the challenge. Over iAP there is no transport seq to
-        // desync, so any first record is a fine trigger (matches the shipped build-89 behaviour).
-        let deviceAdvertisedCaps = msgs.contains(where: { $0.type == 0x0c && $0.cxpId == 0 })
-        if stage == .helloed, deviceAdvertisedCaps || (iap && !msgs.isEmpty) {
+        // Advertise our auth identity when the device sends its directory message (type 0x0c, cxpId 0 —
+        // "I want auth user N"), NOT on the hello echo (type 0x02) or a stray sensor frame. Verified the
+        // device sends this directory over iAP too (RX 0114000c…0400000002000000), so the same trigger
+        // works on both transports.
+        if stage == .helloed, msgs.contains(where: { $0.type == 0x0c && $0.cxpId == 0 }) {
             sawDeviceData = true
             enqueueAdvertise()
         }
