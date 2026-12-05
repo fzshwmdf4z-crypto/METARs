@@ -183,7 +183,7 @@ struct GDL39View: View {
             }
 
             if !sessions.isEmpty {
-                Section("Saved captures") {
+                Section {
                     ForEach(sessions, id: \.self) { dir in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -205,6 +205,8 @@ struct GDL39View: View {
                             }
                         }
                     }
+                } header: {
+                    Text("Saved captures")
                 } footer: {
                     Text("Swipe a capture to delete. Tap the share icon to send it as a .zip.")
                 }
