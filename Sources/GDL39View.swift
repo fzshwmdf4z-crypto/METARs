@@ -77,6 +77,33 @@ struct GDL39View: View {
             }
 
             Section {
+                row("Status", gdl.connextStreaming ? "Streaming" : (gdl.connextAuthenticated ? "Authenticated" : "—"))
+                if let a = gdl.attitude {
+                    row("Roll", String(format: "%+.1f°", a.rollDeg))
+                    row("Pitch", String(format: "%+.1f°", a.pitchDeg))
+                    row("Heading", String(format: "%.1f° %@", a.headingDeg, a.magneticHeading ? "mag" : (a.trueTrack ? "true" : "")))
+                    row("Turn rate", String(format: "%+.1f°/s", a.turnRateDegPerSec))
+                    row("G (normal / lateral)", String(format: "%+.2f / %+.2f", a.normalAccel, a.lateralAccel))
+                    row("Convergence", "\(a.stagePercent)%\(a.hardwareFail ? " · HW FAIL" : "")")
+                }
+                if let p = gdl.pressureAltFeet {
+                    row("Pressure altitude", "\(Int(p)) ft")
+                    if let t = gdl.lastPressure { row("Updated", t.formatted(date: .omitted, time: .standard)) }
+                }
+                if !gdl.connextMessageCounts.isEmpty {
+                    row("Messages", gdl.connextMessageCounts.sorted { $0.key < $1.key }
+                        .map { "\($0.key.lowercased()) \($0.value)" }.joined(separator: " · "))
+                }
+                NavigationLink {
+                    ConnextStreamView(gdl: gdl)
+                } label: { Label("Live data stream", systemImage: "waveform.path.ecg") }
+            } header: {
+                Text("Attitude & sensors (Connext)")
+            } footer: {
+                Text("Live AHRS, pressure altitude and GPS over Garmin Connext. Attitude is advisory only — not certified and not for use as a primary flight instrument.")
+            }
+
+            Section {
                 row("Targets", "\(gdl.targets.count) (\(gdl.targets.filter(\.isTISB).count) TIS-B)")
                 if let t = gdl.lastTraffic { row("Updated", t.formatted(date: .omitted, time: .standard)) }
                 if let g = gdl.groundStations { row("FIS-B ground stations", "\(g)") }
@@ -165,6 +192,42 @@ struct GDL39View: View {
 
     private func row(_ l: String, _ v: String) -> some View {
         HStack { Text(l).foregroundStyle(.secondary); Spacer(); Text(v) }.font(.subheadline)
+    }
+}
+
+/// Live, scrolling view of the decoded Connext data stream, with capture/export for later analysis.
+struct ConnextStreamView: View {
+    @ObservedObject var gdl: GDL39Manager
+    @ObservedObject private var appLog = AppLog.shared
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Capture to file", isOn: Binding(get: { appLog.capturing },
+                                                        set: { appLog.setCapturing($0) }))
+                if let url = appLog.fileURL {
+                    ShareLink(item: url) { Label("Share / email data log", systemImage: "square.and.arrow.up") }
+                        .simultaneousGesture(TapGesture().onEnded { appLog.flush() })
+                }
+                Button {
+                    UIPasteboard.general.string = gdl.dataStream.joined(separator: "\n")
+                } label: { Label("Copy stream", systemImage: "doc.on.doc") }
+                    .disabled(gdl.dataStream.isEmpty)
+            } footer: {
+                Text("Every decoded message is written to the capture file while capture is on. Share it to Mail or Files to analyze later. The on-screen stream is sampled a few times per second; the file has every frame.")
+            }
+            Section("Decoded stream (\(gdl.dataStream.count))") {
+                if gdl.dataStream.isEmpty {
+                    Text(gdl.connextStreaming ? "Waiting for data…" : "Connect over Connext to see live attitude, pressure and GPS here.")
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+                ForEach(Array(gdl.dataStream.enumerated().reversed()), id: \.offset) { _, line in
+                    Text(line).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+                }
+            }
+        }
+        .navigationTitle("Connext data")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

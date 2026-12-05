@@ -32,6 +32,19 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     @Published private(set) var groundStations: Int?
     @Published private(set) var fisbText: [String: [String]] = [:]
     @Published private(set) var fisbUpdated: [String: Date] = [:]
+    // Connext (com.garmin.connext): live attitude/AHRS, pressure altitude and a decoded message stream.
+    @Published private(set) var attitude: Connext.Attitude?
+    @Published private(set) var lastAttitude: Date?
+    @Published private(set) var pressureAltFeet: Float?
+    @Published private(set) var lastPressure: Date?
+    @Published private(set) var connextAuthenticated = false
+    @Published private(set) var connextStreaming = false
+    @Published private(set) var connextMessageCounts: [String: Int] = [:]
+    /// Rolling decoded data stream for the live view (newest last). Every line is also written to the
+    /// AppLog capture file so it can be shared/emailed for later analysis.
+    @Published private(set) var dataStream: [String] = []
+    private let connext = ConnextClient()
+    private var lastStreamUILog = Date.distantPast
     @Published private(set) var log: [String] = []
     @Published var verboseLog = false
     /// What iOS currently reports to the app: nil = no GDL 39 visible, else its name.
@@ -195,9 +208,12 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             st.schedule(in: .main, forMode: .default)
             st.open()
         }
-        status = connextMode ? .handshake("Garmin Connext: checking…") : .handshake("waiting for GDL 39")
+        status = connextMode ? .handshake("Garmin Connext: syncing…") : .handshake("waiting for GDL 39")
         if connextMode {
-            addLog("Connext session: recording the first \(Int(Self.connextWindow)) s of data for the log, then releasing the GDL 39 (Connext is encrypted and not supported yet).")
+            attitude = nil; pressureAltFeet = nil
+            connextAuthenticated = false; connextStreaming = false; connextMessageCounts = [:]
+            addLog("Connext session: native client — transport SYNC → MD5 auth → requesting attitude, GPS, pressure, traffic.")
+            sendRaw(connext.start())
         }
         loopTask = Task { [weak self] in await self?.runLoop() }
     }
@@ -292,14 +308,8 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private func ingest(_ bytes: [UInt8]) {
         if connextMode {
             connextBytes += bytes.count
-            connextChunks += 1
-            status = .handshake("Connext learning mode: \(connextChunks) messages, \(connextBytes) bytes")
-            if connextBytes <= 96_000 || AppLog.shared.capturing {
-                for i in stride(from: 0, to: bytes.count, by: 64) {
-                    addLog("cx ← [\(bytes.count)] \(hex(bytes[i..<min(i + 64, bytes.count)]))")
-                }
-            }
-            return        // not the community protocol; don't feed the old decoder
+            applyConnext(connext.receive(bytes))
+            return
         }
         if rawLogged < 1536 {
             let take = Array(bytes.prefix(1536 - rawLogged))
@@ -506,6 +516,47 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         if useGPS { LocationTracker.shared.setExternal(loc, track: fix.trackTrue) }
     }
 
+    // MARK: Connext
+
+    private func applyConnext(_ o: ConnextClient.Output) {
+        if !o.send.isEmpty { sendRaw(o.send) }
+        for line in o.log { addLog(line) }
+        if o.authenticated { connextAuthenticated = true }
+        if let a = o.attitude {
+            attitude = a; lastAttitude = Date()
+            connextMessageCounts["ATTITUDE", default: 0] += 1
+            logData(String(format: "ATT  roll %+6.1f°  pitch %+6.1f°  hdg %5.1f°  turn %+5.1f°/s  accel(n %+.2f lat %+.2f)  conv %d%%  valid[%@%@%@]",
+                           a.rollDeg, a.pitchDeg, a.headingDeg, a.turnRateDegPerSec, a.normalAccel, a.lateralAccel,
+                           Int(a.stagePercent), a.rollValid ? "R" : "-", a.pitchValid ? "P" : "-", a.trackValid ? "H" : "-"))
+        }
+        if let p = o.pressureAltFeet {
+            pressureAltFeet = p; lastPressure = Date()
+            connextMessageCounts["PRESSURE", default: 0] += 1
+            logData(String(format: "PRES alt %d ft", Int(p)))
+        }
+        if o.streaming, !connextStreaming {
+            connextStreaming = true
+            status = .connected
+            lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): Connext streaming"
+            addLog("Connext: authenticated and streaming live data")
+        } else if let s = o.statusText, !connextStreaming {
+            status = .handshake(s)
+        }
+    }
+
+    /// Append one decoded data line to the live stream and the shareable log file.
+    private func logData(_ line: String) {
+        AppLog.shared.log("CXDATA", line)          // every frame → capture file for later analysis
+        let now = Date()
+        // keep the on-screen stream readable: cap it and don't update the UI more than ~3×/s
+        if now.timeIntervalSince(lastStreamUILog) > 0.33 {
+            lastStreamUILog = now
+            let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
+            dataStream.append("\(f.string(from: now))  \(line)")
+            if dataStream.count > 600 { dataStream.removeFirst(dataStream.count - 600) }
+        }
+    }
+
     // MARK: Periodic requests
 
     private func runLoop() async {
@@ -514,11 +565,16 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         var fisbIndex = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 500_000_000)
-            if !status.isConnected {
-                if connextMode, Date().timeIntervalSince(handshakeStarted) > Self.connextWindow {
-                    endConnext()
+            if connextMode {
+                applyConnext(connext.tick())        // retransmit unacked frames / nudge the queue
+                if !connextStreaming, Date().timeIntervalSince(handshakeStarted) > 30 {
+                    disconnect(reason: "Connext handshake didn't complete (no data stream). Power-cycle the GDL 39 and tap Retry; close any other app (Garmin Pilot, FltPlan Go) that may be using it.")
+                    lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): Connext handshake timed out"
                     return
                 }
+                continue
+            }
+            if !status.isConnected {
                 // Some units — and a GDL 39 left mid-session from a prior connection — don't resend
                 // the 10/178 wake on a fresh link; they sit quiet or emit only link frames, so a
                 // purely reactive client stalls at stage 0 forever. Kick it ourselves with the same
@@ -559,17 +615,6 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     }
 
     // MARK: Log
-
-    /// Connext needs Garmin's encrypted pairing (ECDH + AES), which isn't implemented. Close the session so
-    /// other apps (FltPlan Go, Garmin Pilot) can use the GDL 39, and say so plainly. No automatic retries:
-    /// `.unsupported` isn't a state auto-connect acts on; Connect checks again.
-    private func endConnext() {
-        let bytes = connextBytes, chunks = connextChunks
-        disconnect(reason: nil)
-        addLog("Connext: received \(chunks) messages (\(bytes) bytes) in \(Int(Self.connextWindow)) s; session closed.")
-        status = .unsupported("The GDL 39 is connected through Garmin Connext, which is encrypted and not supported by this app yet. AeroPulse isn't using it; your position comes from the iPhone's GPS. Other apps such as FltPlan Go can use it.")
-        lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): Garmin Connext, not supported yet"
-    }
 
     func addLog(_ s: String) {
         AppLog.shared.log("GDL39", s)
