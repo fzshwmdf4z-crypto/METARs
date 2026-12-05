@@ -41,12 +41,22 @@ final class ConnextClient {
     private var lastSyncAt = Date.distantPast
     private var gotAnything = false
 
+    /// Over iOS iAP (External Accessory, `com.garmin.connext`) the device speaks the **app layer
+    /// directly** — there is NO `C0` transport/ARQ wrapper, no SYNC and no seq/ack. (Verified live:
+    /// the device's first reply was a bare app record `01 0f00 02 00000000 00 00 00 00 00 01 14`, its
+    /// hello, with no leading C0.) The EA session is already a reliable ordered stream, so we send and
+    /// parse plain app records. The transport path below is kept for the RFCOMM/SPP case.
+    private let iap: Bool
+    private var appBuf: [UInt8] = []        // incoming app-record bytes (iap mode), buffered across reads
+    private var helloSent = false
+
     private let token: [UInt8]
     private let eBlob: [UInt8]
 
-    init(token: [UInt8] = ConnextCredential.token, eBlob: [UInt8] = ConnextCredential.e) {
+    init(token: [UInt8] = ConnextCredential.token, eBlob: [UInt8] = ConnextCredential.e, iap: Bool = true) {
         self.token = token
         self.eBlob = eBlob
+        self.iap = iap
     }
 
     // MARK: Public driver API
@@ -56,8 +66,20 @@ final class ConnextClient {
         stage = .idle
         txSeq = 1; rxExpected = 1; outstanding = nil; queue = []
         sawDeviceData = false; requestsSent = false; attitudeCount = 0
+        gotAnything = false; appBuf = []; helloSent = false
+
+        if iap {
+            // No transport layer: open with our app-layer hello (same record the device sends us).
+            stage = .synced
+            enqueueHello()
+            helloSent = true
+            lastSyncAt = Date()
+            var out = Output()
+            pumpQueue(&out)
+            return out.send
+        }
+
         let ms = UInt16(truncatingIfNeeded: Int(Date().timeIntervalSince1970 * 1000))
-        sawDeviceData = false; gotAnything = false
         let payload: [UInt8] = [0x01, 0x03, 0x01, 0x00, 0x04, 0xDC, 0x05, 0x96, 0x00,
                                 UInt8(ms & 0xFF), UInt8(ms >> 8), 0x00, 0x00]
         syncBytes = Connext.encodeFrame(Connext.Frame(type: .sync, flags: 1, seq: 0, payload: payload))
@@ -69,6 +91,19 @@ final class ConnextClient {
     func receive(_ bytes: [UInt8]) -> Output {
         var out = Output()
         if !bytes.isEmpty { gotAnything = true }
+        if iap {
+            appBuf += bytes
+            let msgs = drainAppMessages()
+            if !msgs.isEmpty {
+                if stage != .streaming {
+                    let ids = msgs.map { String(format: "0x%04X", $0.cxpId) }.joined(separator: ",")
+                    out.log.append("Connext: device sent app msgs [\(ids)] @ stage \(stage.rawValue)")
+                }
+                process(appMessages: msgs, &out)
+            }
+            pumpQueue(&out)
+            return out
+        }
         for frame in reader.feed(bytes) {
             handle(frame, &out)
         }
@@ -76,9 +111,42 @@ final class ConnextClient {
         return out
     }
 
+    /// Extract whole app records (`01 len16 type cxpId32 body`) from `appBuf`, keeping any trailing
+    /// partial record buffered for the next read.
+    private func drainAppMessages() -> [Connext.AppMessage] {
+        var out: [Connext.AppMessage] = []
+        var i = 0
+        while i + 8 <= appBuf.count {
+            guard appBuf[i] == Connext.appMarker else { i += 1; continue }
+            let total = Int(appBuf[i + 1]) | (Int(appBuf[i + 2]) << 8)
+            if total < 8 { i += 1; continue }
+            if i + total > appBuf.count { break }   // record not fully arrived yet
+            let type = appBuf[i + 3]
+            let cxpId = UInt32(appBuf[i + 4]) | (UInt32(appBuf[i + 5]) << 8)
+                | (UInt32(appBuf[i + 6]) << 16) | (UInt32(appBuf[i + 7]) << 24)
+            let body = Array(appBuf[(i + 8)..<(i + total)])
+            out.append(Connext.AppMessage(type: type, cxpId: cxpId, body: body))
+            i += total
+        }
+        if i > 0 { appBuf.removeFirst(i) }
+        return out
+    }
+
     /// Call periodically (~0.2 s): retransmit an unacked frame, or nudge the queue.
     func tick() -> Output {
         var out = Output()
+        if iap {
+            // No transport retransmit over iAP (reliable EA stream). If the device hasn't answered our
+            // hello after a second, re-send it once in case our first write raced the session opening.
+            if !gotAnything, helloSent, stage == .helloed,
+               Date().timeIntervalSince(lastSyncAt) > 1.5 {
+                lastSyncAt = Date()
+                enqueueHello()
+                out.log.append("Connext: no reply yet — re-sending app-layer hello")
+            }
+            pumpQueue(&out)
+            return out
+        }
         // Until the device responds at all, keep re-sending our SYNC ~1 Hz. Over RFCOMM the device
         // broadcasts SYNC continuously so this is moot, but over iOS iAP a freshly-opened session may
         // wait for us, and a single lost SYNC would otherwise strand the link until the device times out.
@@ -149,6 +217,11 @@ final class ConnextClient {
 
     /// Send the next queued app-frame if the link is free (stop-and-wait).
     private func pumpQueue(_ out: inout Output) {
+        if iap {
+            // No framing, no stop-and-wait: flush every queued app record straight to the stream.
+            while !queue.isEmpty { out.send += queue.removeFirst() }
+            return
+        }
         guard outstanding == nil, !queue.isEmpty else { return }
         let payload = queue.removeFirst()
         let frame = Connext.encodeFrame(Connext.Frame(type: .data, flags: rxExpected, seq: txSeq, payload: payload))

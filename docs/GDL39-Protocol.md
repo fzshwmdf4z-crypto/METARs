@@ -5,7 +5,9 @@ reference (github.com/daedalus/gdl39), the Garmin **FltPlan Go** Android APK, an
 against a real GDL 39 3D. Not endorsed or supported by Garmin.*
 
 Last verified: 2026‑12‑05 against **GDL 39 3D**, System Software **4.81**, serial **3930203707**.
-Connext transport, MD5 auth and attitude/pressure decode verified live (§10); iOS end‑to‑end pending.
+Connext app layer, MD5 auth and attitude/pressure decode verified live (§10). **Key iOS finding
+(2026‑12‑05): iAP carries the app layer with NO transport/ARQ wrapper — the RFCOMM `C0`/SYNC layer does
+not apply over iAP** (§10.2, §11.4). iOS end‑to‑end streaming pending on‑device confirmation.
 
 ---
 
@@ -441,8 +443,13 @@ C0 | 01 | len16 LE | type | flags | seq | hdrCk | payload… | ck
                                         header checksum (over the 7 header bytes)
 ```
 
-- `C0 01` — constant start marker. On **iOS iAP** the bare frame begins at `01` (iAP supplies the outer
-  framing); on **RFCOMM** the `C0` lead byte is present. The inner frame is otherwise identical (§11.4).
+- `C0 01` — constant start marker. This whole transport/ARQ layer applies to **RFCOMM/SPP only**.
+  **On iOS iAP (`com.garmin.connext`) there is NO transport layer at all** — no `C0`, no SYNC, no
+  seq/ack. The device speaks the **application layer (§10.3) directly** over the External Accessory
+  stream, which is already reliable and ordered. Verified live: the GDL 39 3D's first reply to a freshly
+  opened iAP session was a bare app record `01 0f00 02 00000000 00 00 00 00 00 01 14` (its hello) with
+  **no leading `C0`** — a transport frame's `hdrCk` over those header bytes would not be `0x00`, so it is
+  not transport‑framed. See §11.4. The rest of §10.2 describes the RFCOMM transport only.
 - `len16` — total frame length (LE), **including** `C0` and the trailing `ck`.
 - `type` — **0x03 = SYNC**, **0x02 = DATA/ACK**.
 - `flags` — **cumulative ACK**: the next `seq` the sender expects from the peer. (Everything below it is
@@ -485,7 +492,11 @@ Multiple app messages pack into one transport DATA payload; split by walking `le
 
 ### 10.4 The connection sequence (verified; full capture in the exchange log)
 
-Driven reactively off what the device sends. Seq/flags shown are from the live capture:
+Driven reactively off what the device sends. Seq/flags shown are from the **RFCOMM** live capture. **On
+iOS iAP the transport rows (SYNC/ACK/seq) do not exist** — strip them and exchange the app records bare:
+the session opens with the host's `hello` app record, and the same `hello → advertise → challenge/auth →
+directory → provision → requests → stream` app‑layer dialogue follows (the Swift client's `iap` mode,
+default on, does exactly this).
 
 ```
 TX  SYNC            seq0 flags1   01 03 01 00 04 dc 05 96 00 <ts>            (open transport)
@@ -629,9 +640,11 @@ data — the Swift client reimplements only transport + MD5 + message framing. T
 | Selftest vectors (CI) | `tools/selftest/main.swift` |
 
 **Verification status:** transport framing + checksums, MD5 auth (on‑wire match), and attitude/pressure
-decode are all verified live over **RFCOMM** (WSL) and covered by CI selftests. The same inner frames are
-expected over **iOS iAP** (§11.4); end‑to‑end iOS streaming is pending on‑device confirmation of the Swift
-client (the device sleeps between sessions, so it needs a power‑cycle per test).
+decode are all verified live over **RFCOMM** (WSL) and covered by CI selftests. On **iOS iAP** the first
+on‑device capture (2026‑12‑05) confirmed the device replies with **bare app records and no transport
+layer** — the Swift client's `iap` mode now exchanges app records directly (§10.2, §11.4). End‑to‑end iOS
+streaming is pending confirmation of the full handshake on‑device (the device sleeps between sessions, so
+it needs a power‑cycle per test).
 
 ---
 
@@ -686,14 +699,18 @@ every ~1 s:
 ```
 c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff <counter32> <checksum>
 ```
-The framing relationship to iOS:
-- **RFCOMM (PC/WSL):** `c0` start flag + `01 <len16 LE> <payload>` + trailing checksum.
-- **iOS iAP:** the bare `01 <len16 LE> <payload>` (iAP supplies the outer framing).
+The transport relationship to iOS (**corrected from live on‑device capture, 2026‑12‑05**):
+- **RFCOMM (PC/WSL):** full transport/ARQ layer — `c0 01 <len16 LE> <type flags seq hdrCk> <payload> ck`,
+  with SYNC broadcast ~1 Hz and seq/ack reliability (§10.2).
+- **iOS iAP:** **no transport layer.** The device delivers **app records (§10.3) directly** on the
+  External Accessory stream — no `C0`, no SYNC, no seq/ack. The EA stream is already reliable/ordered,
+  so Garmin drops the ARQ layer there. The GDL 39 3D's first iAP reply was the bare app record
+  `01 0f00 02 00000000 00 00 00 00 00 01 14` (hello), confirming this.
 
-The **inner Connext frame is identical on both transports**, so the entire Connext stack (transport,
-ECDH bonding, passkey, AES/HKDF, message decode including attitude) can be developed and verified in
-Python against the real device from WSL, then ported to Swift — leaving only the iOS `EASession`
-shim, on‑device bonding/passkey, and app integration to do on the iPhone.
+So the **application layer and message decode are identical** on both transports (same app records, same
+MD5 auth, same attitude/pressure/GPS payloads); only the outer transport differs — present on RFCOMM,
+absent on iAP. The Python/WSL work validated the app layer and MD5 auth; the Swift client carries both
+paths (`ConnextClient(iap:)`, default `true` for iOS).
 
 ---
 
