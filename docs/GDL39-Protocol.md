@@ -5,9 +5,13 @@ reference (github.com/daedalus/gdl39), the Garmin **FltPlan Go** Android APK, an
 against a real GDL 39 3D. Not endorsed or supported by Garmin.*
 
 Last verified: 2026‑12‑05 against **GDL 39 3D**, System Software **4.81**, serial **3930203707**.
-Connext app layer, MD5 auth and attitude/pressure decode verified live (§10). **Key iOS finding
-(2026‑12‑05): iAP carries the app layer with NO transport/ARQ wrapper — the RFCOMM `C0`/SYNC layer does
-not apply over iAP** (§10.2, §11.4). iOS end‑to‑end streaming pending on‑device confirmation.
+**The full Connext chain is reverse‑engineered and working with no Garmin library and no CPU emulation:**
+a pure‑Python client (`tools/gdl39/pyconnext.py`) authenticates with MD5 and streams 5 Hz attitude,
+pressure and GPS indefinitely over RFCOMM (§10). **Key iOS finding: iAP carries the app layer with NO
+transport/ARQ wrapper** — the RFCOMM `C0`/SYNC layer does not apply over iAP (§10.2, §10.13, §11.4); the
+Swift client reproduces the same app‑layer dialogue, with iOS end‑to‑end streaming in on‑device test.
+§10 is written as a standalone spec — with the secrets in §10.1 and the byte templates in §10.6 you can
+reimplement a working client without repeating the reverse‑engineering.
 
 ---
 
@@ -19,7 +23,7 @@ The GDL 39 3D speaks **two completely different protocols** depending on how you
 |---|---|---|
 | Transport | Classic Bluetooth **SPP / RFCOMM** (a serial COM port) | Garmin **iAP / External Accessory** protocol `com.garmin.connext`, or a BLE/Wi‑Fi service |
 | Framing | DLE/ETX stuffed frames (this document) | Framed transport (`cxp_t_*`) with its own packet layer |
-| Security | Reduced‑round **Blowfish** challenge/response | **Third‑party apps: app‑layer MD5** challenge/response + embedded license blob, data **in clear** (§10). First‑party pairing path also has ECDH P‑256 + passkey + AES, but it is **not required** to read data (§10.10). |
+| Security | Reduced‑round **Blowfish** challenge/response | **Third‑party apps: app‑layer MD5** challenge/response + embedded license blob, data **in clear** (§10). First‑party pairing path also has ECDH P‑256 + passkey + AES, but it is **not required** to read data (§10.14). |
 | Data | GPS, traffic, FIS‑B weather, device identity | Everything above **plus attitude/AHRS** (pitch/roll/heading/turn/accel), 185+ message types |
 | Who can use it | Anything that can open the SPP serial port (Windows, Linux, ESP32) | iPhone/iPad apps (Garmin Pilot, FltPlan Go) via MFi; also any RFCOMM client (dev) |
 
@@ -397,25 +401,26 @@ work.
 
 ---
 
+
 ## 10. The Connext channel
 
 Connext is Garmin's modern protocol and the **only** channel iOS exposes for this unit (§11). It is the
 path required to get **attitude / AHRS (pitch, roll, heading, turn rate, body accelerations)**, which the
 legacy channel does not carry, **plus** GPS, pressure altitude, ADS‑B traffic and FIS‑B weather.
 
-> **Headline result (verified live, 2026‑12‑05).** Third‑party apps do **not** need Garmin's ECDH
-> bonding, the 6‑digit passkey, or an AES session to read this GDL 39 3D over Connext. The device
+> **Headline result — verified live, fully reproducible.** A third‑party app does **not** need Garmin's
+> ECDH bonding, the 6‑digit passkey, or an AES session to read this GDL 39 3D over Connext. The device
 > authenticates a *licensed host app* with a simple **app‑layer MD5 challenge/response** keyed by a
-> credential embedded in FltPlan Go, and then streams **sensor data in clear text** (plain little‑endian
-> structures — no encryption, no compression on the attitude/pressure/GPS messages). We drove the full
-> chain against the real unit and decoded live 5 Hz attitude and pressure. The heavy ECDH/AES/passkey
-> machinery in `libDCI_CONNEXT.so` is the **first‑party Garmin‑Pilot pairing path** and is **not on the
-> path used here** (§10.10).
+> credential embedded in Garmin's FltPlan Go, then streams **sensor data in clear text** (plain
+> little‑endian structures — no encryption, no compression). We drove the full chain against the real unit
+> with **no native Garmin library and no CPU emulation** — a ~350‑line pure‑Python client
+> (`tools/gdl39/pyconnext.py`) authenticates and streams 5 Hz attitude, pressure and GPS indefinitely over
+> Bluetooth RFCOMM. The same app‑layer dialogue is reimplemented in Swift for iOS (`ConnextClient.swift`).
 
-AeroPulse implements this directly in Swift (no native lib, no emulation): `Sources/ConnextProtocol.swift`
-(framing + decode), `Sources/ConnextClient.swift` (the session state machine), `Sources/ConnextCredential.swift`
-(the embedded secret). The Python reference that proved it live is `tools/gdl39/live_data.py` /
-`capture_exchange.py`; a full annotated capture is in `docs/GDL39-Connext-exchange.log`.
+This section is written to be **self‑contained**: with the three secrets in §10.1 and the byte templates in
+§10.6, you can reimplement a working client from scratch without repeating any reverse‑engineering. The
+heavy ECDH/AES/passkey machinery in `libDCI_CONNEXT.so` is Garmin's *first‑party* Garmin‑Pilot pairing path
+and is **not** on the path used here (§10.14).
 
 ### 10.1 What you need — crypto & secrets
 
@@ -429,132 +434,223 @@ AeroPulse implements this directly in Swift (no native lib, no emulation): `Sour
 Both binary secrets were recovered offline from the **public FltPlan Go APK** (`libDCI_CONNEXT.so` is
 unencrypted and still carries ~1200 symbols; the blobs are Google‑LVL‑obfuscated `ConnextA` resources,
 de‑obfuscated offline — see `GDL39-Bonding-ECDH-notes.md`). They are **not personal secrets**: they
-identify "a licensed Connext host application" to the receiver, the same for every install. They live in
-`ConnextCredential.swift`, intentionally kept in‑repo so the client is reproducible. (`AUTH_RESPONSE =
-MD5(token‖challenge)` was confirmed byte‑for‑byte on the wire; selftest vector in `tools/selftest/main.swift`.)
+identify "a licensed Connext host application" to the receiver, the same for every install. In this repo
+they live in `Sources/ConnextCredential.swift` (Swift) and `tools/gdl39/auth.json` (Python), intentionally
+kept in‑repo so the client is reproducible. The MD5 relationship was confirmed byte‑for‑byte on the wire;
+the CI selftest vector is in `tools/selftest/main.swift`.
 
-### 10.2 Transport layer (`cxp_t_*`) — framing, checksums, ARQ
+### 10.2 Two layers, and which transport carries them
 
-Every Connext frame on the wire:
+Connext has **two independent layers**. Keeping them separate is the key to understanding the protocol:
+
+1. **Transport layer** (`cxp_t_*`, §10.3) — a reliable, ordered, sequence‑numbered packet layer with its
+   own framing, checksums and stop‑and‑wait ARQ. **This exists only on RFCOMM/SPP** (and BLE/Wi‑Fi).
+2. **Application layer** (§10.4) — the `hello → advertise → provision → auth → requests → stream` dialogue
+   and all sensor messages. This is **transport‑independent** and is where every interesting behaviour
+   lives (auth, provisioning, the receive‑confirm, decode).
+
+| | RFCOMM / SPP (dev: WSL, Windows, ESP32) | **iOS iAP** (`com.garmin.connext`) |
+|---|---|---|
+| Transport layer (§10.3) | **Yes** — `C0`‑framed SYNC/DATA, seq/ack, retransmit | **No** — none at all |
+| Application records (§10.4) | Yes, carried inside DATA payloads | **Yes, sent bare** on the EA stream |
+
+**On iOS the transport layer does not exist.** iAP's External Accessory stream is already reliable and
+ordered, so the device speaks the application layer *directly*: bare app records with **no `C0`, no SYNC,
+no seq/ack**. Verified live — the GDL 39 3D's first reply to a freshly opened iAP session was the bare app
+record `01 0f 00 02 00000000 00 00 00 00 00 01 14` (its hello) with no leading `C0`. So **§10.3 applies to
+RFCOMM only**; everything from §10.4 onward applies to **both** transports (iOS just drops the wrapper).
+See §10.13 for the one iAP‑specific wrinkle.
+
+### 10.3 Transport layer (RFCOMM only) — framing, checksums, stop‑and‑wait ARQ
+
+Every transport frame on the wire:
 
 ```
 C0 | 01 | len16 LE | type | flags | seq | hdrCk | payload… | ck
-└───────── 7-byte header ─────────┘        │                 └ payload checksum
-                                        header checksum (over the 7 header bytes)
+└───────── 7-byte header ─────────┘        │                 └ payload checksum (over payload only)
+                                        header checksum (over the 7 header bytes C0 01 lenLo lenHi type flags seq)
 ```
 
-- `C0 01` — constant start marker. This whole transport/ARQ layer applies to **RFCOMM/SPP only**.
-  **On iOS iAP (`com.garmin.connext`) there is NO transport layer at all** — no `C0`, no SYNC, no
-  seq/ack. The device speaks the **application layer (§10.3) directly** over the External Accessory
-  stream, which is already reliable and ordered. Verified live: the GDL 39 3D's first reply to a freshly
-  opened iAP session was a bare app record `01 0f00 02 00000000 00 00 00 00 00 01 14` (its hello) with
-  **no leading `C0`** — a transport frame's `hdrCk` over those header bytes would not be `0x00`, so it is
-  not transport‑framed. See §11.4. The rest of §10.2 describes the RFCOMM transport only.
-- `len16` — total frame length (LE), **including** `C0` and the trailing `ck`.
+- `C0 01` — constant start marker.
+- `len16` — total frame length (LE), **including** the leading `C0` and the trailing `ck`
+  (= `8 + len(payload) + 1`).
 - `type` — **0x03 = SYNC**, **0x02 = DATA/ACK**.
-- `flags` — **cumulative ACK**: the next `seq` the sender expects from the peer. (Everything below it is
-  acknowledged.)
-- `seq` — this frame's sequence number. SYNC is `seq = 0`; DATA frames start at `seq = 1` and increment
-  per payload‑bearing frame on each side independently.
-- `hdrCk = (256 − Σ header[0..6]) & 0xFF` — two's‑complement checksum of the 7 header bytes
-  (`C0 01 lenLo lenHi type flags seq`).
+- `flags` — **cumulative ACK**: the next `seq` the sender expects *from the peer*. Everything below it is
+  acknowledged.
+- `seq` — this frame's sequence number. SYNC is `seq = 0`; DATA frames start at `seq = 1` and increment per
+  **payload‑bearing** frame, independently on each side.
+- `hdrCk = (256 − Σ header[0..6]) & 0xFF` — two's‑complement checksum of the 7 header bytes.
 - `ck = (256 − Σ payload) & 0xFF` — two's‑complement checksum of the payload.
 
-**ARQ / reliability.** The transport is stop‑and‑wait in practice (lockstep request/response during the
-handshake):
-- Each side increments its own `seq` for each new payload frame; empty DATA frames (`payload len 0`) are
-  **pure ACKs** that carry only an updated `flags`.
-- A sender retransmits an unacked frame until the peer's `flags` advances past its `seq`
-  (`timeout_retry ≈ 0x2710 ms = 10 s` in the device's advertised config).
-- **SYNC** resets the sequence state. The device broadcasts SYNC ~1 Hz while idle (the transport
-  equivalent of the legacy `10/178` wake) and **stops** once the client answers.
-- The SYNC payload carries session params; ours = `01 03 01 00 04 | dc 05 (MTU 1500) | 96 00 (window
-  150) | 00 | <ms timestamp> | 00 00`; the device offers `… 10 27 (10000) ff ff …`.
+Reference encoder (identical in Python and Swift):
 
-> **Timing lesson (why it originally failed):** the outgoing scheduler gates the armed auth response on a
-> real millisecond clock, and the ARQ needs prompt ACKs. Under emulation a constant‑zero `cxp_ms_timer`
-> stalled it, and a 1 s read loop made ACKs late enough to trigger a re‑SYNC. The fix — a real monotonic
-> ms clock and a tight ~50 ms pump/ACK loop — is baked into the Swift client's `tick()` cadence.
+```python
+def cksum(bs):          return (256 - (sum(bs) & 0xFF)) & 0xFF
+def enc_frame(ftype, flags, seq, payload):
+    total = 8 + len(payload) + 1
+    hdr   = [0xC0, 0x01, total & 0xFF, (total >> 8) & 0xFF, ftype, flags, seq]
+    hdr.append(cksum(hdr))
+    return bytes(hdr) + bytes(payload) + bytes([cksum(payload)])
+```
 
-### 10.3 Application layer — message framing
+**SYNC.** Resets sequence state and negotiates session params. The device broadcasts SYNC ~1 Hz while idle
+(the transport analogue of the legacy `10/178` wake) and stops once the client answers.
+- Host SYNC payload: `01 03 01 00 04 | DC 05 (MTU 1500) | 96 00 (window 150) | 00 | <ms16 LE> | 00 00`,
+  sent as `enc_frame(type=0x03, flags=1, seq=0, …)`.
+- Device SYNC payload begins `40 02 01 00 04 10 27 FF FF …` (`10 27` = `timeout_retry` 10000 ms).
 
-Inside a DATA frame's payload, one or more **app messages** are concatenated:
+> **Two SYNC behaviours — both want the first hello at `flags = 2`.** The device either (a) sends SYNC
+> `seq = 1` directly, or (b) sends SYNC `seq = 0` **then an empty DATA `seq = 1`**. Track
+> `rxExpected = deviceSeq + 1` and **only send the hello once `rxExpected ≥ 2`**. Hard‑coding
+> `rxExpected = 1` sends the hello with `flags = 1`, and on path (b) the device loops on SYNC forever.
+> (This was a real bug; see `pyconnext.py` `_handle`.)
+
+**ARQ is stop‑and‑wait (one outstanding frame).** Each side increments its own `seq` per payload frame;
+empty DATA frames (payload len 0) are pure ACKs carrying only an updated `flags`. A sender retransmits an
+unacked frame (~10 s) until the peer's `flags` moves past its `seq`. **Re‑ACK duplicates:** if the device
+retransmits its last frame (`seq < rxExpected`), send an empty ACK so its cumulative ack advances —
+otherwise it can stall or re‑SYNC (e.g. it retransmits `seq = 2` a few times before releasing the auth
+challenge).
+
+> ⚠️ **The transport ACK is not the whole story.** During *streaming* the device also waits for an
+> **application‑layer** receive‑confirm (§10.7) before sending the next sensor frame. An empty transport
+> ACK alone makes the stream stall after exactly one frame. This is the single most important streaming
+> detail and applies to **both** transports.
+
+### 10.4 Application layer — record framing
+
+Inside a DATA payload (RFCOMM) or directly on the EA stream (iAP), one or more **app records** are
+concatenated:
 
 ```
 01 | len16 LE | type | cxpId32 LE | body…
-│    │          │      └ message id (CxpId, §10.6)
+│    │          │      └ message id (CxpId, §10.9)
 │    │          └ 0x0c = data message, 0x02 = control/request message
-│    └ total record length (incl. this 8-byte header)
+│    └ total record length (incl. this 8-byte header) = 8 + len(body)
 └ record start marker
 ```
 
-Multiple app messages pack into one transport DATA payload; split by walking `len16`.
-
-### 10.4 The connection sequence (verified; full capture in the exchange log)
-
-Driven reactively off what the device sends. Seq/flags shown are from the **RFCOMM** live capture. **On
-iOS iAP the transport rows (SYNC/ACK/seq) do not exist** — strip them and exchange the app records bare:
-the session opens with the host's `hello` app record, and the same `hello → advertise → challenge/auth →
-directory → provision → requests → stream` app‑layer dialogue follows (the Swift client's `iap` mode,
-default on, does exactly this).
-
-```
-TX  SYNC            seq0 flags1   01 03 01 00 04 dc 05 96 00 <ts>            (open transport)
-RX  SYNC            seq0 flags1   40 02 01 00 04 10 27 ff ff <ts>            (device params; hello stops)
-TX  DATA hello      seq1 flags…   app 02/cxp0  00 00 00 00 00 01 14
-RX  DATA            seq2          app 02/cxp0 + 0c/cxp0  (device asks for auth user 2)
-TX  DATA advertise  seq2          app 02/cxp0 …01 13… + 0c/cxp0  02 01 00 00 03 00 00 00 01 00 00 00
-                                                  (advertise: auth user 1, response id 3)
-RX  DATA challenge  seq3          app 0c/cxpId 0x0002  <16-byte nonce>
-TX  DATA auth-resp  seq3          app 0c/cxpId 0x0003  01 00 00 00 | MD5(token‖nonce)[16] | 78×16
-RX  DATA directory  seq4          app 0c/cxpId 0x0004 + big 0c/cxp0 capability list
-TX  DATA provision  seq4          app 02/cxp0  04 00 00 00 00
-                                + app 0c/cxp0  <directory echo>
-                                + app 0c/cxpId 0x0001  <694-byte GRM_SALT E blob>
-TX  DATA requests   seq5          app 02/cxp0  01 | <cxpId32, mode> pairs…   (request streams)
-RX  DATA stream      …            app 0c/cxpId 0x2100 attitude, 0x2200 pressure, … (5 Hz)
+```python
+def enc_app(mtype, cxp, body):
+    total = 8 + len(body)
+    return bytes([0x01, total & 0xFF, (total >> 8) & 0xFF, mtype,
+                  cxp & 0xFF, (cxp >> 8) & 0xFF, (cxp >> 16) & 0xFF, (cxp >> 24) & 0xFF]) + bytes(body)
 ```
 
-Every payload‑bearing device frame is answered with an ACK (`flags = next expected seq`); the device
-retransmits each step (~10 s) until acknowledged. The Swift client (`ConnextClient.swift`) keys the
-handshake off **content** (sees the challenge → sends MD5; sees the directory → sends E‑blob + requests),
-so it is tolerant of the device's retransmits and ordering.
+Split an incoming payload by walking `len16`. On RFCOMM several records often pack into one DATA frame
+(e.g. the device's hello echo + directory arrive together). On iAP they arrive as a byte stream — buffer
+and split on `len16` exactly the same way.
 
-#### 10.4.1 Two firmware behaviours — provision can come **before** the challenge
+### 10.5 The connection sequence (verified live, end‑to‑end)
 
-The sequence above (challenge at `seq3`, *then* provision) is what the emulator capture shows. On the
-live GDL 39 3D (fw 4.81) a second, reproducible behaviour appears: after the host's advertise the device
-sends its auth advertisement (`app 02/cxp0` body starting `00 03 … 00 01 …`) **without** the `cxp0002`
-challenge and loops, never issuing one. The fix, **verified live and now the basis of the fully
-emulator‑free client** (`tools/gdl39/pyconnext.py`, and `live_view.py -noemu`):
-
-> When the device advertises auth at `seq3` but omits the `cxp0002` challenge, the host sends its
-> **provisioning up front** — the directory echo + the `cxp0001` `GRM_SALT` E‑blob — *before* auth. The
-> device then immediately issues the `cxp0002` challenge; the host answers with the MD5 response and the
-> device returns `cxp0004` (auth OK) + directory. Do **not** re‑send the provision afterwards: a duplicate
-> desyncs the device and it stops acking, so the stream request never goes out.
-
-A content‑keyed client handles both orderings: send MD5 whenever a `cxp0002` challenge is seen; if auth is
-advertised without one, provision first to unlock it. This is the exact app‑layer dialogue the iOS client
-must perform (iOS/iAP just omits the `C0`/ARQ transport wrapper around these same app records).
-
-### 10.5 Authentication (`CXP_ID_AUTH_*`)
+The whole handshake is **driven reactively off received content**, not off a fixed script — that is what
+makes one client tolerant of both the device's retransmits and its two auth orderings (§10.5.1). Below is
+the live flow on fw 4.81 (the `seq` column is RFCOMM; **on iAP delete the SYNC/seq/ack rows** and exchange
+the app records bare):
 
 ```
-authUser      cxpId 0x0001   host advertises the licensed user id (1) and presents the E/GRM_SALT blob
+TX  SYNC             seq0 flags1   01 03 01 00 04 dc 05 96 00 <ms> 00 00         open transport
+RX  SYNC (+empty)    seq0/seq1     40 02 01 00 04 10 27 ff ff …                  device params; SYNC stops
+TX  DATA hello       seq1          app 02/cxp0   00 00 00 00 00 01 14
+RX  DATA             seq2          app 02/cxp0 (hello echo) + app 0c/cxp0  …04 00 00 00 02 00 00 00
+                                                    └ directory: "I want auth user 2"
+TX  DATA advertise   seq2          app 02/cxp0 (…01 13…) + app 0c/cxp0  02 01 00 00 03 00 00 00 01 00 00 00
+                                                    └ advertise: auth user 1, response id 3
+RX  DATA auth-adv    seq3          app 02/cxp0   00 03 … 00 01 …     ← this fw advertises auth but withholds
+                                                                      the challenge and loops (§10.5.1)
+TX  DATA provision   seq3          app 02/cxp0  04 00 00 00 00
+                                 + app 0c/cxp0  <directory echo, §10.6>
+                                 + app 0c/cxp0001  <694-byte GRM_SALT E blob>     ← provision FIRST to unlock
+RX  DATA challenge    seq4          app 0c/cxp0002  <16-byte nonce>
+TX  DATA auth-resp    seq4          app 0c/cxp0003  01 00 00 00 | MD5(token‖nonce)[16] | 78×16
+RX  DATA directory    seq5          app 0c/cxp0004 (auth OK) + big app 0c/cxp0 capability list
+TX  DATA requests     seq5          app 02/cxp0  01 | <subscription blob, §10.6>
+RX  DATA stream       …            app 0c/cxp2100 attitude, 0c/cxp2200 pressure, 0c/cxp200x GPS … (5 Hz)
+TX  DATA confirm      (per frame)   app 02/cxp0  04 <cxpId32 LE> per id received   ← REQUIRED (§10.7)
+```
+
+#### 10.5.1 Two firmware orderings — provision can come **before** the challenge
+
+There are two orderings in the wild, and a content‑keyed client handles both:
+
+- **Challenge‑first** (older capture / emulator): after the host's advertise, the device immediately sends
+  the `cxp0002` challenge; the host answers MD5, the device returns `cxp0004` + directory, *then* the host
+  provisions and requests.
+- **Provision‑first** (live GDL 39 3D, fw 4.81): after the advertise the device sends its auth
+  advertisement (`app 02/cxp0`, body starting `00 03`) **without** a `cxp0002` challenge and loops forever.
+  The unlock is to send the host's **provisioning up front** — the directory echo + the `cxp0001`
+  `GRM_SALT` E‑blob — *before* auth. The device then issues the `cxp0002` challenge; the host answers MD5;
+  the device returns `cxp0004` + directory.
+
+**Rule that covers both:** send the MD5 response whenever a `cxp0002` challenge is seen; **if** auth is
+advertised (`type 0x02`, `cxp0`, body starts `00 03`) *without* a challenge in the same batch, provision
+first to unlock it. **Do not provision twice** — after `cxp0004`, if you already provisioned early, go
+straight to requests. A duplicate provision desyncs the device: it stops acking and the requests frame
+never goes out (the stream never starts). This is exactly the logic in `pyconnext.py._process` and
+`ConnextClient.process`.
+
+### 10.6 Host → device byte templates (copy‑paste reference)
+
+Everything the host ever sends. Each is one app record `enc_app(type, cxpId, body)` (§10.4); several may be
+concatenated into one transport DATA frame on RFCOMM. Bytes are verified on the wire.
+
+| Step | `type` | `cxpId` | `body` (hex) |
+|---|---|---|---|
+| **hello** | `0x02` | `0` | `00 00 00 00 00 01 14` |
+| **advertise** (record 1) | `0x02` | `0` | `04 00 00 00 00 00 04 00 00 00 01 13 00 02 00 00 00 01 13` |
+| **advertise** (record 2) | `0x0c` | `0` | `00 00 00 00 02 01 00 00 03 00 00 00 01 00 00 00` |
+| **provision** (marker) | `0x02` | `0` | `04 00 00 00 00` |
+| **provision** (directory echo) | `0x0c` | `0` | `00 00 00 00 02 01 00 00  00 10 00 00  00 20 00 00  02 20 00 00  00 21 00 00  00 22 00 00  00 30 00 00  10 30 00 00  03 00 00 00  01 00 00 00` |
+| **provision** (E‑blob) | `0x0c` | `0x0001` | the 694‑byte `GRM_SALT` blob (§10.1) |
+| **auth‑response** | `0x0c` | `0x0003` | `01 00 00 00` ‖ `MD5(token[48] ‖ challenge[16])` (16 B) ‖ `0x78 × 16` |
+| **requests** (subscribe) | `0x02` | `0` | `01 00 10 00 00 00 00 20 00 00 01 00 00 02 20 00 00 01 00 00 00 21 00 00 01 00 00 00 22 00 00 01 00 01 00 30 00 00 01 10 30 00 00` |
+| **receive‑confirm** | `0x02` | `0` | `04 <cxpId32 LE>` repeated, one per id received this frame (§10.7) |
+
+Notes:
+- **advertise** declares the host (licensed *auth user 1*, *response id 3*). Send it only in response to
+  the device's directory (`type 0x0c`, `cxp0`), never on the hello echo — firing early desyncs RFCOMM.
+- The **directory echo** lists the stream ids the host accepts (little‑endian 16‑bit ids: `0x1000` product,
+  `0x2000` GPGGA, `0x2002` GPRMC, `0x2100` attitude, `0x2200` pressure, `0x3000` traffic, `0x3010` FIS‑B)
+  followed by `03 00 00 00 01 00 00 00` (user 1, response id 3).
+- The **requests** blob subscribes product + GPS + attitude + pressure + traffic. It is an opaque TLV that
+  was not fully field‑decoded, but **this exact blob is verified to start the stream** — copy it verbatim.
+  (`mode` codes elsewhere in the protocol: `0 = off`, `1 = periodic`, `2 = on request`, `3 = continuous`.)
+- The **auth‑response** trailing sixteen `0x78` bytes are fixed padding observed on the wire.
+
+### 10.7 The receive‑confirm — the key to a flowing stream
+
+**The GDL 39 is stop‑and‑wait at the application layer during streaming.** After it sends one or more
+sensor records, it waits for an app‑layer acknowledgement that lists the ids it just sent, and will **not**
+send the next frame until it arrives. An empty transport ACK (RFCOMM) or simply reading the bytes (iAP) is
+**not** enough — without the confirm the stream stalls after exactly one frame.
+
+For every batch of data records received (any record with `cxpId ≥ 0x1000`), reply with one app record:
+
+```
+type = 0x02,  cxpId = 0,  body = for each received id:  04 <cxpId32 LE>
+```
+
+e.g. after an attitude (`0x2100`) + pressure (`0x2200`) frame the confirm body is
+`04 00 21 00 00  04 00 22 00 00`. On RFCOMM this confirm *is* the next DATA frame, so it also serves as the
+transport ACK (don't also send an empty ACK). On iAP just write the bare record. This single behaviour is
+why the earlier iOS build saw one attitude value and then nothing.
+
+### 10.8 Authentication summary (`CXP_ID_AUTH_*`)
+
+```
+authUser      cxpId 0x0001   host advertises the licensed user id (1) and presents the GRM_SALT E blob
 authChallenge cxpId 0x0002   device → host: 16-byte random nonce
 authResponse  cxpId 0x0003   host → device: 01 00 00 00 | MD5(token[48] ‖ challenge[16]) | 0x78 × 16
 ```
 
-The MD5 is over the 48‑byte token concatenated with the 16‑byte challenge. The trailing sixteen `0x78`
-bytes are fixed padding observed on the wire. Once accepted, the device sends its capability directory and
-honors stream requests.
+`AUTH_RESPONSE = MD5(token ‖ challenge)` over the 48‑byte token concatenated with the 16‑byte challenge.
+Once accepted (`cxp0004`), the device sends its capability directory and honors stream requests. There is
+no session key — subsequent traffic is plaintext.
 
-### 10.6 Stream catalog — what data is available (`CxpId` dictionary)
+### 10.9 Stream catalog — what data is available (`CxpId` dictionary)
 
-Message ids are 32‑bit. Each stream is requested with a **mode**: `0 = off`, `1 = periodic`,
-`2 = on request`, `3 = continuous`. (`libDCI_CONNEXT.so` enumerates **185+** `CXP_ID_*` ids; the ones
-relevant to a GDL 39 3D and implemented/known here:)
+Message ids are 32‑bit. (`libDCI_CONNEXT.so` enumerates **185+** `CXP_ID_*` ids; the ones relevant to a
+GDL 39 3D and implemented/known here:)
 
 | CxpId | Name | Payload | Status |
 |---|---|---|---|
@@ -566,22 +662,21 @@ relevant to a GDL 39 3D and implemented/known here:)
 | `0x2002` | GPS **GPRMC** (1 Hz) | NMEA‑derived speed/track/date | GPS |
 | `0x2004` | GPS **GPGSA** (1 Hz) | satellites / DOP | GPS |
 | `0x2010` | GPS **PVT** | binary position/velocity/time | GPS |
-| `0x2100` | **ATTITUDE_OUT_5HZ** | AHRS, 16 bytes (§10.7) | **decoded** |
-| `0x2101` | **ATTITUDE_OUT_10HZ** | AHRS, 16 bytes (§10.7) | **decoded** |
+| `0x2100` | **ATTITUDE_OUT_5HZ** | AHRS, 16 bytes (§10.10) | **decoded** |
+| `0x2101` | **ATTITUDE_OUT_10HZ** | AHRS, 16 bytes (§10.10) | **decoded** |
 | `0x2110` | ATTITUDE_SOURCE | AHRS source/health | known |
-| `0x2200` | **PRESSURE_ALT** | float32 LE, feet (§10.8) | **decoded** |
+| `0x2200` | **PRESSURE_ALT** | float32 LE, feet (§10.11) | **decoded** |
 | `0x2201` | BARO | barometric setting / pressure | known |
 | `0x3000` | **ADS‑B TRAFFIC** (filtered) | traffic targets | known |
 | `0x3001` | ADS‑B TRAFFIC (unfiltered) | all targets | known |
 | `0x3010` | **FIS‑B UPLINK** | raw FIS‑B frames → **METARs, TAFs, NOTAMs, AIRMET/SIGMET, PIREP, winds aloft, NEXRAD** | known |
 
-So the full FIS‑B weather set — **METARs**, TAFs, PIREPs, AIRMETs/SIGMETs, NOTAMs/TFRs, winds aloft and
-NEXRAD radar — arrives over Connext as **FIS‑B uplink frames (`0x3010`)**, the same products the legacy
-channel exposes as `/RAM/` files (§8–§9.4); they are reassembled/decoded by the same FIS‑B logic. Traffic
-(`0x3000`) and GPS (`0x2000`/`0x2002`) likewise mirror the legacy content. Attitude (`0x2100`/`0x2101`) is
+The full FIS‑B weather set arrives over Connext as **FIS‑B uplink frames (`0x3010`)**, the same products
+the legacy channel exposes as `/RAM/` files (§8–§9.4); reassemble/decode with the same FIS‑B logic. Traffic
+(`0x3000`) and GPS (`0x2000`/`0x2002`) mirror the legacy content. Attitude (`0x2100`/`0x2101`) is
 **Connext‑only** — the legacy channel has no AHRS.
 
-### 10.7 Attitude message — `ConnextMessageAHRS` (`0x2100` / `0x2101`), **decoded & verified**
+### 10.10 Attitude message — `ConnextMessageAHRS` (`0x2100` / `0x2101`), **decoded & verified**
 
 16‑byte body, all little‑endian. Field order and scale factors recovered from the Java
 `com.digcy.pilot.connext.messages.*` classes and verified against live frames:
@@ -609,60 +704,79 @@ Scale‑factor provenance: `RADIAN_TO_S16_SCALE_FACTOR` (radians/count), `ACCELE
 Verified decode (unit sitting flat, converged): stage 3, 100 %, pitch ≈ 0.22°, roll ≈ 0.07°, heading
 ≈ 79.53°, turn rate 0, all‑valid — matches the frame byte‑for‑byte (selftest in `main.swift`).
 
-### 10.8 Pressure altitude (`0x2200`), **decoded**
+### 10.11 Pressure altitude (`0x2200`), **decoded**
 
 Body = a single **float32 little‑endian in feet**. (Verified: `D6 9F 96 43` → 301.25 ft.) `BARO`
 (`0x2201`) carries the barometric setting/pressure (not yet decoded).
 
-### 10.9 GPS / traffic / weather over Connext
+### 10.12 GPS / traffic / weather over Connext
 
-- **GPS** (`0x2000`/`0x2002`/`0x2004`): the same position/velocity/track/date the legacy NMEA path
-  provides (§9.1); feed into the app's position source exactly like the legacy fix.
-- **Traffic** (`0x3000`): ADS‑B/TIS‑B targets — same semantics as the legacy `/RAM/TRAFFIC_STATE`
-  decode (§9.2).
+- **GPS** (`0x2000`/`0x2002`/`0x2004`): the same position/velocity/track/date the legacy NMEA path provides
+  (§9.1); feed into the app's position source exactly like the legacy fix.
+- **Traffic** (`0x3000`): ADS‑B/TIS‑B targets — same semantics as the legacy `/RAM/TRAFFIC_STATE` decode
+  (§9.2).
 - **Weather** (`0x3010`): FIS‑B uplink frames reassemble into the products in §9.4 (METAR/TAF/etc.).
 
 AeroPulse currently decodes attitude and pressure from Connext; GPS, traffic and FIS‑B decode reuse the
-existing legacy decoders once the corresponding `ConnextMessage*` bodies are mapped (straightforward — the
-field layouts match the legacy binary structures).
+existing legacy decoders once the corresponding `ConnextMessage*` bodies are mapped (the field layouts
+match the legacy binary structures).
 
-### 10.10 The ECDH / AES bonding path — present in the lib, **not required here**
+### 10.13 iOS / iAP specifics
+
+Over iAP everything from §10.4 onward is identical **except** the transport wrapper is gone (§10.2) and one
+device quirk observed on the first on‑device capture (2026‑12‑05):
+
+- **The device emits one leftover attitude frame *before* the handshake.** Immediately after the host's
+  hello, the GDL 39 sent a single `0x2100/0x2101` attitude record, *then* its hello echo and directory.
+  A client must **not** treat that stray frame as "we're streaming" and skip the handshake — do not advance
+  the state machine to *streaming* until requests have actually been sent. (This bit the first iOS build:
+  the stray frame flipped it to streaming, the advertise/auth never ran, and the device dropped the link
+  after ~90 s. Fixed by gating the streaming transition on `requestsSent`.) The decoded value can still be
+  shown; it just must not short‑circuit auth.
+- The directory (`type 0x0c`, `cxp0`) **is** sent over iAP, so the same strict advertise trigger as RFCOMM
+  works.
+- The receive‑confirm (§10.7) is still required — send the bare `04 <cxpId>` record for each frame.
+
+### 10.14 The ECDH / AES bonding path — present in the lib, **not required here**
 
 `libDCI_CONNEXT.so` does contain a full commitment‑based **ECDH on NIST P‑256** (`cxp_ecdh_*`,
 `mbedtls_ecp_group_load(grp, 3=secp256r1,…)`), a **6‑digit numeric passkey**
 (`cb_cxp_bonding_verification`), CRAM, and an **AES/HKDF** session (`connext_cxp_*`, mbedtls) with persisted
 bonded‑device UUIDs. That is the **device‑pairing path Garmin Pilot uses** for first‑party bonding. On this
-GDL 39 3D it is **not** what gates third‑party data: the licensed‑host **MD5** auth (§10.5) is a separate,
+GDL 39 3D it is **not** what gates third‑party data: the licensed‑host **MD5** auth (§10.8) is a separate,
 simpler app‑layer mechanism, and the sensor messages ride **unencrypted**. We confirmed this by decoding
 live plaintext attitude/pressure with no decrypt step. (A Stratux reverse‑engineer's note that the passkey
 "is only used if not already taken care of by the physical layer" fits: over an already‑paired Bluetooth
 link the heavyweight bonding is bypassed for licensed hosts.)
 
 *History:* an earlier plan emulated the native stack (Unicorn, `cxpemu.py`) to let Garmin's own ECDH/AES
-code run the handshake. That work (and the `connext_cxp_new`/`CXP_new` three‑layer analysis) confirmed the
-transport and framing, but once the MD5 licensed‑host path was found it proved unnecessary for reading
-data — the Swift client reimplements only transport + MD5 + message framing. The emulation notes remain in
+code run the handshake. That work confirmed the transport and framing, but once the MD5 licensed‑host path
+was found it proved unnecessary — the clients reimplement only transport + MD5 + message framing, and the
+fully emulator‑free `pyconnext.py` superseded it. The emulation notes remain in
 `GDL39-Bonding-ECDH-notes.md` for reference.
 
-### 10.11 Implementation & tools
+### 10.15 Implementation & tools
 
 | Piece | Where |
 |---|---|
-| Framing, checksums, MD5, auth, attitude/pressure decode | `Sources/ConnextProtocol.swift` |
-| Session state machine (ARQ + handshake + requests) | `Sources/ConnextClient.swift` |
-| Embedded credential (token, E‑blob, userId) | `Sources/ConnextCredential.swift` |
+| **Pure‑Python client — no lib, no emulation (proved everything live)** | `tools/gdl39/pyconnext.py` |
+| Live dashboard (`--noemu` default, `--hybrid`, `--help`) | `tools/gdl39/live_view.py` |
+| Framing, checksums, MD5, auth, attitude/pressure decode (Swift) | `Sources/ConnextProtocol.swift` |
+| Session state machine (ARQ + handshake + requests + confirm) | `Sources/ConnextClient.swift` |
+| Embedded credential (token, E‑blob, userId) | `Sources/ConnextCredential.swift` / `tools/gdl39/auth.json` |
 | iOS `EASession` wiring, publish/log decoded data | `Sources/GDL39Manager.swift` |
 | Live UI + exportable decoded stream | `Sources/GDL39View.swift` (`ConnextStreamView`) |
-| Python reference client (proved live) | `tools/gdl39/live_data.py`, `capture_exchange.py` |
 | Full annotated wire capture | `docs/GDL39-Connext-exchange.log` |
 | Selftest vectors (CI) | `tools/selftest/main.swift` |
 
-**Verification status:** transport framing + checksums, MD5 auth (on‑wire match), and attitude/pressure
-decode are all verified live over **RFCOMM** (WSL) and covered by CI selftests. On **iOS iAP** the first
-on‑device capture (2026‑12‑05) confirmed the device replies with **bare app records and no transport
-layer** — the Swift client's `iap` mode now exchanges app records directly (§10.2, §11.4). End‑to‑end iOS
-streaming is pending confirmation of the full handshake on‑device (the device sleeps between sessions, so
-it needs a power‑cycle per test).
+**Verification status.** Transport framing + checksums, the full `hello → advertise → provision → MD5 auth
+→ requests → stream` handshake (both orderings, §10.5.1), the receive‑confirm (§10.7), and attitude/pressure
+decode are all **verified live over RFCOMM** by the emulator‑free `pyconnext.py` (streams 5 Hz attitude,
+pressure and GPS indefinitely), and covered by CI selftests. On **iOS iAP** the device is confirmed to reply
+with bare app records and no transport layer, and the Swift client reproduces the same app‑layer dialogue
+(provision‑before‑challenge + receive‑confirm, plus the stray‑frame guard of §10.13); end‑to‑end iOS
+streaming is the current on‑device test (the device sleeps between sessions, so it needs a power‑cycle per
+attempt).
 
 ---
 
@@ -719,8 +833,8 @@ c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff <counter32> <checksum>
 ```
 The transport relationship to iOS (**corrected from live on‑device capture, 2026‑12‑05**):
 - **RFCOMM (PC/WSL):** full transport/ARQ layer — `c0 01 <len16 LE> <type flags seq hdrCk> <payload> ck`,
-  with SYNC broadcast ~1 Hz and seq/ack reliability (§10.2).
-- **iOS iAP:** **no transport layer.** The device delivers **app records (§10.3) directly** on the
+  with SYNC broadcast ~1 Hz and seq/ack reliability (§10.3).
+- **iOS iAP:** **no transport layer.** The device delivers **app records (§10.4) directly** on the
   External Accessory stream — no `C0`, no SYNC, no seq/ack. The EA stream is already reliable/ordered,
   so Garmin drops the ARQ layer there. The GDL 39 3D's first iAP reply was the bare app record
   `01 0f00 02 00000000 00 00 00 00 00 01 14` (hello), confirming this.
