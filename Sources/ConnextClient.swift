@@ -1,12 +1,17 @@
 import Foundation
 
 /// Drives a GDL 39 Connext session end-to-end: transport ARQ (SYNC + sequenced DATA with cumulative
-/// ACKs and retransmit), the app-layer handshake (hello → advertise → MD5 auth → provision/E-blob →
-/// stream requests), and decode of the streamed sensor messages.
+/// ACKs and retransmit) over RFCOMM, the app-layer handshake (hello → advertise → provision/E-blob →
+/// MD5 auth → stream requests), the stop-and-wait receive-confirm, and decode of the sensor messages.
 ///
-/// The byte sequences here were captured verbatim from Garmin's own library driving a real GDL 39 3D
-/// (see docs/GDL39-Connext-exchange.log). The client is transport-aware (seq/ack/retransmit) and
-/// drives the handshake reactively off received content, so it tolerates the device's retransmits.
+/// The handshake is driven reactively off received CONTENT, so it works for both message orderings the
+/// device uses and tolerates retransmits. Two findings proven emulator-free against a real GDL 39 3D
+/// (fw 4.81) via tools/gdl39/pyconnext.py and documented in docs/GDL39-Protocol.md §10.4.1:
+///   • PROVISION-BEFORE-CHALLENGE: when the device advertises auth without the cxp0002 challenge, send
+///     our provisioning (GRM_SALT E-blob) first to make it issue the challenge. (Don't provision twice.)
+///   • RECEIVE-CONFIRM: reply to each sensor frame with an app-layer "04 <cxpId32LE>" list of the ids
+///     received; the device waits for this (stop-and-wait) before sending the next frame.
+/// These are app-layer, so they apply to iOS/iAP too (which just omits the C0/ARQ transport wrapper).
 ///
 /// Usage (from GDL39Manager): call `start()` once to get the opening SYNC; feed every chunk from the
 /// input stream to `receive(_:)`; call `tick()` on a short timer for retransmit/keepalive. Each returns
@@ -36,6 +41,7 @@ final class ConnextClient {
     private var lastChallenge: [UInt8]?
     private var sawDeviceData = false
     private var requestsSent = false
+    private var provTried = false            // sent provisioning early to unlock the auth challenge
     private var attitudeCount = 0
     private var syncBytes: [UInt8] = []
     private var lastSyncAt = Date.distantPast
@@ -65,7 +71,7 @@ final class ConnextClient {
     func start() -> [UInt8] {
         stage = .idle
         txSeq = 1; rxExpected = 1; outstanding = nil; queue = []
-        sawDeviceData = false; requestsSent = false; attitudeCount = 0
+        sawDeviceData = false; requestsSent = false; attitudeCount = 0; provTried = false
         gotAnything = false; appBuf = []; helloSent = false
 
         if iap {
@@ -243,7 +249,9 @@ final class ConnextClient {
     }
 
     private func process(appMessages msgs: [Connext.AppMessage], _ out: inout Output) {
+        var dataIds: [UInt32] = []                 // sensor/data ids received this batch (>= 0x1000)
         for m in msgs {
+            if m.cxpId >= 0x1000 { dataIds.append(m.cxpId) }
             switch m.cxpId {
             case Connext.CxpId.authChallenge:
                 lastChallenge = m.body
@@ -271,23 +279,53 @@ final class ConnextClient {
             }
         }
 
-        // Drive the handshake forward off milestones in what the device sent.
-        if stage == .helloed, !sawDeviceData {
-            // device's first data burst → advertise our auth identity
+        // Drive the handshake forward off milestones in what the device sent. Keyed on CONTENT so it
+        // works for either message ordering the device uses (see docs/GDL39-Protocol.md §10.4.1).
+
+        // Advertise our auth identity after the device's first data. Over RFCOMM, trigger specifically
+        // on its directory message (type 0x0c, cxpId 0) — firing on the hello echo (type 0x02) there
+        // desyncs the transport so it never issues the challenge. Over iAP there is no transport seq to
+        // desync, so any first record is a fine trigger (matches the shipped build-89 behaviour).
+        let deviceAdvertisedCaps = msgs.contains(where: { $0.type == 0x0c && $0.cxpId == 0 })
+        if stage == .helloed, deviceAdvertisedCaps || (iap && !msgs.isEmpty) {
             sawDeviceData = true
             enqueueAdvertise()
         }
-        // Once authed, after the device sends its capability directory, provision (echo + E blob)
-        // then request the streams. Trigger on seeing the device's directory message (cxpId 4 / the
-        // large cxpId-0 list) which arrives right after it accepts auth.
-        if stage == .authed, msgs.contains(where: { $0.cxpId == 0x0004 || ($0.cxpId == 0 && $0.body.count > 100) }) {
+
+        // PROVISION-BEFORE-CHALLENGE (verified live on fw 4.81): the device advertises auth (type 0x02,
+        // cxpId 0, body starting 00 03 = it wants AUTH_RESPONSE/AUTH_USER) but withholds the cxp0002
+        // challenge and loops. Sending our provisioning (directory echo + GRM_SALT E-blob) up front makes
+        // it recognise the user and release the challenge. A challenge-first firmware skips this branch.
+        if stage == .advertised, !provTried,
+           msgs.contains(where: { $0.type == 0x02 && $0.cxpId == 0 && $0.body.count >= 2 && $0.body[0] == 0x00 && $0.body[1] == 0x03 }),
+           !msgs.contains(where: { $0.cxpId == Connext.CxpId.authChallenge }) {
+            provTried = true
             enqueueProvision()
+            out.log.append("Connext: auth advertised without challenge — provisioning first to unlock it")
+        }
+
+        // After auth succeeds, the device sends its capability directory (cxpId 4 / the large cxpId-0
+        // list). Provision then request streams — UNLESS we already provisioned above (a duplicate
+        // provision desyncs the device and the stream request never goes out).
+        if stage == .authed, msgs.contains(where: { $0.cxpId == 0x0004 || ($0.cxpId == 0 && $0.body.count > 100) }) {
+            if !provTried { enqueueProvision() }
             stage = .provisioned
-            out.log.append("Connext: provisioning (directory echo + license) and requesting streams")
+            out.log.append("Connext: provisioned — requesting streams")
         }
         if stage == .provisioned, !requestsSent {
             requestsSent = true
             enqueueRequests()
+        }
+
+        // Stop-and-wait receive-confirm: the device waits for an app-layer "I received these ids"
+        // acknowledgement before sending the next sensor frame. Reply with one 0x04+cxpId32LE entry per
+        // id we got (empty transport ACKs alone are NOT enough — the stream stalls after one frame).
+        if !dataIds.isEmpty {
+            var body: [UInt8] = []
+            for id in dataIds {
+                body += [0x04, UInt8(id & 0xFF), UInt8((id >> 8) & 0xFF), UInt8((id >> 16) & 0xFF), UInt8((id >> 24) & 0xFF)]
+            }
+            enqueue([Connext.AppMessage(type: 0x02, cxpId: 0, body: body)])
         }
     }
 
