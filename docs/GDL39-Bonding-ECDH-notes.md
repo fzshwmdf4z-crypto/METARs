@@ -328,6 +328,32 @@ Make the auth stream open and process the challenge. Options:
 Once the `AUTH_RESPONSE` is accepted, the device should stop re-syncing, `CXP_app_rqst[_mode]`
 should start returning nonzero, and real GPS/attitude/traffic/weather data should stream.
 
+## Option 2 investigation — the auth stream is a stateful machine (2026-12-05)
+
+Attempted to drive the auth stream directly. Findings:
+
+* `cxp_auth_open(ctx)` needs `*(ctx) == cxp` (reads `*(ctx)+0x1074` = the auth session created
+  by `CXP_auth_client_pwrp`). Fabricating `ctx` with `ctx[0]=cxp` works: it **returns a stream
+  handle** (e.g. `0x600050c8`), no faults. But opened this way it is not wired into the app's
+  dispatch, so feeding the challenge to `CXP_app_incoming` still only emits the hello.
+* `cxp_auth_write(stream, accum, src_msg)` is a **stateful accumulator**, not a one-shot:
+  `stream[4]` is the state; state 1 = allocate/append the written bytes into a growable buffer
+  `accum = {base,cur,len,end}`; `src_msg[0]=base`, `src_msg[8]=len`. State 2 = process via the
+  session (`cxp[0x1074]`). No crypto in `write` itself (just malloc/memcpy/realloc).
+* The mbedtls auth crypto (`mbedtls_ccm/gcm/cipher_auth_*`) is **not called directly** by any
+  `cxp_auth_*`/`cxp_app_fm_*` function — it's reached through another indirection (vtable), so the
+  response computation is spread across the stream state machine, not a single callable.
+* `connext_cxp_incoming`/`connext_cxp_outgoing` are **JNI wrappers** (use `env[0x18]` etc.), so
+  there is no cleaner native "full pump" — `CXP_t_incoming` remains the correct native entry.
+
+**Conclusion:** completing auth means either (a) reconstructing the stream state sequence
+(open → write challenge with the right `accum`/`src_msg` structs and state transitions →
+read/process → emit the CxpId-3 response), or (b) getting the live app lifecycle to open and
+route the auth stream itself (the app layer must reach the state where the file-manager opens the
+auth stream and routes cxpId-2 to it — likely tied to the connection/app "open" event that our
+emulation stubs via `cb_cxp_open`). Both are tractable but non-trivial; this is the single
+remaining step between the current state (auth recognized by the device) and live data.
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
