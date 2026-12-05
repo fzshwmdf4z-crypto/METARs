@@ -293,6 +293,41 @@ Expect the library to emit the `AUTH_RESPONSE` (`CxpId 0x3`) from the challenge,
 accept, `CXP_app_rqst[_mode]` to start succeeding, and real data (GPS/attitude/traffic/weather)
 to stream for decode per `GDL39-Protocol.md`. No crypto/ECDH required.
 
+## Auth takes effect live — final gap is the auth STREAM (2026-12-05)
+
+After `ConnextStack.auth()` (→ `CXP_auth_client_pwrp` → `1`, `cxp[0x1074]` = session obj),
+a live run shows the device's behavior **change**: our outgoing now advertises auth
+(`… 02 01 00 00 03 00 00 00 01 00 00 00`, i.e. CxpId 3 = `AUTH_RESPONSE`, user_id 1) and the
+device replies with a new frame explicitly requesting it:
+`01 16 00 02 … 03 00 00 00 01 14 00 01 00 00 00 01 14` followed by the challenge
+`01 18 00 0c 02 00 00 00 <16B>`. So auth setup is recognized by the device.
+
+**But we still never emit the computed 16-byte `AUTH_RESPONSE`**, so the device times out and
+re-SYNCs every ~4 rounds (`requests OK: []`, 26 data frames, all handshake).
+
+Why: the auth challenge/response is handled by a dedicated **auth stream**, not the normal
+message path. Relevant exports: `cxp_auth_open @0x42c88`, `cxp_auth_write @0x4304c`,
+`cxp_auth_read @0x42f30`, `cxp_auth_chck_data`, `cxp_auth_close/reset`, plus
+`cxp_auth_id_is_authorized`; the response is computed with **mbedtls AES-CCM/GCM**
+(`mbedtls_ccm/gcm/cipher_auth_*`). These have **no direct callers** — they're invoked through a
+callback vtable the auth client registers with the app file-manager (`cxp_app_fm_add`), and the
+stream is **opened on the connection-open event**. Our emulation stubs `cb_cxp_open` to a no-op,
+so `cxp_auth_open` never fires, the auth stream never activates, and the challenge is never
+written into it (confirmed: feeding the challenge to `CXP_app_incoming` returns `1` but
+`CXP_app_outgoing` only emits the hello — no response).
+
+### Precise next step
+Make the auth stream open and process the challenge. Options:
+1. Replace the `cb_cxp_open` stub so the lib's open path runs and calls `cxp_auth_open`, then
+   ensure the incoming cxpId-2 message is routed to `cxp_auth_write` and the response drained via
+   `cxp_auth_read`/`CXP_app_outgoing`. (Find the app-fm dispatch that routes auth cxpIds.)
+2. Or drive the auth stream directly: `cxp_auth_open(auth_obj=cxp[0x1074], …)` →
+   `cxp_auth_write(challenge 16B)` → `cxp_auth_read(response)`; then frame the response as a
+   CxpId-3 app message and send it. (Good basis for the eventual Swift port — the response is
+   just `mbedtls` AES-CCM/GCM over the challenge with the token/E as key material.)
+Once the `AUTH_RESPONSE` is accepted, the device should stop re-syncing, `CXP_app_rqst[_mode]`
+should start returning nonzero, and real GPS/attitude/traffic/weather data should stream.
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
