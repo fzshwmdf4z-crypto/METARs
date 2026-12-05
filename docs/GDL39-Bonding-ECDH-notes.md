@@ -178,6 +178,68 @@ between completing ECDH and falling through to app pass-through. Candidate cause
 protocol descriptors aren't registered the way the real init registers them, or the non-volatile
 key store (real file I/O at `nonVolStoragePath`) is needed for the parse/stage to advance.
 
+## CORRECTION — the data path is the *unencrypted app layer*, not ECDH
+
+Tracing `cxp_protocol_parse` on the device's live frames overturned the ECDH theory:
+
+* Each layer's `cxp_protocol` parser scans for a **2-byte sync** stored at `obj+0x60`
+  (set by `cxp_protocol_init(state, sync0, sync1, size)`, args passed by the caller):
+  * **bonding** sync = `c2 01`
+  * **app** sync = `00 00` (its `+0x60` is *not* a message parser — all zero)
+  * **transport** `+0x60` holds a code pointer (its wire parser is `c0 01`, elsewhere)
+* Every frame the device actually sends is `01`-framed (`01 0f 00 02 …`, `01 18 00 0c …`).
+  **Nothing the device sends starts with `c2`**, so the bonding ECDH path (`c2 01`) is never
+  exercised by this device. Bonding failing to match and setting bit17 → **app pass-through is
+  the correct, intended behavior, not a bug.** This matches the known fact that the FltPlan Go
+  Android lib is *unencrypted* (no ECDH/AES needed for the data stream).
+* So the `01 18 00 0c 02 00 00 00 <16B>` frame is **not** an ECDH commitment — it is an
+  **app-layer Connext message**. The whole ECDH investigation above is a (useful but) dead end
+  for getting data; the crypto only matters for Garmin's separate `com.garmin.connext` iOS path.
+
+### The real startup sequence (from `ConnextDevice`, classes4.dex)
+
+The app, per connected device, does:
+1. `new ConnextProtocol(...)` → `connextProtocolInit` → `newState(cfg.toArray(), nonVolPath)`
+   → `connext_cxp_new`. (done in our emulator)
+2. **`addSupportedMessages(Set<CxpIdType>)`** → for each supported type:
+   `ConnextProtocol.addType(cxp, CxpIdType, CxpRateType.CXP_RATE_NONE)` →
+   native **`connext_cxp_add`** (`@0x9d2d6`, a thin JNI forwarder) → **`CXP_app_add`** (`@0xa2590`
+   via PLT). This registers message types with the **app layer**.
+3. `registerForMessageType()` → `requestMode(cxp, CxpIdType, CxpModeType, Integer)` →
+   native `connext_cxp_rqst_mode`.
+4. `requestMessage()` → `request(cxp, CxpIdType)` → native `connext_cxp_rqst` (`@0x9d404`).
+   **This is what tells the device to start streaming a given message type.**
+5. Pump `processIncoming`/`processOutgoing` (`connext_cxp_incoming`/`outgoing`).
+
+Our emulation did steps 1 + 5 only — so no types are registered and we never *ask* the device
+for data, which is why the live device just repeats its handshake and never streams.
+
+### CxpId dictionary (`CxpIdType.getValue()`, the 16-bit message ids)
+
+Relevant to a GDL 39 3D (GPS + AHRS + ADS-B + FIS-B):
+
+| data | CxpId(s) |
+|------|----------|
+| product data        | `0x1000` |
+| battery / pressure sensor | `0x1001` / `0x1003` |
+| GPS (GGA / RMC / GSA, 1/5/10 Hz) | `0x2000-0x2008`; PVT source `0x2010` |
+| **attitude (roll/pitch/yaw) 5/10 Hz** | **`0x2100` / `0x2101`**; source `0x2110` |
+| pressure-alt / baro 5 Hz | `0x2200` / `0x2201` |
+| **ADS-B traffic** (alert 1 Hz / unfiltered) | **`0x3000` / `0x3001`** |
+| **FIS-B ground uplink** (weather) 1 Hz + priorities | **`0x3010` / `0x3011` / `0x3012` / `0x3013`** |
+
+(`CXP_ID_SXMWX_*`, value `0x10000000+`, are SiriusXM weather — irrelevant for a GDL 39.)
+
+### Next steps (redirected toward live data)
+
+1. In `connext_stack.py`, after `connext_cxp_new`: call `connext_cxp_add` **with the correct
+   convention** (it forwards to `CXP_app_add(app, cxpId, rate)`; the earlier direct call used the
+   wrong args, hence its `0` return — not a real failure) for the GDL 39 ids above.
+2. Call `connext_cxp_rqst` / `connext_cxp_rqst_mode` for the desired streams, then pump.
+3. Verify live: the device should begin streaming `01`-framed app messages for the requested
+   ids; decode them (see `GDL39-Protocol.md`) into AHRS/GPS/traffic/weather.
+4. Port the verified client to Swift for AeroPulse. No crypto required.
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
