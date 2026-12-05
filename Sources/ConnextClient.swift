@@ -25,6 +25,7 @@ final class ConnextClient {
         var nmea: [String] = []            // GPGGA/GPRMC/GPGSA sentences (cxp 0x2000/0x2002/0x2004)
         var trafficBodies: [[UInt8]] = []  // raw ADS-B/TIS-B bodies (cxp 0x3000)
         var fisbBodies: [[UInt8]] = []     // raw FIS-B uplink bodies (cxp 0x3010)
+        var allMessages: [Connext.AppMessage] = []  // EVERY app record this batch, raw, for flight capture
         var log: [String] = []
         var statusText: String?
         var authenticated = false
@@ -254,6 +255,7 @@ final class ConnextClient {
     private func process(appMessages msgs: [Connext.AppMessage], _ out: inout Output) {
         var dataIds: [UInt32] = []                 // sensor/data ids received this batch (>= 0x1000)
         for m in msgs {
+            out.allMessages.append(m)              // capture every record verbatim (flight dump)
             if m.cxpId >= 0x1000 { dataIds.append(m.cxpId) }
             switch m.cxpId {
             case Connext.CxpId.authChallenge:

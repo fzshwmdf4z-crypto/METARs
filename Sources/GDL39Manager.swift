@@ -352,6 +352,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         if connextMode {
             connextBytes += bytes.count
             logConnextRaw("RX", bytes)
+            ConnextCapture.shared.appendRaw(bytes)       // flight capture: byte-perfect inbound stream
             applyConnext(connext.receive(bytes))
             return
         }
@@ -572,6 +573,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     private func applyConnext(_ o: ConnextClient.Output) {
         if !o.send.isEmpty { sendRaw(o.send) }
+        for m in o.allMessages { ConnextCapture.shared.appendMessage(m) }   // flight capture: every record
         for line in o.log { addLog(line) }
         if o.authenticated { connextAuthenticated = true }
         if let a = o.attitude {
@@ -619,6 +621,23 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             status = .handshake(s)
         }
     }
+
+    /// Start a flight capture, tagging it with the device identity iOS exposes over iAP (firmware/serial
+    /// aren't on the Connext wire — see docs §10.12.1 — but the EAAccessory carries them).
+    func startCapture() {
+        var info: [String: String] = [:]
+        if let a = gdlAccessory {
+            info["name"] = a.name
+            info["manufacturer"] = a.manufacturer
+            info["model"] = a.modelNumber
+            info["firmware"] = a.firmwareRevision
+            info["serial"] = a.serialNumber
+            info["protocols"] = a.protocolStrings.joined(separator: ",")
+        }
+        ConnextCapture.shared.start(device: info)
+    }
+
+    func stopCapture() { ConnextCapture.shared.stop() }
 
     /// Append one decoded data line to the live stream and the shareable log file.
     private func logData(_ line: String) {

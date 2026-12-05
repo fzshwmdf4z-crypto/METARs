@@ -1,10 +1,13 @@
 import SwiftUI
+import UIKit
 
 /// About → Garmin GDL 39
 struct GDL39View: View {
     @ObservedObject private var gdl = GDL39Manager.shared
     @ObservedObject private var tracker = LocationTracker.shared
-    @ObservedObject private var appLog = AppLog.shared
+    @ObservedObject private var capture = ConnextCapture.shared
+    @State private var sessions: [URL] = []
+    @State private var shareItem: ShareItem?
 
     var body: some View {
         List {
@@ -151,30 +154,65 @@ struct GDL39View: View {
                 Text("Garmin's weather file format is only partly documented, so this shows the readable text found in each product. Radar and graphical products aren't decoded yet.")
             }
 
+            // The one "ultimate log": capture everything the GDL 39 sends, share it as a .zip.
             Section {
-                Toggle("Log packets", isOn: $gdl.verboseLog)
-                Button {
-                    UIPasteboard.general.string = gdl.log.joined(separator: "\n")
-                } label: { Label("Copy log", systemImage: "doc.on.doc") }
-                    .disabled(gdl.log.isEmpty)
-                Toggle("Capture full log to file", isOn: Binding(get: { appLog.capturing },
-                                                                  set: { appLog.setCapturing($0) }))
-                if let url = appLog.fileURL {
-                    ShareLink(item: url) { Label("Share log file", systemImage: "square.and.arrow.up") }
-                        .simultaneousGesture(TapGesture().onEnded { appLog.flush() })
-                }
-                DisclosureGroup("Log (\(gdl.log.count))") {
-                    ForEach(Array(gdl.log.suffix(150).enumerated().reversed()), id: \.offset) { _, line in
-                        Text(line).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+                if capture.active {
+                    HStack {
+                        Image(systemName: "record.circle.fill").foregroundStyle(.red)
+                        Text("Recording").fontWeight(.semibold)
+                        Spacer()
+                        if let s = capture.startedAt {
+                            Text(Self.elapsed(since: s)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        }
                     }
+                    row("Captured", "\(ByteCountFormatter.string(fromByteCount: Int64(capture.rawBytes), countStyle: .file)) · \(capture.messageCount) records")
+                    captureTiles
+                    Button(role: .destructive) { gdl.stopCapture(); refreshSessions() } label: {
+                        Label("Stop recording", systemImage: "stop.circle.fill")
+                    }
+                } else {
+                    Button { gdl.startCapture() } label: {
+                        Label("Start flight capture", systemImage: "record.circle").fontWeight(.semibold)
+                    }
+                    .disabled(!gdl.status.isConnected)
                 }
             } header: {
-                Text("Diagnostics")
+                Text("Flight data capture")
             } footer: {
-                Text("Uses the community-documented GDL 39 protocol (github.com/daedalus/gdl39). Not supported or endorsed by Garmin; for situational awareness only.")
+                Text("The one log that captures EVERYTHING the GDL 39 sends — raw FIS-B, TIS-B, ADS-R traffic, GPS, AHRS and pressure — byte-for-byte for offline decoding. Start before flying, fly within FIS-B/ground-station coverage, Stop, then share the .zip (Mail, AirDrop, Files). Replaces the old packet/log toggles. Community-documented GDL 39 protocol; not endorsed by Garmin.")
+            }
+
+            if !sessions.isEmpty {
+                Section("Saved captures") {
+                    ForEach(sessions, id: \.self) { dir in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(dir.lastPathComponent).font(.caption.monospaced()).lineLimit(1)
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(ConnextCapture.sizeOf(session: dir)), countStyle: .file))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                shareItem = ConnextCapture.zip(session: dir).map { ShareItem(url: $0) }
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { capture.delete(session: dir); refreshSessions() } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Swipe a capture to delete. Tap the share icon to send it as a .zip.")
+                }
             }
         }
-        .onAppear { gdl.start() }
+        .sheet(item: $shareItem) { ShareSheet(items: [$0.url]) }
+        .onAppear { gdl.start(); refreshSessions() }
+        .onChange(of: capture.active) { _ in refreshSessions() }
         .navigationTitle("Garmin GDL 39")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -203,28 +241,75 @@ struct GDL39View: View {
     private func row(_ l: String, _ v: String) -> some View {
         HStack { Text(l).foregroundStyle(.secondary); Spacer(); Text(v) }.font(.subheadline)
     }
+
+    /// Live "did we get it?" tiles while recording — green check once a source has been seen.
+    private var captureTiles: some View {
+        let groups: [(String, [UInt32])] = [
+            ("GPS (GGA/RMC/GSA)", [0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005]),
+            ("AHRS / attitude",   [0x2100, 0x2101, 0x2110]),
+            ("Pressure / baro",   [0x2200, 0x2201]),
+            ("Traffic (ADS-B/TIS-B)", [0x3000, 0x3001]),
+            ("FIS-B weather",     [0x3010, 0x3011, 0x3012, 0x3013]),
+        ]
+        return VStack(spacing: 4) {
+            ForEach(groups, id: \.0) { name, ids in
+                let n = ids.reduce(0) { $0 + (capture.perCxp[$1] ?? 0) }
+                HStack {
+                    Image(systemName: n > 0 ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(n > 0 ? Color.green : Color.secondary)
+                    Text(name).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(n)").monospacedDigit().foregroundStyle(n > 0 ? .primary : .secondary)
+                }.font(.subheadline)
+            }
+        }
+    }
+
+    private func refreshSessions() { sessions = ConnextCapture.sessions() }
+
+    private static func elapsed(since: Date) -> String {
+        let s = max(0, Int(Date().timeIntervalSince(since)))
+        return String(format: "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    }
+}
+
+/// Identifiable wrapper so a built-on-demand zip URL can drive `.sheet(item:)`.
+struct ShareItem: Identifiable { let id = UUID(); let url: URL }
+
+/// System share sheet (Mail, AirDrop, Files, Messages…) for a file URL.
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 /// Live, scrolling view of the decoded Connext data stream, with capture/export for later analysis.
 struct ConnextStreamView: View {
     @ObservedObject var gdl: GDL39Manager
-    @ObservedObject private var appLog = AppLog.shared
+    @ObservedObject private var capture = ConnextCapture.shared
 
     var body: some View {
         List {
             Section {
-                Toggle("Capture to file", isOn: Binding(get: { appLog.capturing },
-                                                        set: { appLog.setCapturing($0) }))
-                if let url = appLog.fileURL {
-                    ShareLink(item: url) { Label("Share / email data log", systemImage: "square.and.arrow.up") }
-                        .simultaneousGesture(TapGesture().onEnded { appLog.flush() })
+                if capture.active {
+                    HStack {
+                        Image(systemName: "record.circle.fill").foregroundStyle(.red)
+                        Text("Flight capture recording").font(.subheadline)
+                        Spacer()
+                        Text("\(capture.messageCount) records").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Flight capture is off. Start it on the GDL 39 screen to record everything to a shareable .zip.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Button {
                     UIPasteboard.general.string = gdl.dataStream.joined(separator: "\n")
                 } label: { Label("Copy stream", systemImage: "doc.on.doc") }
                     .disabled(gdl.dataStream.isEmpty)
             } footer: {
-                Text("Every decoded message is written to the capture file while capture is on. Share it to Mail or Files to analyze later. The on-screen stream is sampled a few times per second; the file has every frame.")
+                Text("A live sample of decoded messages. The full byte-perfect capture (raw FIS-B/TIS-B/GPS/AHRS) is recorded by Flight data capture on the GDL 39 screen and shared as a .zip.")
             }
             Section("Decoded stream (\(gdl.dataStream.count))") {
                 if gdl.dataStream.isEmpty {
