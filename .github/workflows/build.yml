@@ -15,10 +15,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - name: Protocol self-test (Blowfish, GDL 39 framing/handshake, NMEA)
+      - name: Protocol self-test (Blowfish, GDL 39 framing/handshake, NMEA, Connext)
         run: |
           set -o pipefail
-          swiftc -O Sources/Blowfish.swift Sources/GDL39Protocol.swift tools/selftest/main.swift -o selftest 2>&1 | tee build.log
+          swiftc -O Sources/Blowfish.swift Sources/GDL39Protocol.swift Sources/ConnextProtocol.swift tools/selftest/main.swift -o selftest 2>&1 | tee build.log
           ./selftest 2>&1 | tee -a build.log
       - name: Select newest Xcode (iOS 26 SDK for satellite-network detection)
         run: |

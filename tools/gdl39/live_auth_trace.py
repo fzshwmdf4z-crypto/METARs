@@ -65,6 +65,32 @@ def main():
         st.mu.hook_add(UC_HOOK_CODE, mk(nm, a))
 
     tf = open(r"C:\Users\tom\gdl39_work\auth_trace.log", "w")
+    # Capture the MD5 challenge/response I/O to verify the auth algorithm offline.
+    import hashlib
+    md5io = {"updates": [], "finals": []}
+    def md5_hook_setup():
+        for nm in ("cxp_MD5_Update", "cxp_MD5_Final"):
+            a = st.e.addr_of.get(nm)
+            if a is None:
+                continue
+            def mk(name, addr):
+                tgt = addr & ~1
+                def hook(mu, pc, size, u):
+                    if pc != tgt:
+                        return
+                    r = [mu.reg_read(x) for x in regs]
+                    try:
+                        if name == "cxp_MD5_Update":
+                            # (ctx, buf, len) -> capture buf[0:len]
+                            md5io["updates"].append(bytes(mu.mem_read(r[1], r[2] & 0xffff)))
+                        else:  # cxp_MD5_Final(out, ctx): out not written yet at entry; record addr
+                            md5io["finals"].append(r[0])
+                    except Exception:
+                        pass
+                return hook
+            st.mu.hook_add(UC_HOOK_CODE, mk(nm, a))
+    md5_hook_setup()
+
     def flush_trace(tag):
         if tlog:
             for name, r, extra in tlog:
@@ -99,9 +125,17 @@ def main():
     rd = FrameReader(s)
     print("    CONNECTED")
 
+    sent_resp = {}
     def send_pending(tag):
         for p in st.drain_all():
             s.send(p)
+            # scan for outgoing AUTH_RESPONSE app msg: ... 0c 03 00 00 00 01 00 00 00 <16B>
+            h = p.hex()
+            marker = "0c03000000" + "01000000"
+            k = h.find(marker)
+            if k >= 0:
+                start = (k + len(marker)) // 2
+                sent_resp["bytes"] = p[start:start+16]
         flush_trace(tag + "-drain")
 
     send_pending("init")
@@ -133,6 +167,27 @@ def main():
             print(f"R{rnd} session={s_:#x} session[0]={u8(s_):#x} bit0x10={'Y' if u8(s_)&0x10 else 'n'}")
     s.close()
     print(f"[*] done. requests OK: {sorted(hex(c) for c in requested)}")
+    # verify MD5(token || challenge) == device-accepted response
+    a = json.load(open(AUTH_JSON)); token = bytes.fromhex(a["token_hex"])
+    print(f"\n[MD5] {len(md5io['updates'])} Update buffers, {len(md5io['finals'])} Final digests")
+    for i, u in enumerate(md5io["updates"]):
+        print(f"   update[{i}] len={len(u)}: {u[:16].hex()}{'...' if len(u)>16 else ''}")
+    finals = []
+    for i, addr in enumerate(md5io["finals"]):
+        try:
+            d = bytes(mu.mem_read(addr, 16)); finals.append(d)
+            print(f"   final[{i}] @ {addr:#x} = {d.hex()}")
+        except Exception:
+            finals.append(None)
+    chals = [u for u in md5io["updates"] if len(u) == 16 and set(u) != {0x78}]
+    if chals and "bytes" in sent_resp:
+        ch = chals[0]
+        calc = hashlib.md5(token[:0x30] + ch).digest()
+        print(f"\n[MD5] token[:48] = {token[:0x30].hex()}")
+        print(f"[MD5] challenge           = {ch.hex()}")
+        print(f"[MD5] md5(token||chal)    = {calc.hex()}")
+        print(f"[MD5] response sent on wire = {sent_resp['bytes'].hex()}")
+        print(f"[MD5] *** RESPONSE == MD5(token||challenge): {calc == sent_resp['bytes']} ***")
 
 
 if __name__ == "__main__":
