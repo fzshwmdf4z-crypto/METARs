@@ -520,6 +520,24 @@ retransmits each step (~10 s) until acknowledged. The Swift client (`ConnextClie
 handshake off **content** (sees the challenge → sends MD5; sees the directory → sends E‑blob + requests),
 so it is tolerant of the device's retransmits and ordering.
 
+#### 10.4.1 Two firmware behaviours — provision can come **before** the challenge
+
+The sequence above (challenge at `seq3`, *then* provision) is what the emulator capture shows. On the
+live GDL 39 3D (fw 4.81) a second, reproducible behaviour appears: after the host's advertise the device
+sends its auth advertisement (`app 02/cxp0` body starting `00 03 … 00 01 …`) **without** the `cxp0002`
+challenge and loops, never issuing one. The fix, **verified live and now the basis of the fully
+emulator‑free client** (`tools/gdl39/pyconnext.py`, and `live_view.py -noemu`):
+
+> When the device advertises auth at `seq3` but omits the `cxp0002` challenge, the host sends its
+> **provisioning up front** — the directory echo + the `cxp0001` `GRM_SALT` E‑blob — *before* auth. The
+> device then immediately issues the `cxp0002` challenge; the host answers with the MD5 response and the
+> device returns `cxp0004` (auth OK) + directory. Do **not** re‑send the provision afterwards: a duplicate
+> desyncs the device and it stops acking, so the stream request never goes out.
+
+A content‑keyed client handles both orderings: send MD5 whenever a `cxp0002` challenge is seen; if auth is
+advertised without one, provision first to unlock it. This is the exact app‑layer dialogue the iOS client
+must perform (iOS/iAP just omits the `C0`/ARQ transport wrapper around these same app records).
+
 ### 10.5 Authentication (`CXP_ID_AUTH_*`)
 
 ```

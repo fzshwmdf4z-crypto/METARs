@@ -1,10 +1,15 @@
 """Pure-Python Connext RFCOMM client for the GDL 39 — NO emulator, NO libDCI_CONNEXT.so.
 
 A faithful port of Sources/ConnextClient.swift (the RFCOMM transport path) + Sources/ConnextProtocol.swift:
-transport C0/ARQ framing (SYNC / DATA / ACK, seq + cumulative-ack), app-message framing, MD5 auth, the
-hello -> advertise -> auth -> provision -> requests handshake, and attitude/pressure decode. This is the
-first real-hardware exercise of our hand-rolled transport ARQ (the earlier captures were emulator-driven),
-so it double-checks the Swift logic against the live device.
+transport C0/ARQ framing (SYNC / DATA / ACK, seq + cumulative-ack, stop-and-wait), app-message framing,
+MD5 auth, the hello -> advertise -> provision -> auth -> requests handshake, the stop-and-wait
+receive-confirm, and attitude/pressure/GPS decode. VERIFIED LIVE end-to-end against a GDL 39 3D (fw 4.81):
+authenticates and streams with NO emulator in the loop -- the reference for the iOS client.
+
+Firmware note: this device advertises auth WITHOUT the cxp0002 challenge and only issues it after the host
+sends its provisioning (GRM_SALT E-blob) first. We handle both orderings: send MD5 whenever a challenge is
+seen; if auth is advertised without one, provision first to unlock it (see _send_provision). See
+docs/GDL39-Protocol.md 10.4.1.
 
 Runs under **Windows Python** (needs ws2_32 Bluetooth sockets via btuuid.connect).
 
@@ -140,6 +145,7 @@ class Client:
         self.stage = "idle"
         self.sawDeviceData = False
         self.requestsSent = False
+        self._provTried = False
         self.counts = {}
 
     def start(self):
@@ -153,6 +159,26 @@ class Client:
     def _enqueue(self, msgs):
         blob = b"".join(enc_app(*m) for m in msgs)
         self.queue.append(blob)
+
+    def _send_hello(self):
+        self.stage = "helloed"
+        self._enqueue([(0x02, 0, [0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x14])])  # hello (flags=rxExpected, seq=1)
+
+    def _send_provision(self, events):
+        # type2 provision marker + directory echo (the stream ids we accept) + GRM_SALT E-blob (cxp0001).
+        directory_echo = [
+            0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00,
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x02, 0x20, 0x00, 0x00,
+            0x00, 0x21, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x10, 0x30, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+        self._enqueue([
+            (0x02, 0, [0x04, 0x00, 0x00, 0x00, 0x00]),
+            (0x0c, 0, directory_echo),
+            (0x0c, 0x0001, list(self.eblob)),
+        ])
+        if self.stage == "authed":
+            self.stage = "provisioned"
+        events.append(("provision", None))
 
     def pump(self):
         send = b""
@@ -201,26 +227,53 @@ class Client:
             if self._seq_ge(f["flags"], (self.outstanding[0] + 1) & 0xFF):
                 self.outstanding = None
         if f["type"] == T_SYNC:
-            self.rxExpected = 1
+            # Reset transport state. The device has two SYNC behaviours and BOTH want the first hello
+            # to carry flags(cumulative ack)=2, seq=1:
+            #   * SYNC seq=1 (no follow-up)  -> rxExpected=2 right away, hello now.
+            #   * SYNC seq=0 (ground truth)  -> device then sends an empty DATA seq=1, bumping
+            #                                   rxExpected 1->2; only then is hello sent.
+            # The original code hard-coded rxExpected=1 and sent hello immediately, so on the seq=0
+            # path the hello went out with flags=1 and the device looped on SYNC forever.
+            self.rxExpected = (f["seq"] + 1) & 0xFF
             self.txSeq = 1
             self.outstanding = None
             self.queue = []
             self.sawDeviceData = False
             self.requestsSent = False
-            self.stage = "helloed"
-            self._enqueue([(0x02, 0, [0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x14])])  # hello
+            self.stage = "synced"
             events.append(("sync", bytes(f["payload"])))
-            send += self.ack_frame()
+            if self.rxExpected >= 2:
+                self._send_hello()
             return send
 
         # DATA frame — a frame at the expected seq consumes it even if empty.
         accepted = False
+        data_ids = []
         if f["seq"] == self.rxExpected:
             accepted = True
             self.rxExpected = (self.rxExpected + 1) & 0xFF
             if f["payload"]:
-                self._process(split_app(f["payload"]), events)
-        if accepted and not self.queue and self.outstanding is None:
+                msgs = split_app(f["payload"])
+                self._process(msgs, events)
+                data_ids = [c for _, c, _ in msgs if c >= 0x1000]
+
+        # seq=0 path: the device's empty DATA seq=1 bumps rxExpected to 2 -> now send hello.
+        if self.stage == "synced" and self.rxExpected >= 2:
+            self._send_hello()
+        # The GDL 39 transport is stop-and-wait: after it sends sensor data it waits for an app-layer
+        # confirm listing the ids it just sent (01 .. 02 cxp0 | 04 <cxpId32 LE> per id) before sending
+        # the next frame. An empty transport ACK is NOT enough, so the stream would stall after one
+        # frame. Enqueue the confirm whenever a frame carried data ids.
+        if data_ids:
+            body = []
+            for c in data_ids:
+                body += [0x04, c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, (c >> 24) & 0xFF]
+            self._enqueue([(0x02, 0, body)])
+        elif not self.queue and self.outstanding is None:
+            # Ack both freshly-accepted frames AND duplicates/retransmits (seq < rxExpected). The device
+            # retransmits its last frame until it sees our cumulative ack move forward; re-acking a
+            # duplicate tells it "I'm caught up, send the next" (e.g. it retransmits seq=2 several times
+            # before releasing the auth challenge at seq=3). Without this it can stall or re-SYNC.
             send += self.ack_frame()
         return send
 
@@ -246,7 +299,7 @@ class Client:
                 ft = decode_pressure(body)
                 if ft is not None:
                     events.append(("pressure", ft))
-            elif cxp in (0x2000, 0x2002, 0x1000, 0x3000, 0x3010):
+            elif cxp in (0x2000, 0x2002, 0x2004, 0x1000, 0x3000, 0x3010):
                 events.append(("msg", (cxp, body)))
 
         # Advertise only in response to the device's auth-user-request (a type=0x0c cxp0 message,
@@ -261,19 +314,27 @@ class Client:
                            0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]),
             ])
             self.stage = "advertised"
+        # This firmware state advertises auth at seq=3 (type=0x2 cxp0 body starting `00 03` = it wants
+        # CXP_ID_AUTH_RESPONSE / AUTH_USER) but withholds the cxp0002 challenge and loops. Sending our
+        # provisioning (directory echo + GRM_SALT E-blob under cxp0001) up front makes the device
+        # recognise the user and release the challenge. (The old capture challenged *before* provision;
+        # this device wants it first. Verified live: provision -> cxp0002 challenge -> cxp0004 auth OK.)
+        if (self.stage == "advertised" and not self._provTried
+                and any(t == 0x2 and c == 0 and bytes(bd[:2]) == b"\x00\x03" for t, c, bd in msgs)
+                and not any(c == 0x0002 for _, c, _ in msgs)):
+            self._provTried = True
+            self._send_provision(events)
+
         if self.stage == "authed" and any(c == 0x0004 or (c == 0 and len(bd) > 100) for _, c, bd in msgs):
-            directory_echo = [
-                0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00,
-                0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x02, 0x20, 0x00, 0x00,
-                0x00, 0x21, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x10, 0x30, 0x00, 0x00,
-                0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
-            self._enqueue([
-                (0x02, 0, [0x04, 0x00, 0x00, 0x00, 0x00]),
-                (0x0c, 0, directory_echo),
-                (0x0c, 0x0001, list(self.eblob)),
-            ])
-            self.stage = "provisioned"
-            events.append(("provision", None))
+            if self._provTried:
+                # Already provisioned early (the probe that unlocked the challenge). Do NOT provision a
+                # second time -- a duplicate provision desyncs the device and it never acks, so the
+                # requests frame behind it never goes out. Advance straight to requests.
+                self.stage = "provisioned"
+                events.append(("provision", None))
+            else:
+                self._send_provision(events)
+
         if self.stage == "provisioned" and not self.requestsSent:
             self.requestsSent = True
             body = [

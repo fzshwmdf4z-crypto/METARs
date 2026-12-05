@@ -5,13 +5,20 @@ Two display modes:
                        stream subscriptions, attitude + air-data, GPS, and FIS-B / TIS-B status boxes.
   log                : the original rolling one-line-per-message log.
 
-Drives Garmin's own library under emulation (byte-perfect transport/ARQ), so no hand-rolled handshake.
+Two backends:
+  default : Garmin's own library under emulation does the handshake (byte-perfect transport/ARQ), then
+            a pure-Python stop-and-wait confirm loop streams in real time (hybrid).
+  -noemu  : NO emulator at all -- the pure-Python pyconnext.Client does the whole thing (transport ARQ,
+            MD5 auth, provision, subscriptions, confirm). This is the reference for the iOS client.
+
 Runs under Windows Python (needs ws2_32 Bluetooth sockets via btuuid; keys via msvcrt).
 
-    python.exe live_view.py            # dashboard (default)
+    python.exe live_view.py            # dashboard (default, hybrid emulator backend)
     python.exe live_view.py d          # dashboard   (alias: dash)
     python.exe live_view.py l          # rolling log (alias: log)
     python.exe live_view.py d 120      # dashboard, stop after 120 s
+    python.exe live_view.py -noemu     # dashboard, fully emulator-free backend
+    python.exe live_view.py -noemu l   # rolling log, emulator-free
 
 Keys (either view):  1 GPS  2 Attitude  3 Pressure  4 Traffic/TIS-B  5 FIS-B weather
                      l = log view   d = dashboard view   q = quit
@@ -492,12 +499,134 @@ def run(secs, view):
         sys.stdout.write(ESC + "[0m\n[*] stopped.\n")
 
 
+def run_noemu(secs, view):
+    """Fully emulator-free acquisition: the pure-Python pyconnext.Client drives transport ARQ, the MD5
+    auth handshake (provision-before-challenge, as this firmware requires), stream subscriptions and the
+    stop-and-wait receive-confirm -- NO libDCI_CONNEXT.so anywhere. Decoded into the same dashboard/log.
+
+    This is the reference for the iOS client: everything here except the C0/ARQ transport wrapper (iAP is
+    transportless) is the exact app-layer handshake iOS must perform. Stream keys 1-5 filter the display
+    (pyconnext subscribes a fixed set up front)."""
+    import pyconnext
+    st = State()
+    a = json.load(open(AUTH_JSON))
+    cli = pyconnext.Client(bytes.fromhex(a["token_hex"]), bytes.fromhex(a["e_hex"]))
+    cid2key = {c: key for key, _, cids, _ in TOGGLES for c in cids}
+    print("[*] connecting to GDL 39 (NO emulator) ...")
+    s = None
+    for _ in range(15):
+        try:
+            s = btuuid.connect(UUID); break
+        except Exception:
+            time.sleep(3)
+    if s is None:
+        print("could not connect - power-cycle the GDL 39 and try again."); return
+    s.settimeout(0.1)
+    st.status = "connected"; st.stage = "transport sync"; st.sync = True
+
+    def switch(new):
+        nonlocal view
+        if new != view:
+            view = new
+            sys.stdout.write(ESC + "[2J" + ESC + "[H")
+            if view == "log":
+                print("[*] LOG view (noemu)  (d = dashboard, 1-5 filter, q quit)\n", flush=True)
+
+    def apply(kind, v):
+        if kind == "sync":
+            st.sync = True; st.stage = "transport sync"
+        elif kind == "auth":
+            st.stage = "authenticating (MD5)"
+        elif kind == "provision":
+            st.auth = True; st.stage = "provisioning"
+        elif kind == "requests":
+            st.stage = "subscribing"
+        elif kind == "streaming":
+            st.stream = True; st.auth = True; st.stage = "streaming (noemu)"
+        elif kind == "attitude":
+            st.note_rx(0x2100)
+            if st.want["2"]:
+                st.att = dict(roll=v["roll"], pitch=v["pitch"], hdg=v["hdg"], turn=v["turn"],
+                              g=v["norAcc"], latg=v["latAcc"], stage=v["stage"], conv=v["pct"], status=v["status"])
+            if view == "log":
+                print("%s  ATT  roll=%+6.1f pitch=%+6.1f hdg=%5.1f turn=%+5.2f g=%4.2f"
+                      % (time.strftime("%H:%M:%S"), v["roll"], v["pitch"], v["hdg"], v["turn"], v["norAcc"]), flush=True)
+        elif kind == "pressure":
+            st.note_rx(0x2200)
+            if st.want["3"]:
+                st.press = v
+            if view == "log":
+                print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), v), flush=True)
+        elif kind == "msg":
+            cxp, body = v
+            st.note_rx(cxp)
+            key = cid2key.get(cxp)
+            if key and not st.want[key]:
+                return
+            if cxp == PRODUCT:
+                dec_product(body, st)
+            elif cxp in (0x2000, 0x2002, 0x2004):
+                txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
+                if txt.startswith('$'):
+                    parse_nmea(txt, st.gps)
+                if view == "log" and txt:
+                    print("%s  GPS  %s" % (time.strftime("%H:%M:%S"), txt), flush=True)
+            elif cxp == 0x3000:
+                st.tisb_n += 1; st.tisb_last = time.time()
+            elif cxp == 0x3010:
+                detect_fisb(body, st)
+
+    s.send(cli.start())
+    t0 = time.time(); last_draw = 0; last_tick = 0
+    if view == "log":
+        print("[*] CONNECTED (noemu) - LOG view  (d = dashboard, q quit)\n", flush=True)
+    try:
+        while time.time() - t0 < secs:
+            if msvcrt:
+                while msvcrt.kbhit():
+                    ch = msvcrt.getch().decode('latin1', 'ignore').lower()
+                    if ch == 'q':
+                        raise KeyboardInterrupt
+                    elif ch == 'l':
+                        switch("log")
+                    elif ch == 'd':
+                        switch("dash")
+                    else:
+                        for key, _, cids, _ in TOGGLES:
+                            if ch == key:
+                                st.want[key] = not st.want[key]   # display filter (fixed subscription)
+            try:
+                data = s.recv(4096)
+            except Exception:
+                data = b""
+            if data:
+                send, evs = cli.receive(data)
+                for kind, vv in evs:
+                    apply(kind, vv)
+                if send:
+                    s.send(send)
+            now = time.time()
+            if now - last_tick > 0.1:
+                last_tick = now
+                t = cli.tick()
+                if t:
+                    s.send(t)
+            if view == "dash" and time.time() - last_draw > 0.2:
+                last_draw = time.time(); render(st)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        s.close()
+        sys.stdout.write(ESC + "[0m\n[*] stopped.\n")
+
+
 def main():
     args = [x.lower() for x in sys.argv[1:]]
+    noemu = any(a in ("-noemu", "noemu") for a in args)
     # initial view: l / log = rolling log, d / dash = dashboard (default). Switch live with d / l keys.
     view = "log" if any(a in ("l", "log") for a in args) else "dash"
     secs = next((float(x) for x in args if x.replace('.', '', 1).isdigit()), 1e12)
-    run(secs, view)
+    (run_noemu if noemu else run)(secs, view)
 
 
 if __name__ == "__main__":
