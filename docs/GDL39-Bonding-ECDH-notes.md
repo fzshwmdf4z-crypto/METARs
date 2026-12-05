@@ -397,3 +397,21 @@ Actual sensor DATA frames are not yet streaming (50s run saw only control frames
 directory, hello). Next: verify the AUTH_RESPONSE and the data-request messages are actually
 transmitted on the wire and accepted (the device still periodically re-challenges); attitude
 (0x2100) and pressure (0x2200) should stream even indoors once requests take effect.
+
+## LIVE DATA STREAMING CONFIRMED (2026-12-05)
+
+After auth, the only remaining issue was our pump loop: `rd.pump(1.0)` read for a full second
+before draining, so with the now-real-time ARQ our ACKs were ~1s late and the transport
+re-SYNCed (reset the session) before data could flow. Fix: a tight pump loop (read ~50ms,
+feed+ACK and drain every cycle). Immediately, the device streamed real sensor data:
+
+* **ATTITUDE (0x2100)** at ~5 Hz, e.g. `01 18 00 0c 00 21 00 00 03 64 3f 32 <i16 fields>` — values
+  change frame-to-frame (near-zero roll/pitch + small gyro rates for a stationary unit).
+* **PRESSURE_ALT (0x2200)** at ~5 Hz: `01 0c 00 0c 00 22 00 00 <f32 LE>` (~`..96 43`).
+* No re-sync; 27 sensor frames in 45s. GPS (GPGGA/GPRMC) and TRAFFIC/FIS-B are requested and
+  accepted but quiet indoors (no fix / no targets).
+
+End-to-end path now proven against the real device: connect → transport SYNC/ACK → app type
+registration → MD5 auth challenge/response → stream requests accepted → periodic sensor data.
+Remaining work is pure payload decoding (exact attitude/pressure field scaling, per
+GDL39-Protocol.md) and the eventual Swift port of this verified client into AeroPulse.

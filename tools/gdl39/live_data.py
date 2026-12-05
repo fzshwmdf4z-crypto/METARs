@@ -123,44 +123,60 @@ def main():
             print(f"    -> {kind(p):4s}: {p.hex(' ')}")
             s.send(p)
 
+    # Control cxpIds that are handshake/auth/directory, not sensor data.
+    CONTROL = {0x0, 0x1, 0x2, 0x3, 0x4}
+    SENSOR = {0x2000: "GPGGA", 0x2002: "GPRMC", 0x2004: "GPGSA", 0x2010: "PVT",
+              0x2100: "ATTITUDE", 0x2101: "ATTITUDE10", 0x2110: "ATT_SRC",
+              0x2200: "PRESS_ALT", 0x2201: "BARO", 0x3000: "TRAFFIC",
+              0x3001: "TRAFFIC_UF", 0x3010: "FISB", 0x1000: "PRODUCT"}
+
+    def scan_cxpids(pl):
+        """Heuristic: find 32-bit cxpId markers in an app payload for quick ID."""
+        found = []
+        for i in range(0, len(pl) - 3):
+            v = pl[i] | (pl[i+1] << 8) | (pl[i+2] << 16) | (pl[i+3] << 24)
+            if v in SENSOR:
+                found.append(SENSOR[v])
+        return found
+
     send_pending("init")
     requested = set()
     data_count = 0
+    sensor_count = 0
     t0 = time.time()
-    rnd = 0
+    last_req = 0.0
+    # Tight pump: read briefly, feed+ACK immediately, drain every cycle so the
+    # transport's real-time ARQ (ACK/retransmit) stays healthy and never re-syncs.
     while time.time() - t0 < secs:
-        rnd += 1
-        rd.pump(1.0)
+        rd.pump(0.05)
         for f in rd.frames():
             k = kind(f)
-            print(f"R{rnd} <- {k:4s} seq={f[6] if len(f)>6 else -1} flags={f[5] if len(f)>5 else -1:#x}: {f.hex(' ')}")
             st.feed(f)
-            if st.faults:
-                print(f"       [feed fault {st.faults[:1]}]")
             if k == "DATA":
                 data_count += 1
                 pl = app_payloads(f)
-                print(f"       app-payload: {pl.hex(' ')}")
-            send_pending(f"R{rnd}")
-        # once the link has settled (a couple rounds), start requesting streams;
-        # retry each until the request succeeds (type negotiated with the device).
-        if rnd >= 2:
+                ids = scan_cxpids(pl)
+                if ids:
+                    sensor_count += 1
+                    print(f"<- DATA [{','.join(ids)}]: {pl.hex(' ')}")
+            send_pending("f")
+        now = time.time() - t0
+        # request streams once auth has had time to complete; retry twice a second
+        if now > 3.0 and now - last_req > 0.5 and len(requested) < len(REGISTER):
+            last_req = now
             for cid, nm, mode in REGISTER:
                 if cid in requested:
                     continue
                 r = st.app_rqst_mode(cid, 1) if mode == "prdc" else st.app_rqst(cid)
                 if r:
                     requested.add(cid)
-                    print(f"R{rnd} [request OK] {nm} {cid:#06x} ({mode}) -> {hex(r)}")
-                    send_pending(f"R{rnd}-req")
-        send_pending(f"R{rnd}-tick")
-        if st.new_data:
-            for ev in st.new_data:
-                print(f"R{rnd} [NEW DATA] args={[hex(x) for x in ev]}")
-            st.new_data.clear()
+                    print(f"[request OK @ {now:4.1f}s] {nm} {cid:#06x}")
+            send_pending("req")
+        send_pending("tick")
+        st.new_data.clear()
     s.close()
-    print(f"\n[*] done. data frames from device: {data_count}  requests OK: "
-          f"{sorted(hex(c) for c in requested)}")
+    print(f"\n[*] done. device DATA frames: {data_count}  sensor frames: {sensor_count}  "
+          f"requests OK: {sorted(hex(c) for c in requested)}")
 
 
 if __name__ == "__main__":
