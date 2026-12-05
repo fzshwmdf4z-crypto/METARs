@@ -713,9 +713,10 @@ Body = a single **float32 little‑endian in feet**. (Verified: `D6 9F 96 43` �
 
 - **GPS** (`0x2000`/`0x2002`/`0x2004`): the same position/velocity/track/date the legacy NMEA path provides
   (§9.1); feed into the app's position source exactly like the legacy fix.
-- **Traffic** (`0x3000`): ADS‑B/TIS‑B targets — same semantics as the legacy `/RAM/TRAFFIC_STATE` decode
-  (§9.2).
-- **Weather** (`0x3010`): FIS‑B uplink frames reassemble into the products in §9.4 (METAR/TAF/etc.).
+- **Traffic** (`0x3000`/`0x3001`): ADS‑B/TIS‑B/ADS‑R targets — same semantics as the legacy
+  `/RAM/TRAFFIC_STATE` decode (§9.2). Full source breakdown in **§10.12.3**.
+- **Weather** (`0x3010`): FIS‑B uplink frames reassemble into the products in §9.4 (METAR/TAF/etc.). Full
+  product‑ID catalog in **§10.12.2**.
 
 AeroPulse currently decodes attitude and pressure from Connext; GPS, traffic and FIS‑B decode reuse the
 existing legacy decoders once the corresponding `ConnextMessage*` bodies are mapped (the field layouts
@@ -751,6 +752,100 @@ message — the capability directory has no product string, `CXP_app_rqst(0x1000
 nothing (confirmed with Garmin's own library), and Windows exposes only the Bluetooth name + MAC. On iOS
 the app gets firmware/serial from the **iAP accessory metadata** (`EAAccessory.firmwareRevision` /
 `.serialNumber`), not from Connext. A Connext‑only client (the Python dashboard) therefore cannot show them.
+
+#### 10.12.2 FIS‑B weather product catalog
+
+> **There is no per‑product Connext id.** Despite tables seen "on the internet" that list ids like
+> `0x20000010` / `0x200000a0` per product, **those are not real on the GDL 39** — they appear nowhere in
+> the device's capability directory, in Garmin's libraries, or on the wire. **Every** FIS‑B weather product
+> arrives inside the **single Connext stream `0x3010`** (priority variants `0x3011`–`0x3013`). To get a
+> specific product you: (1) subscribe `0x3010`; (2) reassemble the **UAT ground‑uplink APDUs** carried in
+> those frames (RTCA DO‑358); (3) read the **11‑bit FIS‑B Product ID** at the start of each APDU
+> (`((b0 & 0x1f) << 6) | (b1 >> 2)`); (4) decode by product type. This is the same product set the legacy
+> channel exposes as `/RAM/` files (§9.4) — identical decode logic.
+
+The **Product IDs below are UAT/FIS‑B identifiers** (RTCA DO‑358 / FAA SBS), cross‑checked against the
+stratux `dump978` decoder (`uat_decode.c`). They are **not** Connext ids. "Decode" = state of our own
+decoder (`AeroPulse`/`tools`). **"Seen live" is ✗ for every row** — our unit has only ever been tested
+indoors with no FIS‑B ground‑station reception, so while the raw `0x3010` subscription is *accepted* by the
+device (§10.5/§10.6), **no actual weather product has yet been received or verified on this hardware.**
+
+**Text / bulletin products** (DLAC‑compressed text inside the APDU):
+
+| Product | FIS‑B Product ID(s) | Our decode | Seen live? |
+|---|---|---|---|
+| METAR / SPECI | `0`,`20` (legacy text); **`413`** (generic text, current FAA deployment) | best‑effort ASCII | ✗ |
+| TAF / TAF.AMD | `1`,`21`; `413` | best‑effort ASCII | ✗ |
+| PIREP | `5`,`25`; `413` | best‑effort ASCII | ✗ |
+| Winds & Temps Aloft | `7`,`27`; `413` | best‑effort ASCII | ✗ |
+| SIGMET | `2`,`22` (text); `12` (aerodrome/airspace) | best‑effort ASCII | ✗ |
+| Convective SIGMET | `3`,`23` | best‑effort ASCII | ✗ |
+| AIRMET | `4`,`24` (text); `11` (aerodrome/airspace) — *being phased out → G‑AIRMET* | best‑effort ASCII | ✗ |
+| AWW (Alert Weather Watch) | `6`,`26` | not decoded | ✗ |
+| NOTAM (incl. TFR) + Service Status | `8` | best‑effort ASCII (§9.4) | ✗ |
+| SUA (Special Use Airspace) Status | `13` | not decoded | ✗ |
+| D‑ATIS | `9` | not decoded | ✗ |
+| TWIP (Terminal Wx Info for Pilots) | `10` | not decoded | ✗ |
+| Generic Textual Data Product | `402`/`411` (fmt 1), `405`/**`413`** (fmt 2) | `413` = report‑type‑split text | ✗ |
+
+**Graphical products** (binary rasters / symbolic — substantial decode, none implemented):
+
+| Product | FIS‑B Product ID(s) | Our decode | Seen live? |
+|---|---|---|---|
+| NEXRAD Regional | `63` (global‑block, Type 4 / 8‑level); `55`–`58` | not decoded | ✗ |
+| NEXRAD CONUS | `64` (global‑block); `51`–`54` ("national") | not decoded | ✗ |
+| Radar Echo / Cloud Tops | `81` (16‑level), `82` (8‑level) | not decoded | ✗ |
+| Storm Tops & Velocity | `83` | not decoded | ✗ |
+| Lightning | `101` (pixel), `102` (grid element) | not decoded | ✗ |
+| AIRMET / SIGMET bitmap | `254` | not decoded | ✗ |
+| Generic Symbolic Product (graphic) | `412` | not decoded | ✗ |
+| Point phenomena (vector) | `151` | not decoded | ✗ |
+| Surface conditions / winter precip | `201` | not decoded | ✗ |
+| Surface weather systems | `202` | not decoded | ✗ |
+
+**System / infrastructure frames** (not weather, but present in the uplink):
+
+| Frame | FIS‑B Product ID | Note |
+|---|---|---|
+| System Time | `351` | uplink timestamp |
+| Operational Status | `352` | ground‑station op status |
+| Ground Station Status | `353` | station health |
+
+**Not found in our reference** (defined by the FAA but absent from `dump978`'s table; verify in DO‑358
+before relying on an id): **G‑AIRMET**, **Graphical METAR**, **CWA** (Center Weather Advisory),
+**Turbulence/Icing forecasts** (some sources cite `70`/`71`/`90`/`91` but numbering conflicts between the
+FAA SBS registry and `dump978`'s format labels — do not treat those numbers as confirmed).
+
+#### 10.12.3 Traffic — ADS‑B / TIS‑B / ADS‑R catalog
+
+Unlike FIS‑B weather, traffic **does** have real Connext ids:
+
+| Connext id | Meaning | Status |
+|---|---|---|
+| `0x3000` | **TRAFFIC (filtered / alerting)** — the normal traffic report | known, requestable |
+| `0x3001` | **TRAFFIC (unfiltered)** — all targets, no range/altitude filter | known, requestable |
+
+There is **no separate Connext id per traffic source.** A single traffic report (same structure as the
+legacy `/RAM/TRAFFIC_STATE`, §9.2) carries **ownship + N targets**, and each target's **source** is a
+field *inside* the record, not its own message. The three sources:
+
+| Source | What it is | How it's distinguished |
+|---|---|---|
+| **ADS‑B** (direct) | Targets heard directly from aircraft (1090ES or 978 UAT) | per‑target "link type" / address‑type byte (§9.2) |
+| **TIS‑B** | Ground rebroadcast of **radar / non‑ADS‑B** traffic, only inside an ADS‑B ground‑station service volume and only when triggered by an ADS‑B‑Out client nearby | same per‑target byte; targets flagged TIS‑B |
+| **ADS‑R** | Ground rebroadcast of ADS‑B traffic from the **opposite** datalink (so a 978 receiver sees 1090ES traffic and vice‑versa) | same per‑target byte |
+
+Decode status: the traffic **record layout is mapped** (§9.2 — lat/lon/alt/track/speed/VS/callsign/ICAO
+address all extracted). The **per‑target source field** (ADS‑B vs TIS‑B vs ADS‑R — the GDL‑90‑style
+address‑type / "link type" byte at §9.2's `(reserved, link type, reserved, airborne) u8 × 4`) is **not yet
+mapped precisely**; AeroPulse currently treats all targets uniformly. **Seen live: ✗** — no targets have
+been received on our unit (indoor testing, no ground infrastructure in range), though `0x3000`/`0x3001`
+subscription is accepted by the device.
+
+> **Practical note:** TIS‑B and ADS‑R only appear when airborne (or on a ramp) within range of an ADS‑B
+> ground station **and** with a nearby ADS‑B‑Out aircraft establishing the service volume. Direct ADS‑B
+> (especially 1090ES airliners) is the first traffic you'll see; TIS‑B/ADS‑R require the ground‑station
+> trigger. This is a reception/geometry constraint, **not** a protocol gap on the GDL 39.
 
 ### 10.13 iOS / iAP specifics
 
