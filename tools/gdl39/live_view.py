@@ -6,19 +6,18 @@ Two display modes:
   log                : the original rolling one-line-per-message log.
 
 Two backends:
-  default : Garmin's own library under emulation does the handshake (byte-perfect transport/ARQ), then
-            a pure-Python stop-and-wait confirm loop streams in real time (hybrid).
-  -noemu  : NO emulator at all -- the pure-Python pyconnext.Client does the whole thing (transport ARQ,
-            MD5 auth, provision, subscriptions, confirm). This is the reference for the iOS client.
+  default   : NO emulator -- the pure-Python pyconnext.Client does the whole thing (transport ARQ, MD5
+              auth, provision, subscriptions, confirm). This is the reference for the iOS client.
+  --hybrid  : Garmin's own library under emulation does the handshake (byte-perfect transport/ARQ), then
+              a pure-Python stop-and-wait confirm loop streams in real time.
 
 Runs under Windows Python (needs ws2_32 Bluetooth sockets via btuuid; keys via msvcrt).
 
-    python.exe live_view.py            # dashboard (default, hybrid emulator backend)
-    python.exe live_view.py d          # dashboard   (alias: dash)
-    python.exe live_view.py l          # rolling log (alias: log)
-    python.exe live_view.py d 120      # dashboard, stop after 120 s
-    python.exe live_view.py -noemu     # dashboard, fully emulator-free backend
-    python.exe live_view.py -noemu l   # rolling log, emulator-free
+    python.exe live_view.py            # dashboard, emulator-free (default)
+    python.exe live_view.py l          # rolling log, emulator-free
+    python.exe live_view.py --hybrid   # dashboard, hybrid emulator backend
+    python.exe live_view.py --hybrid l 120   # rolling log, hybrid, stop after 120 s
+    python.exe live_view.py --help     # full option menu  (also: ?  -h)
 
 Keys (either view):  1 GPS  2 Attitude  3 Pressure  4 Traffic/TIS-B  5 FIS-B weather
                      l = log view   d = dashboard view   q = quit
@@ -28,8 +27,8 @@ SAFETY: only well-known read-only stream ids are requested; no firmware/settings
 """
 import sys, os, time, json, struct, math
 import btuuid
-from connext_stack import ConnextStack
-from live_data import FrameReader, UUID, DEFAULT_SO, AUTH_JSON
+from pyconnext import UUID, AUTH_JSON   # clean module (no unicorn); the emulator-free default needs only this
+# connext_stack / live_data (which pull in unicorn) are imported lazily in the --hybrid path only.
 
 try:
     import msvcrt            # Windows non-blocking key reads
@@ -317,7 +316,9 @@ def confirm_frame(flags, seq, cxpids):
 
 # ---------------- main loop ----------------
 def connect():
-    print("[*] building Connext stack + authenticating ...")
+    from connext_stack import ConnextStack           # lazy: only the --hybrid path needs the emulator
+    from live_data import DEFAULT_SO
+    print("[*] HYBRID backend: building Connext stack (Garmin library under emulation) + authenticating ...")
     st_stack = ConnextStack(DEFAULT_SO)
     all_cids = [PRODUCT] + [c for _, _, cids, _ in TOGGLES for c in cids]
     for c in all_cids:
@@ -345,6 +346,7 @@ def run(secs, view):
 
     `view` ('dash'/'log') switches live with d/l; stream keys 1-5 subscribe/unsubscribe in phase A
     and filter the display in phase B (the device keeps streaming; pure-Python handles the volume)."""
+    from live_data import FrameReader                 # lazy: only the --hybrid path needs it
     st = State()
     st_stack, s = connect()
     if s is None:
@@ -512,7 +514,8 @@ def run_noemu(secs, view):
     a = json.load(open(AUTH_JSON))
     cli = pyconnext.Client(bytes.fromhex(a["token_hex"]), bytes.fromhex(a["e_hex"]))
     cid2key = {c: key for key, _, cids, _ in TOGGLES for c in cids}
-    print("[*] connecting to GDL 39 (NO emulator) ...")
+    print("[*] EMULATOR-FREE backend: pure-Python pyconnext client (no libDCI_CONNEXT.so)")
+    print("[*] connecting to GDL 39 ...")
     s = None
     for _ in range(15):
         try:
@@ -620,13 +623,55 @@ def run_noemu(secs, view):
         sys.stdout.write(ESC + "[0m\n[*] stopped.\n")
 
 
+HELP = """\
+live_view.py - live GDL 39 Connext viewer (connect over RFCOMM, show DECODED data)
+
+USAGE
+    python.exe live_view.py [backend] [view] [seconds]
+
+BACKEND (how we talk to the device)
+    (default)      Emulator-free: the pure-Python pyconnext client does the whole
+                   Connext session itself (transport ARQ, MD5 auth, provision,
+                   subscriptions, confirm). No libDCI_CONNEXT.so. Reference for iOS.
+    --hybrid       Garmin's library (under emulation) does the handshake, then a
+                   pure-Python confirm loop streams. Use if the emulator-free path
+                   ever stalls on a given firmware state.
+    --noemu        Explicitly select the emulator-free backend (same as default).
+
+VIEW (how we display it; switch live with the d / l keys)
+    d, dash        ASCII dashboard: status, fw/serial, streams, attitude/air-data,
+                   GPS, FIS-B / TIS-B boxes.  (default)
+    l, log         Rolling one-line-per-message log.
+
+OTHER ARGS
+    <number>       Stop after that many seconds (default: run until 'q').
+    ?, -h, --help  Show this help and exit.
+
+KEYS WHILE RUNNING
+    1 GPS   2 Attitude   3 Pressure   4 Traffic/TIS-B   5 FIS-B weather
+    l = log view    d = dashboard view    q = quit
+    (Traffic and FIS-B are OFF by default; enable with 4 / 5.)
+
+EXAMPLES
+    python.exe live_view.py                 # emulator-free, dashboard
+    python.exe live_view.py l               # emulator-free, rolling log
+    python.exe live_view.py --hybrid d 120  # hybrid backend, dashboard, 120 s
+    python.exe live_view.py --help
+"""
+
+
 def main():
     args = [x.lower() for x in sys.argv[1:]]
-    noemu = any(a in ("-noemu", "noemu") for a in args)
+    if any(a in ("?", "-h", "--help", "help", "-help") for a in args):
+        print(HELP); return
+    # backend: emulator-free (pyconnext) is the DEFAULT; --hybrid opts into the emulator-assisted path.
+    hybrid = any(a in ("--hybrid", "-hybrid", "hybrid") for a in args)
     # initial view: l / log = rolling log, d / dash = dashboard (default). Switch live with d / l keys.
     view = "log" if any(a in ("l", "log") for a in args) else "dash"
     secs = next((float(x) for x in args if x.replace('.', '', 1).isdigit()), 1e12)
-    (run_noemu if noemu else run)(secs, view)
+    print("[*] backend: %s" % ("HYBRID (Garmin library under emulation + pure-Python confirm loop)"
+                               if hybrid else "EMULATOR-FREE (pure-Python pyconnext client)"), flush=True)
+    (run if hybrid else run_noemu)(secs, view)
 
 
 if __name__ == "__main__":
