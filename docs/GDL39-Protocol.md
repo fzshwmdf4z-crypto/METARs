@@ -4,7 +4,8 @@
 reference (github.com/daedalus/gdl39), the Garmin **FltPlan Go** Android APK, and live captures
 against a real GDL 39 3D. Not endorsed or supported by Garmin.*
 
-Last verified: 2026‑12‑04 against **GDL 39 3D**, System Software **4.81**, serial **3930203707**.
+Last verified: 2026‑12‑05 against **GDL 39 3D**, System Software **4.81**, serial **3930203707**.
+Connext transport, MD5 auth and attitude/pressure decode verified live (§10); iOS end‑to‑end pending.
 
 ---
 
@@ -16,19 +17,21 @@ The GDL 39 3D speaks **two completely different protocols** depending on how you
 |---|---|---|
 | Transport | Classic Bluetooth **SPP / RFCOMM** (a serial COM port) | Garmin **iAP / External Accessory** protocol `com.garmin.connext`, or a BLE/Wi‑Fi service |
 | Framing | DLE/ETX stuffed frames (this document) | Framed transport (`cxp_t_*`) with its own packet layer |
-| Security | Reduced‑round **Blowfish** challenge/response | **ECDH (NIST P‑256)** bonding + numeric passkey, then **AES** session + zlib |
-| Data | GPS, traffic, FIS‑B weather, device identity | Everything above **plus attitude/AHRS** (pitch/roll), 185+ message types |
-| Who can use it | Anything that can open the SPP serial port (Windows, Linux, ESP32) | iPhone/iPad apps (Garmin Pilot, FltPlan Go) via MFi |
+| Security | Reduced‑round **Blowfish** challenge/response | **Third‑party apps: app‑layer MD5** challenge/response + embedded license blob, data **in clear** (§10). First‑party pairing path also has ECDH P‑256 + passkey + AES, but it is **not required** to read data (§10.10). |
+| Data | GPS, traffic, FIS‑B weather, device identity | Everything above **plus attitude/AHRS** (pitch/roll/heading/turn/accel), 185+ message types |
+| Who can use it | Anything that can open the SPP serial port (Windows, Linux, ESP32) | iPhone/iPad apps (Garmin Pilot, FltPlan Go) via MFi; also any RFCOMM client (dev) |
 
-**This document fully covers the legacy channel**, which is what AeroPulse's `GDL39Protocol.swift`
-implements and what the Python debug tool talks to. Connext is summarised in §10.
+**This document covers both channels:** the legacy channel (§2–§9, implemented in `GDL39Protocol.swift`)
+and the Connext channel (§10, implemented in `ConnextProtocol.swift` / `ConnextClient.swift`).
 
 > **Important platform note.** On **iOS**, this GDL 39 3D exposes **only** `com.garmin.connext`
 > to third‑party apps. iOS does not give apps raw Bluetooth SPP access, so the legacy channel
 > below **is not reachable from an iPhone** for this unit. The legacy protocol is reachable from
 > Windows/Linux/WSL (via a Bluetooth SPP COM port) and from older setups that advertised the
-> `com.garmin.gdl39_a…d` accessory protocols. Getting GPS/traffic/attitude onto the iPhone for
-> this unit therefore requires implementing Connext (§10), not the protocol below.
+> `com.garmin.gdl39_a…d` accessory protocols. Getting GPS/traffic/**attitude** onto the iPhone for
+> this unit therefore requires **Connext** (§10) — which we now implement natively in Swift: the
+> device authenticates a licensed host with MD5 and streams sensor data unencrypted, so no ECDH/AES
+> pairing is needed on this path.
 
 ---
 
@@ -392,219 +395,243 @@ work.
 
 ---
 
-## 10. The Connext channel (summary)
+## 10. The Connext channel
 
-Connext is the modern, encrypted protocol and the **only** one iOS exposes for this unit. It is the
-path required to get **attitude (pitch/roll)**, which the legacy channel does not carry.
-Reconstructed from `libDCI_CONNEXT.so` in the FltPlan Go Android APK (unencrypted, ~1200 exported
-symbols) and the `com.digcy.pilot.connext.*` Java classes:
+Connext is Garmin's modern protocol and the **only** channel iOS exposes for this unit (§11). It is the
+path required to get **attitude / AHRS (pitch, roll, heading, turn rate, body accelerations)**, which the
+legacy channel does not carry, **plus** GPS, pressure altitude, ADS‑B traffic and FIS‑B weather.
 
-- **Layers:** `cxp_t_*` framed, checksummed transport (with retransmit/sync) under an app layer
-  (`CXP_app_*`, file‑transfer manager `cxp_app_fm_*`).
-- **Bonding:** commitment‑based **ECDH on NIST P‑256** (`secp256r1`, confirmed:
-  `cxp_ecdh_new` calls `mbedtls_ecp_group_load(grp, 3, …)`). Each side sends a commitment (hash of
-  its public key) before the public key, then a **6‑digit numeric passkey** is shown for the user to
-  compare (`cb_cxp_bonding_verification(state, uuid, uint32)`, JNI `_connextReceiveBondingPasskey`).
-- **Session:** AES (mbedtls) with keys via **HKDF**, optional **zlib** compression. Bonded device
-  UUIDs are persisted. App‑level auth messages (`CXP_ID_AUTH_CHALLENGE/RESPONSE/USER`) also exist.
-- **Attitude:** `CXP_ID_ATTITUDE_OUT_5HZ` / `CXP_ID_ATTITUDE_OUT_10HZ`, `CXP_ID_ATTITUDE_SOURCE`,
-  `CXP_ID_AHRS_ZERO_ATTITUDE`, class `ConnextMessageAHRS`. 185+ `CXP_ID_*` message types total,
-  including the same GPS/traffic/weather products as the legacy channel.
+> **Headline result (verified live, 2026‑12‑05).** Third‑party apps do **not** need Garmin's ECDH
+> bonding, the 6‑digit passkey, or an AES session to read this GDL 39 3D over Connext. The device
+> authenticates a *licensed host app* with a simple **app‑layer MD5 challenge/response** keyed by a
+> credential embedded in FltPlan Go, and then streams **sensor data in clear text** (plain little‑endian
+> structures — no encryption, no compression on the attitude/pressure/GPS messages). We drove the full
+> chain against the real unit and decoded live 5 Hz attitude and pressure. The heavy ECDH/AES/passkey
+> machinery in `libDCI_CONNEXT.so` is the **first‑party Garmin‑Pilot pairing path** and is **not on the
+> path used here** (§10.10).
 
-Implementing Connext (P‑256 bonding + passkey + AES) is the work required to read GDL 39 data —
-including attitude — on an iPhone. It cannot be done by replaying legacy captures.
+AeroPulse implements this directly in Swift (no native lib, no emulation): `Sources/ConnextProtocol.swift`
+(framing + decode), `Sources/ConnextClient.swift` (the session state machine), `Sources/ConnextCredential.swift`
+(the embedded secret). The Python reference that proved it live is `tools/gdl39/live_data.py` /
+`capture_exchange.py`; a full annotated capture is in `docs/GDL39-Connext-exchange.log`.
 
-### 10.1 Connext transport framing (confirmed — live + APK)
+### 10.1 What you need — crypto & secrets
 
-The `cxp_t_*` transport layer is decoded and checksum‑verified (`tools/gdl39/dump_all.py --connext`).
-On the RFCOMM channel each frame is:
+| Requirement | Detail |
+|---|---|
+| **Crypto** | **MD5 only.** `AUTH_RESPONSE = MD5( token ‖ challenge )`. No ECDH, no AES, no HKDF, no zlib on the sensor messages. |
+| **Secret 1 — token** | 48‑byte auth token (the MD5 key). The licensed‑host identity from FltPlan Go. |
+| **Secret 2 — E / "GRM_SALT" blob** | 694‑byte licensing blob presented to the device during auth (sent as app message `cxpId = 0x0001`, type `0x0c`). Begins with the ASCII `GRM_SALT`. |
+| **Secret 3 — userId** | `1` (the user/key index advertised in the auth handshake). |
 
-```
-C0 | 01 | len16 LE | id | flags | payload… | checksum
-└flag┘ └const┘ └total len┘  │     │         └2's-comp┘
-                           id   flags
-```
+Both binary secrets were recovered offline from the **public FltPlan Go APK** (`libDCI_CONNEXT.so` is
+unencrypted and still carries ~1200 symbols; the blobs are Google‑LVL‑obfuscated `ConnextA` resources,
+de‑obfuscated offline — see `GDL39-Bonding-ECDH-notes.md`). They are **not personal secrets**: they
+identify "a licensed Connext host application" to the receiver, the same for every install. They live in
+`ConnextCredential.swift`, intentionally kept in‑repo so the client is reproducible. (`AUTH_RESPONSE =
+MD5(token‖challenge)` was confirmed byte‑for‑byte on the wire; selftest vector in `tools/selftest/main.swift`.)
 
-- **Header = 6 bytes:** `[0]=0xC0`, `[1]=0x01`, `[2..3]=len16` (total frame length incl. `C0` and
-  checksum, LE), `[4]=id`, `[5]=flags`. (Corrected from an earlier 9‑byte guess — the `00 25 40`
-  that looked like header bytes is actually the first three bytes of the *sync payload*. Confirmed by
-  the device's 8‑byte ACK below, which leaves no room for a 9‑byte header.)
-- **Checksum** (last byte) = `cxp_t_checksum` = two's complement of the sum of every preceding byte
-  **including the `C0`**. Verified on every frame seen.
-- **The device's repeating hello** (`id=0x03`, `flags=0x01`, ~1 Hz until answered) is the transport
-  equivalent of the legacy `10/178` wake:
-  ```
-  C0 01 16 00 | 03 01 | 00 25 40 02 01 00 04 10 27 ff ff <counter32> | <cksum>
-  └ header ──┘         └──────────── 15-byte sync payload ───────────┘
-  ```
-  The trailing `counter32` increments with device uptime. `ff ff` is a limit (max frame size,
-  0xFFFF); `10 27` = 0x2710 (10000), likely a timeout.
+### 10.2 Transport layer (`cxp_t_*`) — framing, checksums, ARQ
 
-**Transport sync handshake — VERIFIED LIVE.** The client answers the hello with its own sync frame
-(same `id=0x03` structure, our counter), and the device accepts it and advances:
+Every Connext frame on the wire:
 
 ```
-host→dev   C0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff 00 00 00 00 84   (client sync)
-dev→host   C0 01 08 00 02 02 01 32                                             (id=0x02 sync ACK)
+C0 | 01 | len16 LE | type | flags | seq | hdrCk | payload… | ck
+└───────── 7-byte header ─────────┘        │                 └ payload checksum
+                                        header checksum (over the 7 header bytes)
 ```
 
-The device then **stops the hello** and waits for the client to drive bonding (no retransmit when the
-client is quiet, so the ACK is one‑shot). So `id=0x02` is the transport ACK frame type. This is the
-first live step of the Connext client (`tools/gdl39/sync_probe.py`). It is a link‑layer sync, not an
-app‑layer `CXP_ID_*` command, so it is safe to send.
+- `C0 01` — constant start marker. On **iOS iAP** the bare frame begins at `01` (iAP supplies the outer
+  framing); on **RFCOMM** the `C0` lead byte is present. The inner frame is otherwise identical (§11.4).
+- `len16` — total frame length (LE), **including** `C0` and the trailing `ck`.
+- `type` — **0x03 = SYNC**, **0x02 = DATA/ACK**.
+- `flags` — **cumulative ACK**: the next `seq` the sender expects from the peer. (Everything below it is
+  acknowledged.)
+- `seq` — this frame's sequence number. SYNC is `seq = 0`; DATA frames start at `seq = 1` and increment
+  per payload‑bearing frame on each side independently.
+- `hdrCk = (256 − Σ header[0..6]) & 0xFF` — two's‑complement checksum of the 7 header bytes
+  (`C0 01 lenLo lenHi type flags seq`).
+- `ck = (256 − Σ payload) & 0xFF` — two's‑complement checksum of the payload.
 
-**Two frame shapes** (both start `C0 01 <len16>`; len includes `C0` and the trailing checksum):
-- **Control frames** — 6‑byte header `[C0, 01, len16, type, flags]` + payload + 1 checksum. Used by
-  sync (`type=0x03`) and ack (`type=0x02`). Verified live.
-- **Data frames** (`cxp_t_hdr_bld`, carry app/bonding PDUs) — 8‑byte header
-  `[C0, 01, len16, type|0x02, flags(=state+0x99), seq(=state+0x91), hdr_checksum]` + payload +
-  trailing checksum, where `hdr_checksum = cxp_t_checksum(buf, 7)` (a checksum over the first 7
-  header bytes) and `len = payload + 9`. The `seq` byte is an outgoing counter for the RTO/retransmit
-  system (`cxp_t_pkt_mngr_*`, `cxp_t_rto_*`); `type|0x02` appears to flag "ack‑required".
+**ARQ / reliability.** The transport is stop‑and‑wait in practice (lockstep request/response during the
+handshake):
+- Each side increments its own `seq` for each new payload frame; empty DATA frames (`payload len 0`) are
+  **pure ACKs** that carry only an updated `flags`.
+- A sender retransmits an unacked frame until the peer's `flags` advances past its `seq`
+  (`timeout_retry ≈ 0x2710 ms = 10 s` in the device's advertised config).
+- **SYNC** resets the sequence state. The device broadcasts SYNC ~1 Hz while idle (the transport
+  equivalent of the legacy `10/178` wake) and **stops** once the client answers.
+- The SYNC payload carries session params; ours = `01 03 01 00 04 | dc 05 (MTU 1500) | 96 00 (window
+  150) | 00 | <ms timestamp> | 00 00`; the device offers `… 10 27 (10000) ff ff …`.
 
-Reversing aid: the lib's `bl`/`blx` calls go through ARM PLT veneers; resolve a stub to its symbol with
-`GOT = stub+8 + imm(w0) + imm(w1) + (w2&0xFFF)`, then look up `GOT` in `.rel.plt`. (`tools`‑side script
-in scratchpad.) This lets every function be read with real callee names (`CXP_put_u8`, `CXP_get_u16`,
-`cxp_t_checksum`, …).
+> **Timing lesson (why it originally failed):** the outgoing scheduler gates the armed auth response on a
+> real millisecond clock, and the ARQ needs prompt ACKs. Under emulation a constant‑zero `cxp_ms_timer`
+> stalled it, and a 1 s read loop made ACKs late enough to trigger a re‑SYNC. The fix — a real monotonic
+> ms clock and a tight ~50 ms pump/ACK loop — is baked into the Swift client's `tick()` cadence.
 
-Still ahead (the hard, multi‑session core): the bonding exchange (`CXP_bonding_*`, 194‑byte state),
-ECDH P‑256 (`cxp_ecdh_*`) with commitment exchange, the passkey, CRAM, and the AES/HKDF session
-(`connext_cxp_decrypt`) — then message decode (`CXP_ID_ATTITUDE_OUT_*` for AHRS). Layering:
-`connext_cxp_*` (top/JNI) → `CXP_bonding_*` / `CXP_app_*` → `CXP_t_*` (transport).
+### 10.3 Application layer — message framing
 
-### 10.1.1 Emulating the native stack (the strategy for the crypto)
+Inside a DATA frame's payload, one or more **app messages** are concatenated:
 
-Rather than reimplement Garmin's ECDH/HKDF/CRAM/AES, we **emulate the real `libDCI_CONNEXT.so`** (mbedtls
-is statically linked into it) and bridge its byte output to the live device. `tools/gdl39/cxpemu.py`
-(Unicorn) loads the `.so`, applies ARM relocations, stubs the 72 libc imports via a trap‑page hook, and
-calls Thumb functions. Validated: `cxp_t_checksum` returns the correct frame checksums.
+```
+01 | len16 LE | type | cxpId32 LE | body…
+│    │          │      └ message id (CxpId, §10.6)
+│    │          └ 0x0c = data message, 0x02 = control/request message
+│    └ total record length (incl. this 8-byte header)
+└ record start marker
+```
 
-The stack is built by **`CXP_new(layers[], count)`** (count 1–5) from three self‑contained layer vtables
-(static data in the lib, each a 5‑function struct `{active, delete, incoming, new, outgoing}`):
-`CXP_t_layer_callbacks` (transport) → `CXP_bonding_layer_callbacks` → `CXP_app_layer_callbacks`.
-`incoming` flows up (device→app), `outgoing` flows down (app→device). Plan: construct the 3‑vtable array,
-call `CXP_new`, provide the transport's physical‑send callback (→ RFCOMM socket) and the app's
-message‑delivery callback (← decoded messages incl. attitude), then let Garmin's own code run the
-handshake against the live GDL 39.
+Multiple app messages pack into one transport DATA payload; split by walking `len16`.
 
-**Update — `connext_cxp_new` works in emulation.** Driving `connext_cxp_new` (rather than `CXP_new`)
-builds the whole stack itself from a platform ops table and returns a live instance: it allocates the
-`0x10ec` manager, runs `CXP_bonding_new` (which **generates an ECDH keypair** via mbedtls, DRBG seeded
-from an emulated `/dev/urandom`), persists bonding state to NV, and initializes the protocol/message
-layers — ~221 native calls, no faults, and remarkably only **one** platform callback was needed; libc
-stubs cover the rest. The emulator (`tools/gdl39/cxpemu.py`) adds VFP/NEON, a robust trap‑return
-(emu_stop+restart), string/mem/NV stubs, and entropy. Harness proven on the `cxp_t_checksum` oracle.
+### 10.4 The connection sequence (verified; full capture in the exchange log)
 
-### 10.1.2 The driver contract — `ConnextProtocol` (Java JNI boundary)
+Driven reactively off what the device sends. Seq/flags shown are from the live capture:
 
-The real API the app uses is the Java class `com.digcy.pilot.connext.ConnextProtocol`, whose `native`
-methods bind 1:1 to the lib's `connext_cxp_*` functions. The signatures are simple and **pull/push via
-`ByteBuffer`** — there is *no* physical‑send callback to implement:
+```
+TX  SYNC            seq0 flags1   01 03 01 00 04 dc 05 96 00 <ts>            (open transport)
+RX  SYNC            seq0 flags1   40 02 01 00 04 10 27 ff ff <ts>            (device params; hello stops)
+TX  DATA hello      seq1 flags…   app 02/cxp0  00 00 00 00 00 01 14
+RX  DATA            seq2          app 02/cxp0 + 0c/cxp0  (device asks for auth user 2)
+TX  DATA advertise  seq2          app 02/cxp0 …01 13… + 0c/cxp0  02 01 00 00 03 00 00 00 01 00 00 00
+                                                  (advertise: auth user 1, response id 3)
+RX  DATA challenge  seq3          app 0c/cxpId 0x0002  <16-byte nonce>
+TX  DATA auth-resp  seq3          app 0c/cxpId 0x0003  01 00 00 00 | MD5(token‖nonce)[16] | 78×16
+RX  DATA directory  seq4          app 0c/cxpId 0x0004 + big 0c/cxp0 capability list
+TX  DATA provision  seq4          app 02/cxp0  04 00 00 00 00
+                                + app 0c/cxp0  <directory echo>
+                                + app 0c/cxpId 0x0001  <694-byte GRM_SALT E blob>
+TX  DATA requests   seq5          app 02/cxp0  01 | <cxpId32, mode> pairs…   (request streams)
+RX  DATA stream      …            app 0c/cxpId 0x2100 attitude, 0x2200 pressure, … (5 Hz)
+```
 
-| Java `native` method | Maps to | Role |
-|---|---|---|
-| `connextNew(short[] ids, String name) → long` | `connext_cxp_new` | create instance; `ids` = subscribed message IDs, `name` = device/NV name; returns a handle |
-| `connextAdd(long h, int, int) → boolean` | `connext_cxp_add` | add/configure a connection on the handle |
-| `connextIncoming(long h, ByteBuffer)` | `connext_cxp_incoming` | **feed bytes received from the device** |
-| `connextOutgoing(long h, ByteBuffer) → int` | `connext_cxp_outgoing` | **pull bytes to send to the device** (returns length) |
-| `connextDecrypt(long h, ByteBuffer, int)` | `connext_cxp_decrypt` | decrypt a message in place |
-| `connextAuthenticate(long h, long, ByteBuffer, ByteBuffer) → boolean` | `connext_cxp_auth` | auth challenge/response |
-| `connextNotify(long h, int)` / `connextRqst(long h, int)` / `connextRqstMode(long h, int,int,int)` | `connext_cxp_notify/rqst/rqst_mode` | notify/request message streams |
-| `MathCrc32Update(byte, long)` / `MathCrc32BlkUpdate(ByteBuffer, long, long)` | — | CRC helpers |
+Every payload‑bearing device frame is answered with an ACK (`flags = next expected seq`); the device
+retransmits each step (~10 s) until acknowledged. The Swift client (`ConnextClient.swift`) keys the
+handshake off **content** (sees the challenge → sends MD5; sees the directory → sends E‑blob + requests),
+so it is tolerant of the device's retransmits and ordering.
 
-So the loop is: `h = connextNew(ids, name)` → `connextAdd(h, …)` → then pump
-`connextOutgoing(h, buf)` to the socket and `connextIncoming(h, deviceBytes)` back in, and the lib runs
-`sync → bonding → ECDH → AES` internally; decoded messages (incl. `ConnextMessageAHRS`) come back out.
-This is exactly what the emulator will drive against the live RFCOMM channel (the JNI wrapper lib that
-translates `ByteBuffer`→`(ptr,len)` is what the emulator replaces).
+### 10.5 Authentication (`CXP_ID_AUTH_*`)
 
-### 10.2 Attitude message — `ConnextMessageAHRS` (decompiled from Java)
+```
+authUser      cxpId 0x0001   host advertises the licensed user id (1) and presents the E/GRM_SALT blob
+authChallenge cxpId 0x0002   device → host: 16-byte random nonce
+authResponse  cxpId 0x0003   host → device: 01 00 00 00 | MD5(token[48] ‖ challenge[16]) | 0x78 × 16
+```
 
-The application messages are serialized/parsed in Java (`com.digcy.pilot.connext.messages.*`), decoded
-here with `androguard`. The AHRS/attitude message (`CXP_ID_ATTITUDE_OUT_5HZ/10HZ`) carries:
+The MD5 is over the 48‑byte token concatenated with the 16‑byte challenge. The trailing sixteen `0x78`
+bytes are fixed padding observed on the wire. Once accepted, the device sends its capability directory and
+honors stream requests.
 
-| Field | Type | Notes |
-|---|---|---|
-| `roll`, `pitch` | int16 | radians via `RADIAN_TO_S16_SCALE_FACTOR` (S16 ↔ radians) |
-| `trnRte` (turn rate) | int16 | `TURN_RATE_SCALE_FACTOR` |
-| `trkAngHdg` (track angle / heading) | int16 | validity + "true track" vs "mag heading" in status bits |
-| `latBdyAcc`, `norBdyAcc` (body accel) | int16 | `ACCELERATION_SCALE_FACTOR` |
-| `stsVal` (status word) | bitfield | `MASK_ROLL_VALID`, `MASK_PITCH_VALID`, `MASK_TRACK_ANGLE_VALID`, `MASK_TURN_RATE_VALID`, `MASK_MAG_HEADING`, `MASK_NO_GPS`, `MASK_GPS_INVALID`, `MASK_HW_FAIL`, `MASK_SOLUTION_COASTING`, body-accel-valid bits |
-| `attiStg`, `attiStgCmp` | int | alignment stage + percent complete |
+### 10.6 Stream catalog — what data is available (`CxpId` dictionary)
 
-Parser entry points: `connextRead(ByteBuffer)` / `deserializeMessageFromBuffer(InputStream)`; getters
-`getRoll()/getPitch()/getTurnRate()/getTrackAngleHeading()/…` return scaled floats. So once the AES
-session delivers an attitude message, pitch/roll/turn‑rate decode directly. (Every other message type —
-GPS, traffic, weather — has an equivalent `ConnextMessage*` class recoverable the same way.)
+Message ids are 32‑bit. Each stream is requested with a **mode**: `0 = off`, `1 = periodic`,
+`2 = on request`, `3 = continuous`. (`libDCI_CONNEXT.so` enumerates **185+** `CXP_ID_*` ids; the ones
+relevant to a GDL 39 3D and implemented/known here:)
 
-### 10.3 Bonding sequence & the passkey question
+| CxpId | Name | Payload | Status |
+|---|---|---|---|
+| `0x0001` | AUTH_USER | license user + GRM_SALT blob | used in auth |
+| `0x0002` | AUTH_CHALLENGE | 16‑byte nonce | used in auth |
+| `0x0003` | AUTH_RESPONSE | MD5 digest | used in auth |
+| `0x1000` | PRODUCT_DATA | device product/ident | requestable |
+| `0x2000` | GPS **GPGGA** (1 Hz) | NMEA‑derived position/fix | GPS |
+| `0x2002` | GPS **GPRMC** (1 Hz) | NMEA‑derived speed/track/date | GPS |
+| `0x2004` | GPS **GPGSA** (1 Hz) | satellites / DOP | GPS |
+| `0x2010` | GPS **PVT** | binary position/velocity/time | GPS |
+| `0x2100` | **ATTITUDE_OUT_5HZ** | AHRS, 16 bytes (§10.7) | **decoded** |
+| `0x2101` | **ATTITUDE_OUT_10HZ** | AHRS, 16 bytes (§10.7) | **decoded** |
+| `0x2110` | ATTITUDE_SOURCE | AHRS source/health | known |
+| `0x2200` | **PRESSURE_ALT** | float32 LE, feet (§10.8) | **decoded** |
+| `0x2201` | BARO | barometric setting / pressure | known |
+| `0x3000` | **ADS‑B TRAFFIC** (filtered) | traffic targets | known |
+| `0x3001` | ADS‑B TRAFFIC (unfiltered) | all targets | known |
+| `0x3010` | **FIS‑B UPLINK** | raw FIS‑B frames → **METARs, TAFs, NOTAMs, AIRMET/SIGMET, PIREP, winds aloft, NEXRAD** | known |
 
-Where the two layers live:
-- **Native** (`libDCI_CONNEXT.so`): the transport (`cxp_t_*`), bonding (`CXP_bonding_*`), ECDH
-  (`cxp_ecdh_*`), and the AES/HKDF session (`connext_cxp_*`, mbedtls). This is the hard, stripped‑ARM
-  part.
-- **Java** (`com.digcy.pilot.connext.*`): connectivity (`BluetoothChatService`, `BLEConnectionManager`),
-  device/session management, and application‑message serialize/parse (`ConnextMessage*`). Readable via
-  `androguard`.
+So the full FIS‑B weather set — **METARs**, TAFs, PIREPs, AIRMETs/SIGMETs, NOTAMs/TFRs, winds aloft and
+NEXRAD radar — arrives over Connext as **FIS‑B uplink frames (`0x3010`)**, the same products the legacy
+channel exposes as `/RAM/` files (§8–§9.4); they are reassembled/decoded by the same FIS‑B logic. Traffic
+(`0x3000`) and GPS (`0x2000`/`0x2002`) likewise mirror the legacy content. Attitude (`0x2100`/`0x2101`) is
+**Connext‑only** — the legacy channel has no AHRS.
 
-Bonding sequence (from the Stratux #75 reverse‑engineers + the native symbol names):
-1. Establish transport & negotiate parameters (max frame size, etc.) — this is the `cxp_t` sync the
-   `id=0x03` hello drives.
-2. **Exchange UUIDs** — each side's identifier (`CXP_bonding_get_our_uuid`, `..._get_bonded_uuid`).
-3. **ECDH P‑256** with a commitment exchange (`cxp_ecdh_get_commitment` before `..._get_pubkey`).
-4. **Passkey** — a 6‑digit numeric compare (`cb_cxp_bonding_verification(state, uuid, uint32)`).
-   **Open question / promising lead:** a Stratux RE (zyv) believes the passkey "is only used if not
-   already taken care of by the physical layer." Over **classic Bluetooth RFCOMM** the BT pairing may
-   already satisfy it, so this step could be a **no‑op on the PC/WSL channel** — to be confirmed live.
-5. **CRAM** (challenge/response) and **establish the symmetric AES key** — bonding complete; UUID
-   persisted (`CXP_bonding_get_all_bonded_uuids`, the bonding file).
-6. Application messages flow, AES‑encrypted and optionally zlib‑compressed.
+### 10.7 Attitude message — `ConnextMessageAHRS` (`0x2100` / `0x2101`), **decoded & verified**
 
-Development approach: build and verify this in Python against the live RFCOMM channel (§11.4), deriving
-every sent byte from the lib's logic — not fuzzing — then port the verified client to Swift.
+16‑byte body, all little‑endian. Field order and scale factors recovered from the Java
+`com.digcy.pilot.connext.messages.*` classes and verified against live frames:
 
-### 10.3.1 Emulated full stack (2026‑12‑04)
+| Off | Field | Type | Decode |
+|---|---|---|---|
+| 0 | `attiStg` | u8 | AHRS alignment stage |
+| 1 | `attiStgCmp` | u8 | alignment % complete (100 = converged) |
+| 2 | `stsVal` | u16 | status/validity bitfield (below) |
+| 4 | `trkAngHdg` | i16 | heading/track = `× 9.587379924285257e‑05 rad` → deg |
+| 6 | `pitch` | i16 | `× 9.587379924285257e‑05 rad` → deg |
+| 8 | `roll` | i16 | `× 9.587379924285257e‑05 rad` → deg |
+| 10 | `latBdyAcc` | i16 | `× 0.009999999776482582` g |
+| 12 | `norBdyAcc` | i16 | `× 0.009999999776482582` g |
+| 14 | `trnRte` | i16 | `× 1/1024` °/s |
 
-Driving `connext_cxp_new` under the Unicorn harness (`tools/gdl39/cxpemu.py`) now builds the **complete
-three‑layer CXP** — app + bonding + transport — provided the platform ops callbacks return the right
-values: `ops[0x2ac] → 6` and `ops[0x2e8] → a 12‑byte transport‑config struct`
-`{u8@0,u8@2,u8@4, u16@6,u16@8,u16@0xa}` = `{packets_out, retry, cumul_ack, packet_size, timeout_retry,
-timeout_cack}`. With those, `connext_cxp_new → CXP_new` builds and chains:
+Scale‑factor provenance: `RADIAN_TO_S16_SCALE_FACTOR` (radians/count), `ACCELERATION_SCALE_FACTOR`
+(float `0x3C25EC8A`), `TURN_RATE_SCALE_FACTOR` (float `0x3A800000` = 1/1024).
 
-| idx | layer | vtable |
-|----|-------|--------|
-| 0 | app | `CXP_app_layer_callbacks` (data = cxp) |
-| 1 | bonding | `CXP_bonding_layer_callbacks` (ECDH keypair generated) |
-| 2 | transport | `CXP_t_layer_callbacks` (`CXP_t_new`, physical callbacks at `phys_ops[0]` offsets 0/8/0x10) |
+**Status bits (`stsVal`):** `0x0001 TRACK_VALID`, `0x0002 PITCH_VALID`, `0x0004 ROLL_VALID`,
+`0x0008 LAT_ACCEL_VALID`, `0x0010 NOR_ACCEL_VALID`, `0x0020 TURN_RATE_VALID`, `0x0040 HW_FAIL`,
+`0x0080 MAG_INVALID`, `0x0100 NO_GPS`, `0x0200 GPS_INVALID`, `0x0400 SOLUTION_COASTING`,
+`0x0800 TRUE_TRACK`, `0x1000 MAG_HEADING`.
 
-`CXP_bonding_get_our_uuid` returns a real 16‑byte client UUID. Message I/O is a 16‑byte `CXP_msg`
-`{cur, base, end, flags}` (`CXP_msg_init`); `CXP_outgoing(cxp, msg)` drains the top layer into the buffer.
-Subscriptions go through `connext_cxp_add(cxp, _, _, _, cxpId, rate)` (6‑arg; `cxpId ≥ 0x1000`), e.g.
-`CXP_ID_ATTITUDE_OUT_10HZ = 0x2101`.
+Verified decode (unit sitting flat, converged): stage 3, 100 %, pitch ≈ 0.22°, roll ≈ 0.07°, heading
+≈ 79.53°, turn rate 0, all‑valid — matches the frame byte‑for‑byte (selftest in `main.swift`).
 
-### 10.3.2 Live transport handshake — **verified against the GDL 39** (2026‑12‑04)
+### 10.8 Pressure altitude (`0x2200`), **decoded**
 
-Tool: `tools/gdl39/live_handshake.py`. The device idles, broadcasting its sync (`id=0x03`) ~1 Hz. The
-handshake that advances it, sending only lib‑derived frames:
+Body = a single **float32 little‑endian in feet**. (Verified: `D6 9F 96 43` → 301.25 ft.) `BARO`
+(`0x2201`) carries the barometric setting/pressure (not yet decoded).
 
-1. **→ our sync** `c0 01 16 00 03 01 00 25 40 02 01 00 04 10 27 ff ff 00 00 00 00 84` — device **instantly
-   replies** transport ACK `c0 01 08 00 02 02 01 32` and **stops broadcasting the hello**.
-2. **→ our ACK** `c0 01 08 00 02 02 01 32` — device then sends a transport **data frame carrying the
-   bonding layer's first message**:
-   ```
-   c0 01 18 00 02 02 01 22 | 01 0f 00 02 00 00 00 00 00 00 00 00 00 01 14 | d9
-   └ 8-byte data header ───┘ └──── 15-byte bonding payload ────────────┘ └ck┘
-   ```
-   Header: `[C0 01 | len=0x18 | type=0x02 | flags=0x02 | seq=0x01 | hdrck=0x22]` where
-   `0x22 = cxp_t_checksum(first 7 bytes)` ✓. The device **retransmits this every ~10 s**
-   (= `timeout_retry` 0x2710 ms) until we ACK its sequence and respond — i.e. the device is now driving
-   the **bonding** exchange. (The 15‑byte payload is an early bonding stage — too short for a P‑256
-   pubkey.)
+### 10.9 GPS / traffic / weather over Connext
 
-**Endgame:** bridge the emulated full stack's `CXP_incoming` (feed received frames) / `CXP_outgoing`
-(drain to socket) to the live RFCOMM socket, so Garmin's own transport + bonding + ECDH + AES code drives
-the real device (handling acks/sequencing itself). That avoids hand‑rolling the fragile transport
-sequencing.
+- **GPS** (`0x2000`/`0x2002`/`0x2004`): the same position/velocity/track/date the legacy NMEA path
+  provides (§9.1); feed into the app's position source exactly like the legacy fix.
+- **Traffic** (`0x3000`): ADS‑B/TIS‑B targets — same semantics as the legacy `/RAM/TRAFFIC_STATE`
+  decode (§9.2).
+- **Weather** (`0x3010`): FIS‑B uplink frames reassemble into the products in §9.4 (METAR/TAF/etc.).
+
+AeroPulse currently decodes attitude and pressure from Connext; GPS, traffic and FIS‑B decode reuse the
+existing legacy decoders once the corresponding `ConnextMessage*` bodies are mapped (straightforward — the
+field layouts match the legacy binary structures).
+
+### 10.10 The ECDH / AES bonding path — present in the lib, **not required here**
+
+`libDCI_CONNEXT.so` does contain a full commitment‑based **ECDH on NIST P‑256** (`cxp_ecdh_*`,
+`mbedtls_ecp_group_load(grp, 3=secp256r1,…)`), a **6‑digit numeric passkey**
+(`cb_cxp_bonding_verification`), CRAM, and an **AES/HKDF** session (`connext_cxp_*`, mbedtls) with persisted
+bonded‑device UUIDs. That is the **device‑pairing path Garmin Pilot uses** for first‑party bonding. On this
+GDL 39 3D it is **not** what gates third‑party data: the licensed‑host **MD5** auth (§10.5) is a separate,
+simpler app‑layer mechanism, and the sensor messages ride **unencrypted**. We confirmed this by decoding
+live plaintext attitude/pressure with no decrypt step. (A Stratux reverse‑engineer's note that the passkey
+"is only used if not already taken care of by the physical layer" fits: over an already‑paired Bluetooth
+link the heavyweight bonding is bypassed for licensed hosts.)
+
+*History:* an earlier plan emulated the native stack (Unicorn, `cxpemu.py`) to let Garmin's own ECDH/AES
+code run the handshake. That work (and the `connext_cxp_new`/`CXP_new` three‑layer analysis) confirmed the
+transport and framing, but once the MD5 licensed‑host path was found it proved unnecessary for reading
+data — the Swift client reimplements only transport + MD5 + message framing. The emulation notes remain in
+`GDL39-Bonding-ECDH-notes.md` for reference.
+
+### 10.11 Implementation & tools
+
+| Piece | Where |
+|---|---|
+| Framing, checksums, MD5, auth, attitude/pressure decode | `Sources/ConnextProtocol.swift` |
+| Session state machine (ARQ + handshake + requests) | `Sources/ConnextClient.swift` |
+| Embedded credential (token, E‑blob, userId) | `Sources/ConnextCredential.swift` |
+| iOS `EASession` wiring, publish/log decoded data | `Sources/GDL39Manager.swift` |
+| Live UI + exportable decoded stream | `Sources/GDL39View.swift` (`ConnextStreamView`) |
+| Python reference client (proved live) | `tools/gdl39/live_data.py`, `capture_exchange.py` |
+| Full annotated wire capture | `docs/GDL39-Connext-exchange.log` |
+| Selftest vectors (CI) | `tools/selftest/main.swift` |
+
+**Verification status:** transport framing + checksums, MD5 auth (on‑wire match), and attitude/pressure
+decode are all verified live over **RFCOMM** (WSL) and covered by CI selftests. The same inner frames are
+expected over **iOS iAP** (§11.4); end‑to‑end iOS streaming is pending on‑device confirmation of the Swift
+client (the device sleeps between sessions, so it needs a power‑cycle per test).
 
 ---
 
@@ -689,13 +716,16 @@ GDL 39 firmware updates over Bluetooth were historically **unauthenticated** (CC
 "A Security Analysis of an In‑Cockpit…"). **Never send the device unknown/fuzzed commands.** Only
 the documented, verified handshake packets above are safe.
 
-### 11.3 Verified device values (2026‑12‑04)
+### 11.3 Verified device values (2026‑12‑04/05)
 - System Software **4.81**, ATmega **232**, MT3329 GPS **2.70**
 - Serial / unit id **3930203707**
 - SPP on `COM5`, Garmin Bluetooth VID `0x0087`, MAC `14:8F:21:A2:87:4D`
-- No attitude on the legacy channel (Connext only).
+- Connext RFCOMM service UUID `58e1f790-aa26-11e3-a5e2-0800200c9a66`; iAP protocol `com.garmin.connext`.
+- **Attitude is Connext‑only** (not on the legacy channel). Verified live over Connext: 5 Hz AHRS +
+  pressure altitude, MD5 auth accepted, data in clear (§10).
 
 ---
 
-*See `GDL39Protocol.swift` / `GDL39Manager.swift` (AeroPulse) and `tools/gdl39/` (Python) for the
-reference implementations.*
+*See `GDL39Protocol.swift` / `GDL39Manager.swift` (legacy) and `ConnextProtocol.swift` /
+`ConnextClient.swift` / `ConnextCredential.swift` (Connext) in AeroPulse, and `tools/gdl39/` (Python) for
+the reference implementations.*
