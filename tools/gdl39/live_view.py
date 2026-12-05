@@ -275,11 +275,14 @@ def render(st):
     n = max(len(left), len(right))
     left += [""] * (n - len(left))
     right += [""] * (n - len(right))
-    buf = [ESC + "[H" + ESC + "[2J"]
-    buf.append("  GDL 39 Connext live dashboard".ljust(W + 4) + "   " + time.strftime("%Y-%m-%d %H:%M:%S"))
+    # Redraw in place to avoid flicker: home the cursor (no full-screen clear, which would blank the
+    # screen for a frame), erase each line to its end as we overwrite it (ESC[K), then erase any leftover
+    # lines below (ESC[J). This overwrites the previous frame with no blank-then-fill flash.
+    lines = ["  GDL 39 Connext live dashboard".ljust(W + 4) + "   " + time.strftime("%Y-%m-%d %H:%M:%S")]
     for lrow, rrow in zip(left, right):
-        buf.append(lrow.ljust(W + 2) + "   " + rrow)
-    sys.stdout.write("\n".join(buf) + "\n")
+        lines.append(lrow.ljust(W + 2) + "   " + rrow)
+    EOL = ESC + "[K"
+    sys.stdout.write(ESC + "[H" + (EOL + "\n").join(lines) + EOL + ESC + "[J")
     sys.stdout.flush()
 
 
