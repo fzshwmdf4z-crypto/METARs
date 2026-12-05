@@ -13,6 +13,7 @@ write = [buf,buf,buf,buf+cap]; msg[8] is a decrementing count on read / an advan
 write cursor on write.
 """
 import struct
+import time
 import cxpemu
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_MEM_FETCH_UNMAPPED
 from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R1
@@ -59,6 +60,21 @@ class ConnextStack:
                 else:
                     e.native_return(e.malloc(0x200))
         mu.hook_add(UC_HOOK_CODE, ops_hook)
+
+        # cxp_ms_timer is defined in the lib but reads a platform time callback that
+        # is never registered under emulation, so it returns a constant (~0). That
+        # stalls the outgoing scheduler: cxp_auth_chck_data(AUTH_RESPONSE) returns
+        # cxp_ms_timer() when the response is armed, and cxp_app_ctrl_read compares
+        # that timer to decide the message is due -- a constant 0 is never "due".
+        # Intercept it and return a real monotonic millisecond clock so the library's
+        # scheduling and retransmit timing run in real time against the live device.
+        self._t0 = time.time()
+        mst = e.addr_of.get('cxp_ms_timer')
+        if mst is not None:
+            def ms_hook(mu, a, size, u, _t=mst & ~1):
+                if a == _t:
+                    e.native_return(int((time.time() - self._t0) * 1000) & 0xffffffff)
+            mu.hook_add(UC_HOOK_CODE, ms_hook)
 
         def cap_hook(mu, a, size, u):
             if self._cap_on[0] and a < 0x50000000:

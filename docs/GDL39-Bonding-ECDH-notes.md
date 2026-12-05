@@ -359,3 +359,41 @@ remaining step between the current state (auth recognized by the device) and liv
 Only transport frames and bonding payloads produced by the real library code
 (under emulation) are transmitted. No app-layer `CXP_ID_*` command is ever sent;
 the device is never fuzzed. Firmware/settings command IDs are off-limits.
+
+## AUTH SOLVED — the emulated clock was the blocker (2026-12-05)
+
+Live tracing of the auth-stream functions revealed the exact mechanism, and the final
+blocker was a stubbed clock, not the crypto:
+
+* Incoming challenge path (through the transport cascade): `cxp_app_fm_in_begin` →
+  `cxp_auth_open(mode=2)` → `cxp_app_fm_in` → `cxp_auth_write(challenge, 16B)` →
+  `cxp_auth_close`. The mode-2 `close` sets `session[0] |= 0x10` (the "response armed" bit).
+* `cxp_auth_chck_data(cxp, id=3)` returns `cxp_ms_timer()` **iff** `session[0]` bit 0x10 is set
+  (then clears it). The outgoing scheduler `cxp_app_ctrl_read` compares that timer
+  (`cmp r0,r1; bls skip`) to decide the AUTH_RESPONSE is due.
+* **Root cause:** `cxp_ms_timer` (lib fn @0x44b18) reads a platform time callback that is never
+  registered under emulation, so it returned a constant ~0. With the armed timer == 0, the
+  scheduler's `bls` always skipped the response — so `cxp_auth_read` was never called and no
+  response was emitted, even though everything else was correct.
+* **Fix:** intercept `cxp_ms_timer` in `ConnextStack` and return a real monotonic millisecond
+  clock. Immediately after, the full outgoing path fired:
+  `cxp_auth_open(mode=3)` → `cxp_MD5_*` → `cxp_auth_read` → `cxp_auth_close`.
+
+### AUTH_RESPONSE algorithm (for the Swift port)
+The response is **MD5-based**, two rounds, keyed by the 48-byte app token:
+```
+h1 = MD5( token[0:0x30] ‖ challenge[0:0x10] )     # -> 16B
+response/next = MD5( token[0:0x30] ‖ h1[0:0x10] ) # second round
+```
+(No AES/ECDH; the 694-byte "GRM_SALT" E blob is held by the session but the hashed input is
+token+challenge.) After the response is sent, the device accepts auth: **all seven stream
+requests (`CXP_app_rqst[_mode]`) returned 1** — PRODUCT_DATA, GPGGA, GPRMC, ATTITUDE,
+PRESSURE_ALT, ADSB_TRAFFIC, FISB_UPLINK — and the device sent its full capability directory
+(`01 0d …` lists every supported cxpId: the 0x10xx product, 0x20xx GPS family, 0x2100/0x2101
+attitude, 0x2200 pressure, 0x3000/0x3001 traffic, 0x3010 FIS-B).
+
+### Still to confirm
+Actual sensor DATA frames are not yet streaming (50s run saw only control frames: challenges,
+directory, hello). Next: verify the AUTH_RESPONSE and the data-request messages are actually
+transmitted on the wire and accepted (the device still periodically re-challenges); attitude
+(0x2100) and pressure (0x2200) should stream even indoors once requests take effect.
