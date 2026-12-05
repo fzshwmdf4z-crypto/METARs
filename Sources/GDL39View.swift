@@ -77,6 +77,7 @@ struct GDL39View: View {
             }
 
             Section {
+                Toggle("Use GDL 39 AHRS for attitude & heading", isOn: $gdl.useAHRS)
                 row("Status", gdl.connextStreaming ? "Streaming" : (gdl.connextAuthenticated ? "Authenticated" : "—"))
                 if let a = gdl.attitude {
                     row("Roll", String(format: "%+.1f°", a.rollDeg))
@@ -100,10 +101,11 @@ struct GDL39View: View {
             } header: {
                 Text("Attitude & sensors (Connext)")
             } footer: {
-                Text("Live AHRS, pressure altitude and GPS over Garmin Connext. Attitude is advisory only — not certified and not for use as a primary flight instrument.")
+                Text("With “Use GDL 39 AHRS” on, the attitude indicator and HSI use the GDL 39’s pitch, roll, heading, slip and pressure altitude instead of the phone’s sensors. Advisory only — not certified and not for use as a primary flight instrument.")
             }
 
             Section {
+                Toggle("Show GDL 39 traffic on the map", isOn: $gdl.useTraffic)
                 row("Targets", "\(gdl.targets.count) (\(gdl.targets.filter(\.isTISB).count) TIS-B)")
                 if let t = gdl.lastTraffic { row("Updated", t.formatted(date: .omitted, time: .standard)) }
                 if let g = gdl.groundStations { row("FIS-B ground stations", "\(g)") }
@@ -120,10 +122,11 @@ struct GDL39View: View {
             } header: {
                 Text("Traffic (ADS-B / TIS-B)")
             } footer: {
-                Text("Traffic appears on the Map tab while connected (☰ Show → ADS-B traffic).")
+                Text("When on, ADS-B/TIS-B targets from the GDL 39 are shown on the Map tab (☰ Show → ADS-B traffic) in place of internet traffic. Connext traffic decode is new and not yet confirmed against live targets.")
             }
 
             Section {
+                Toggle("Use GDL 39 FIS-B weather", isOn: $gdl.useWeather)
                 ForEach(GDL39Manager.fisbFiles, id: \.type) { f in
                     NavigationLink {
                         FISBTextView(title: f.title, lines: gdl.fisbText[f.title] ?? [], updated: gdl.fisbUpdated[f.title])
@@ -133,6 +136,13 @@ struct GDL39View: View {
                             Spacer()
                             Text(gdl.fisbText[f.title].map { "\($0.count)" } ?? "—").foregroundStyle(.secondary)
                         }
+                    }
+                }
+                if let runs = gdl.fisbText["FIS-B (Connext)"] {
+                    NavigationLink {
+                        FISBTextView(title: "FIS-B (Connext)", lines: runs, updated: gdl.fisbUpdated["FIS-B (Connext)"])
+                    } label: {
+                        HStack { Text("FIS-B (Connext)"); Spacer(); Text("\(runs.count)").foregroundStyle(.secondary) }
                     }
                 }
             } header: {

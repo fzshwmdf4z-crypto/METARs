@@ -55,6 +55,12 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     /// Last thing the Connect button did, shown under it so every tap has visible feedback.
     @Published private(set) var lastAttempt: String?
     @AppStorage("gdlUseGPS") var useGPS = true
+    /// Use the GDL 39's AHRS (attitude/heading) for the AI and HSI instead of the phone's sensors.
+    @AppStorage("gdlUseAHRS") var useAHRS = false
+    /// Show the GDL 39's ADS-B/TIS-B traffic on the map (instead of internet ADS-B).
+    @AppStorage("gdlUseTraffic") var useTraffic = true
+    /// Use the GDL 39's FIS-B weather (instead of / in addition to internet weather).
+    @AppStorage("gdlUseWeather") var useWeather = true
     /// Connect by itself whenever iOS reports the GDL 39 (app launch, or when it comes in range).
     @AppStorage("gdlAutoConnect") var autoConnect = true
     private var userDisconnected = false   // suppress auto-connect after the user taps Disconnect
@@ -542,8 +548,16 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
 
     private func handleNMEA(_ m: [UInt8]) {
         guard let s = String(bytes: m.filter { $0 >= 32 && $0 < 127 }, encoding: .ascii) else { return }
-        for sentence in s.components(separatedBy: "$").filter({ !$0.isEmpty }) {
-            GDL39.parseNMEA("$" + sentence, into: &fix)
+        ingestNMEA([s])
+    }
+
+    /// Parse one or more NMEA sentences (legacy `0_307` buffer or Connext GPGGA/GPRMC/GPGSA) into the fix
+    /// and, when the GDL 39 GPS is selected, push the position to the shared tracker.
+    private func ingestNMEA(_ sentences: [String]) {
+        for s in sentences {
+            for sentence in s.components(separatedBy: "$").filter({ !$0.isEmpty }) {
+                GDL39.parseNMEA("$" + sentence, into: &fix)
+            }
         }
         guard let lat = fix.lat, let lon = fix.lon, (fix.quality ?? 1) > 0 else { return }
         lastFix = Date()
@@ -566,11 +580,35 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             logData(String(format: "ATT  roll %+6.1f°  pitch %+6.1f°  hdg %5.1f°  turn %+5.1f°/s  accel(n %+.2f lat %+.2f)  conv %d%%  valid[%@%@%@]",
                            a.rollDeg, a.pitchDeg, a.headingDeg, a.turnRateDegPerSec, a.normalAccel, a.lateralAccel,
                            Int(a.stagePercent), a.rollValid ? "R" : "-", a.pitchValid ? "P" : "-", a.trackValid ? "H" : "-"))
+            if useAHRS { AttitudeStore.shared.setGDLAttitude(a) }
         }
         if let p = o.pressureAltFeet {
             pressureAltFeet = p; lastPressure = Date()
             connextMessageCounts["PRESSURE", default: 0] += 1
             logData(String(format: "PRES alt %d ft", Int(p)))
+            if useAHRS { AttitudeStore.shared.setGDLBaroAltFeet(Double(p)) }
+        }
+        // GPS (plain NMEA over Connext). Makes "Use GDL 39 GPS" work on iOS, where there is no legacy path.
+        if !o.nmea.isEmpty {
+            connextMessageCounts["GPS", default: 0] += 1
+            ingestNMEA(o.nmea)
+        }
+        // ADS-B/TIS-B traffic (cxp 0x3000). The Connext body layout is not yet confirmed against live
+        // traffic, so decode best-effort and keep the raw bytes in the capture log for refinement.
+        for body in o.trafficBodies {
+            connextMessageCounts["TRAFFIC", default: 0] += 1
+            AppLog.shared.log("CXTRAFFIC", body.map { String(format: "%02x", $0) }.joined())
+            if let t = GDL39.parseTraffic(body) {
+                let good = t.targets.filter { abs($0.lat) > 0.01 || abs($0.lon) > 0.01 }
+                if !good.isEmpty { targets = good; lastTraffic = Date() }
+            }
+        }
+        // FIS-B weather uplink (cxp 0x3010). Likewise best-effort until confirmed against live reception.
+        for body in o.fisbBodies {
+            connextMessageCounts["FISB", default: 0] += 1
+            AppLog.shared.log("CXFISB", body.map { String(format: "%02x", $0) }.joined())
+            let runs = GDL39.textRuns(fromSegmented: body)
+            if !runs.isEmpty { fisbText["FIS-B (Connext)"] = runs; fisbUpdated["FIS-B (Connext)"] = Date() }
         }
         if o.streaming, !connextStreaming {
             connextStreaming = true
@@ -605,6 +643,10 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if connextMode {
                 applyConnext(connext.tick())        // retransmit unacked frames / nudge the queue
+                // Revert the AI/HSI to phone sensors if the AHRS switch is off or attitude has gone stale.
+                if !useAHRS || (lastAttitude.map { Date().timeIntervalSince($0) > 3 } ?? true) {
+                    AttitudeStore.shared.clearGDL()
+                }
                 if !connextStreaming, Date().timeIntervalSince(handshakeStarted) > 30 {
                     disconnect(reason: "Connext handshake didn't complete (no data stream). Power-cycle the GDL 39 and tap Retry; close any other app (Garmin Pilot, FltPlan Go) that may be using it.")
                     lastAttempt = "\(Date().formatted(date: .omitted, time: .standard)): Connext handshake timed out"

@@ -99,11 +99,13 @@ struct HSIView: View {
     @ObservedObject private var app = AppState.shared
     @ObservedObject private var tracker = LocationTracker.shared
     @ObservedObject private var nav = HSINav.shared
+    @ObservedObject private var att = AttitudeStore.shared
 
     private let magenta = Color(uiColor: AeroColor.magenta)
 
-    /// Phone compass (magnetic); GPS track when the compass isn't available and you're moving.
+    /// GDL 39 AHRS heading when active; otherwise the phone compass (magnetic), then GPS track.
     private var heading: (value: Double, source: String)? {
+        if let g = att.gdlHeadingMag { return (g, "GDL 39") }
         if let m = tracker.magneticHeading { return (m, "COMPASS") }
         if let l = tracker.location, l.speed > 2.5, l.course >= 0 {
             let mv = Double(AeroStore.shared.magVar(near: l.coordinate) ?? 0)

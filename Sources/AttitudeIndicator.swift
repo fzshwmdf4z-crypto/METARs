@@ -24,6 +24,14 @@ final class AttitudeStore: ObservableObject {
         didSet { UserDefaults.standard.set(manualAltimeter, forKey: "aiManualAltimeter"); applyAltimeter() }
     }
 
+    // MARK: GDL 39 (Connext) AHRS source
+    /// True while the GDL 39's AHRS is driving pitch/roll/slip/heading (set by GDL39Manager when its
+    /// "Use GDL 39 AHRS" switch is on and attitude is streaming). The phone sensors are suppressed.
+    @Published private(set) var gdlActive = false
+    /// GDL 39 heading, true/magnetic degrees (whichever the device reports); nil when not available.
+    @Published private(set) var gdlHeadingTrue: Double?
+    @Published private(set) var gdlHeadingMag: Double?
+
     private let motion = CMMotionManager()
     private let altimeter = CMAltimeter()
     private var users = 0
@@ -93,8 +101,45 @@ final class AttitudeStore: ObservableObject {
         sensorRoll = atan2(gy, gz) * 180 / .pi
         // Specific force sideways: in a coordinated turn it's ~0; skid/slip pushes the ball.
         let lateral = ((g + user) * r).sum()
-        slip = slip * 0.85 + lateral * 0.15
-        if !useGPSAttitude { pitch = sensorPitch; roll = sensorRoll }
+        if !gdlActive {                     // GDL 39 AHRS, when active, owns pitch/roll/slip
+            slip = slip * 0.85 + lateral * 0.15
+            if !useGPSAttitude { pitch = sensorPitch; roll = sensorRoll }
+        }
+    }
+
+    /// Feed one GDL 39 attitude frame. Overrides the phone's pitch/roll/slip and heading.
+    func setGDLAttitude(_ a: Connext.Attitude) {
+        gdlActive = true
+        sensorsOK = true
+        if a.rollValid { roll = a.rollDeg }
+        if a.pitchValid { pitch = a.pitchDeg }
+        slip = -a.lateralAccel              // lateral body accel (g) → inclinometer ball (+ = right)
+        if a.trackValid {
+            let h = (a.headingDeg + 360).truncatingRemainder(dividingBy: 360)
+            if a.magneticHeading { gdlHeadingMag = h; gdlHeadingTrue = nil }
+            else { gdlHeadingTrue = h; gdlHeadingMag = nil }
+        }
+    }
+
+    /// Feed one GDL 39 pressure-altitude frame (feet @ 29.92). Corrected to the current altimeter setting.
+    func setGDLBaroAltFeet(_ pressureAltFeet: Double) {
+        guard gdlActive else { return }
+        let indicated = pressureAltFeet + (altimeterInHg - 29.92) * 1000
+        baroAltFt = indicated
+        let now = Date()
+        altHistory.append((now, indicated))
+        altHistory.removeAll { now.timeIntervalSince($0.0) > 3 }
+        if let first = altHistory.first, now.timeIntervalSince(first.0) > 1 {
+            vsFPM = (indicated - first.1) / now.timeIntervalSince(first.0) * 60
+        }
+    }
+
+    /// Stop using the GDL 39 AHRS; phone sensors resume on the next update.
+    func clearGDL() {
+        guard gdlActive else { return }
+        gdlActive = false
+        gdlHeadingTrue = nil; gdlHeadingMag = nil
+        altHistory.removeAll()
     }
 
     private func handlePressure(_ kPa: Double) {
@@ -103,6 +148,7 @@ final class AttitudeStore: ObservableObject {
     }
 
     private func updateBaro() {
+        guard !gdlActive else { return }    // GDL 39 pressure altitude is driving baroAltFt
         guard let p = pressureKPa else { return }
         let hPa = p * 10, set = altimeterInHg * 33.8639
         let alt = (1 - pow(hPa / set, 0.190284)) * 145_366.45
@@ -136,7 +182,7 @@ final class AttitudeStore: ObservableObject {
             altHistory.removeAll { now.timeIntervalSince($0.0) > 6 }
             if let first = altHistory.first, now.timeIntervalSince(first.0) > 2 { vsFPM = (alt - first.1) / now.timeIntervalSince(first.0) * 60 }
         }
-        if useGPSAttitude {
+        if useGPSAttitude && !gdlActive {
             let v = gsKt * 0.514_444
             roll = gsKt > 30 ? atan(v * turnRate * .pi / 180 / 9.81) * 180 / .pi : 0
             pitch = gsKt > 30 ? atan((vsFPM ?? 0) / (gsKt * 101.27)) * 180 / .pi : 0
@@ -355,7 +401,7 @@ struct AttitudeIndicatorView: View {
 
         // HITS pathway boxes along the route, ahead of you.
         if showBoxes, let st, let p = tracker.location?.coordinate, let alt = altitude?.ft {
-            let hdgTrue = (tracker.heading ?? (tracker.location?.course ?? 0))
+            let hdgTrue = (att.gdlHeadingTrue ?? tracker.heading ?? (tracker.location?.course ?? 0))
             for b in pathwayBoxes(st, from: p).reversed() {
                 let half: (w: Double, h: Double) = st.phase == .approach ? (200, 100) : st.phase == .terminal ? (400, 150) : (600, 200)
                 let corners = [(-half.w, half.h), (half.w, half.h), (half.w, -half.h), (-half.w, -half.h)].compactMap { o -> CGPoint? in
@@ -473,7 +519,7 @@ struct AttitudeIndicatorView: View {
         // Track / heading strip at the top.
         let topRect = CGRect(x: 0, y: 0, width: size.width, height: G.topH)
         ctx.fill(Path(topRect), with: .color(.black.opacity(0.45)))
-        let trk = trackMag ?? tracker.magneticHeading
+        let trk = att.gdlHeadingMag ?? trackMag ?? tracker.magneticHeading
         if let t = trk {
             let pxPerDeg: CGFloat = 4
             for d in stride(from: Int(t) - 40, through: Int(t) + 40, by: 1) where d % 5 == 0 {
@@ -485,7 +531,7 @@ struct AttitudeIndicatorView: View {
                     ctx.draw(Text(String(format: "%03d", v == 0 ? 360 : v)).font(.system(size: 10, weight: .semibold)).foregroundColor(.white), at: CGPoint(x: x, y: 10))
                 }
             }
-            let lbl = trackMag != nil ? "TRK" : "HDG"
+            let lbl = (att.gdlHeadingMag == nil && trackMag != nil) ? "TRK" : "HDG"
             let box = CGRect(x: c.x - 40, y: 2, width: 80, height: 20)
             ctx.fill(Path(roundedRect: box, cornerRadius: 3), with: .color(.black))
             ctx.stroke(Path(roundedRect: box, cornerRadius: 3), with: .color(.gray), lineWidth: 1)

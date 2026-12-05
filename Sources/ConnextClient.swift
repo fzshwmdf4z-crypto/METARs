@@ -22,6 +22,9 @@ final class ConnextClient {
         var send: [UInt8] = []
         var attitude: Connext.Attitude?
         var pressureAltFeet: Float?
+        var nmea: [String] = []            // GPGGA/GPRMC/GPGSA sentences (cxp 0x2000/0x2002/0x2004)
+        var trafficBodies: [[UInt8]] = []  // raw ADS-B/TIS-B bodies (cxp 0x3000)
+        var fisbBodies: [[UInt8]] = []     // raw FIS-B uplink bodies (cxp 0x3010)
         var log: [String] = []
         var statusText: String?
         var authenticated = false
@@ -283,6 +286,14 @@ final class ConnextClient {
                     out.pressureAltFeet = ft
                     if requestsSent { out.streaming = true }
                 }
+            case Connext.CxpId.gpgga1Hz, Connext.CxpId.gprmc1Hz, Connext.CxpId.gpgsa1Hz:
+                // Connext GPS is plain NMEA ASCII ("$GPGGA,…"); hand it to the shared NMEA parser.
+                if let s = String(bytes: m.body.filter { $0 >= 32 && $0 < 127 }, encoding: .ascii),
+                   s.contains("$") { out.nmea.append(s) }
+            case Connext.CxpId.adsbTraffic, Connext.CxpId.adsbTrafficUnfiltered:
+                out.trafficBodies.append(m.body)
+            case Connext.CxpId.fisbUplink:
+                out.fisbBodies.append(m.body)
             default:
                 break
             }
