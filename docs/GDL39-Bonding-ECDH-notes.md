@@ -104,6 +104,41 @@ Subtype `0` drives commitment/keygen; other subtypes (`2`, …) are later steps.
    `mbedtls_ecdh_compute_shared` → AES session key → bonding complete → decrypt
    the live data stream (GPS / traffic / weather / AHRS).
 
+## Bonding routing model (further mapping)
+
+`CXP_bonding_incoming @0x39328` branches on **`bond[4]` bit 17** (`0x20000`; visible
+as `bond[6] == 0x22` vs `0x20`):
+
+* **bit17 clear** → plaintext path: `__memcpy_chk` (16-byte prefix) →
+  `cxp_protocol_parse(bond+0x60, msg, …)`:
+  * parse returns non-zero → **crypto handler `0x39c9c`** (the subtype dispatch; subtype 0
+    = commitment/keygen at `0x39d2c`).
+  * parse returns 0 → branch `0x39444` (which *sets* bit17).
+* **bit17 set** → pass-through: calls the vtable at `bond[0x184]` with object `bond[0x188]`.
+  Observed values: `bond[0x184] = CXP_app_layer_callbacks`, `bond[0x188] = cxp`. So method
+  `+8` = `CXP_app_incoming`, `+0x10` = `CXP_app_outgoing`: once bit17 is set the bonding layer
+  simply relays to the **app layer**.
+
+`CXP_bonding_outgoing @0x3968a`: while `bond[0x7c] == 0` (bonding not yet complete) it calls
+local fn `0x3a2dc` to decide the next outgoing message, then the `bond[0x184]` vtable `+0x10`.
+Once `bond[0x7c] != 0` it takes the app-data path.
+
+### The actual blocker
+
+In our emulation the **first** bonding message routes to `0x39444` and sets bit17, so all
+later messages (including the device's ECDH commitment) go to app pass-through and never reach
+the `0x39c9c` ECDH dispatch — `cxp_ecdh_*`/mbedtls never run during the live flow (they *do*
+run when `0x39c9c` is called directly). Two things to resolve next:
+
+1. **Why `cxp_protocol_parse` returns 0** for our messages (routing them to `0x39444`): its
+   state lives at `bond+0x60` and is presumably configured by the real client's init sequence
+   (a `connext_cxp_auth`/request call with Java-side args) that we haven't replicated. Find and
+   replicate that init so crypto messages parse and dispatch to `0x39c9c`.
+2. **`0x3a2dc`** (outgoing state selector) — determine what state makes it emit our commitment
+   then pubkey rather than repeating the hello.
+
+`cxp_ecdh_new` PLT stub = `0x9f8e0`; the bonding unwrap uses `cxp_protocol_parse` (PLT `0x9f7d0`).
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
