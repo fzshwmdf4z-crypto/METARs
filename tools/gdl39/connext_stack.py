@@ -15,7 +15,7 @@ write cursor on write.
 import struct
 import cxpemu
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_MEM_FETCH_UNMAPPED
-from unicorn.arm_const import UC_ARM_REG_PC
+from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R1
 
 _STUB_CALLBACKS = (
     "cb_cxp_log", "cxp_sys_log", "cxp_rprt_assert",
@@ -41,6 +41,8 @@ class ConnextStack:
         self._cnt = [0]; self._cap_on = [False]; self._cap = insn_cap
         self.faults = []
 
+        self._ot = ot; self._OPS = OPS
+
         def ops_hook(mu, a, size, u):
             if OPS <= a < OPS + 0x4000:
                 off = a - OPS
@@ -48,6 +50,12 @@ class ConnextStack:
                     e.native_return(6)
                 elif off == 0x2e8:
                     e.native_return(tcfg)
+                elif off == 0x398:
+                    # JNI GetDirectBufferAddress(env=r0, bb=r1): bb = {ptr,len} -> ptr
+                    e.native_return(self._u32(mu.reg_read(UC_ARM_REG_R1)))
+                elif off == 0x39c:
+                    # JNI GetDirectBufferCapacity(env=r0, bb=r1): bb = {ptr,len} -> len
+                    e.native_return(self._u32(mu.reg_read(UC_ARM_REG_R1) + 4))
                 else:
                     e.native_return(e.malloc(0x200))
         mu.hook_add(UC_HOOK_CODE, ops_hook)
@@ -72,6 +80,19 @@ class ConnextStack:
         self.cxp = e.call(e.addr_of['connext_cxp_new'], (ctx, cfg, 6, path), timeout=60_000_000)
         self.tobj = self._u32(self.cxp + (2 << 4) + 0x109c)   # transport layer (idx 2)
         self.bond = self._u32(self.cxp + (1 << 4) + 0x109c)   # bonding layer (idx 1)
+        self.app = self._u32(self.cxp + (0 << 4) + 0x109c)    # app layer (idx 0)
+
+        # capture app-layer "new data" notifications: when the lib signals a decoded
+        # message is ready, record (r0..r3) so the driver can pull/inspect it.
+        self.new_data = []
+        nd = e.addr_of.get('cb_cxp_new_data')
+        if nd is not None:
+            from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
+            def _nd_hook(mu, a, size, u, _nd=nd):
+                if a == (_nd & ~1):
+                    self.new_data.append(tuple(mu.reg_read(r) for r in
+                        (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)))
+            mu.hook_add(UC_HOOK_CODE, _nd_hook)
 
         self.IB = e.malloc(2048)
         self.OB = e.malloc(2048)
@@ -113,6 +134,42 @@ class ConnextStack:
                 break
             out.append(p)
         return out
+
+    # ---- app-layer message registration / requests ----
+    # CxpModeType: OFF=0, PRDC=1 (periodic stream), RQST=2 (one-shot), CNT=3.
+    # CxpRateType: NONE=0.
+    def app_add(self, cxp_id, rate=0):
+        """Register a message type with the app layer (CXP_app_add). cxp_id must be >= 0x1000."""
+        return self._call('CXP_app_add', (self.app, cxp_id, rate), tmo=60_000_000)
+
+    def app_rqst(self, cxp_id):
+        """One-shot request for a message type (CXP_app_rqst)."""
+        return self._call('CXP_app_rqst', (self.app, cxp_id), tmo=60_000_000)
+
+    def app_rqst_mode(self, cxp_id, mode=1):
+        """Request a streaming mode for a type (CXP_app_rqst_mode); mode 1 = PRDC (periodic)."""
+        return self._call('CXP_app_rqst_mode', (self.app, cxp_id, mode), tmo=60_000_000)
+
+    def auth(self, user_id, token, e_buf):
+        """Authenticate so the library answers the device's AUTH_CHALLENGE.
+
+        Calls the pure-native core CXP_auth_client_pwrp(cxp, struct) directly, bypassing the
+        connext_cxp_auth JNI wrapper (which calls back into Java via GetMethodID/CallBooleanMethod
+        and can't run under emulation). We build the exact 68-byte struct the wrapper assembles:
+            +0x00 user_id (u32)
+            +0x04 token   (48 bytes, copied with a fixed 0x30 length)
+            +0x34 e_len   (E ByteBuffer capacity)
+            +0x38 e_ptr   (E buffer pointer)
+            +0x3c G1, +0x40 G2  (two relocated library globals)
+        token = 48B app credential, e_buf = 'GRM_SALT..' blob (both from ConnextA/AesObfuscator)."""
+        m = self.e.malloc; w = self.mu.mem_write; u = self._u32; BASE = 0x10000000
+        eb = m(len(e_buf)); w(eb, e_buf)
+        G1 = u(BASE + 0xa6744); G2 = u(BASE + 0xa6748)
+        tok = (bytes(token) + b'\x00' * 48)[:48]
+        sp = m(0x44)
+        w(sp, struct.pack('<I', user_id & 0xffffffff) + tok
+             + struct.pack('<IIII', len(e_buf), eb, G1, G2))
+        return self._call('CXP_auth_client_pwrp', (self.cxp, sp), tmo=120_000_000)
 
     def bond_stage(self):
         return self.e.call(self.e.addr_of['CXP_bonding_get_stage'], (self.bond,), timeout=5_000_000)

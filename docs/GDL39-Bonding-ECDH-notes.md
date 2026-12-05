@@ -240,6 +240,59 @@ Relevant to a GDL 39 3D (GPS + AHRS + ADS-B + FIS-B):
    ids; decode them (see `GDL39-Protocol.md`) into AHRS/GPS/traffic/weather.
 4. Port the verified client to Swift for AeroPulse. No crypto required.
 
+## LIVE RESULTS (2026-12-05): handshake + registration + auth working
+
+Ran `tools/gdl39/live_data.py` against the real GDL 39. Confirmed end-to-end:
+
+* Transport SYNC/ACK/seq handshake completes; the device streams app-layer `01`-framed
+  frames. Our emulated stack owns all wire framing.
+* **Type registration works**: `CXP_app_add(app, cxpId, 0)` returns `1` for all GDL 39 ids;
+  our capability response advertises them (seen on the wire:
+  `… 00 10 00 00 00 20 00 00 02 20 00 00 00 21 … 00 30 00 00 10 30` =
+  0x1000/0x2000/0x2002/0x2100/0x2200/0x3000/0x3010).
+* **Data is gated by an app-layer AUTH challenge** (not ECDH). The device repeatedly sends
+  `01 18 00 0c | 02 00 00 00 | <16 high-entropy bytes, changing every session>`; the
+  `02 00 00 00` = `CxpId 0x2 = CXP_ID_AUTH_CHALLENGE`. Until answered, it re-SYNCs and resets.
+
+### Auth credential (app-embedded) and how to answer the challenge
+
+Auth is triggered in Java by `ConnextConnectivityManager.onBtStateChanged →
+ConnextProtocol.auth(cxp, user_id, tokenBB, outBB)`. Args come from class `ConnextA`:
+
+* `user_id = 1` (hardcoded)
+* `token = fromHexString(AesObfuscator.unobfuscate(g))` → **48 bytes**
+* `E     = AesObfuscator.unobfuscateBytes(k)` → **694 bytes, begins ASCII `GRM_SALT`**
+
+`AesObfuscator` = Google LVL: key via `PBEWITHSHAAND256BITAES-CBC-BC`
+(PKCS#12 PBKDF-SHA1, 1024 iters, 256-bit), password `"com.digcy.pilot"+"123456789"`,
+salt `[1..6]`; `AES/CBC/PKCS5`, fixed IV `10 4a 47 b0 20 65 d1 48 75 f2 00 e3 46 41 f4 4a`.
+`g`/`k` are static base64 blobs in `ConnextA.<clinit>`. Reproduced by
+`tools/gdl39/derive_auth_token.py` → writes `auth.json` (kept out of the repo).
+
+### Calling auth under emulation
+
+`connext_cxp_auth` (the exported symbol) is the **JNI wrapper** `Java_…connextAuthenticate`:
+it calls back into Java (`env[0x84]=GetMethodID`, `env[0x94]=CallBooleanMethod`) and can't run
+under emulation. The pure-native core is **`CXP_auth_client_pwrp(cxp, struct)`** (no JNI) — call
+it directly. It needs `cxp[0x1074]==0` (fresh) and a 68-byte struct:
+
+```
++0x00 user_id (u32)   +0x04 token[48]   +0x34 e_len   +0x38 e_ptr
++0x3c G1   +0x40 G2     (G1/G2 = library globals @0xa6744/@0xa6748, relocated at load
+                          to 0x1009c175 / 0x1009c1d5 — nonzero, pass the gate)
+```
+
+`ConnextStack.auth(user_id, token, e)` builds this and calls `CXP_auth_client_pwrp` →
+returns **`1`** and populates `cxp[0x1074]` with the auth session object. Verified offline.
+
+### Remaining to confirm live
+
+With auth set up, re-run `live_data.py` while the device is **awake** (it sleeps when idle;
+power-cycle to wake — the first connect after that may need a retry, which the script now does).
+Expect the library to emit the `AUTH_RESPONSE` (`CxpId 0x3`) from the challenge, the device to
+accept, `CXP_app_rqst[_mode]` to start succeeding, and real data (GPS/attitude/traffic/weather)
+to stream for decode per `GDL39-Protocol.md`. No crypto/ECDH required.
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
