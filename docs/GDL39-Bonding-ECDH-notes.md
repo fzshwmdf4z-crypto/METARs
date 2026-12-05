@@ -139,6 +139,45 @@ run when `0x39c9c` is called directly). Two things to resolve next:
 
 `cxp_ecdh_new` PLT stub = `0x9f8e0`; the bonding unwrap uses `cxp_protocol_parse` (PLT `0x9f7d0`).
 
+## Java-side init sequence (from `ConnextProtocol`, classes4.dex)
+
+The native binding class is `com.digcy.pilot.connext.ConnextProtocol`. Relevant calls:
+
+* `connextProtocolInit(name, ConnextTransportConfig, nonVolStoragePath)` →
+  `newState(config.toArray(), nonVolStoragePath)` → native `connextNew([S, String)` =
+  `connext_cxp_new`. The `short[]` config is **transport-only** (6 shorts, in this order):
+  `max_packets_out, max_packets_retry, max_cumulative_ack, max_packet_size, timeout_retry,
+  timeout_cumulative_ack` — no role/bonding field. `nonVolStoragePath` is where bonding keys
+  persist.
+* `auth(cxp, user_id, tokenByteBuffer, outByteBuffer)` → native `connextAuthenticate` =
+  `connext_cxp_auth`, whose log string is *"connext_cxp_auth -- cxp_state, user_id, token"*.
+  It calls `CXP_auth_client_pwrp` → `cxp_app_fm_add` / `cxp_app_fm_update_auth` /
+  `CXP_app_notify`: this is **account/token auth at the app layer, NOT the ECDH bonding.**
+* `addType(cxp, CxpIdType, int)` → `connext_cxp_add` registers app message types.
+* `processIncoming`/`processOutgoing` → `connext_cxp_incoming`/`outgoing` (the data pump).
+* `_connextReceiveBondingPasskey(cxp)` callback ⇒ bonding uses a **passkey** (user confirms);
+  `CXP_bonding_accept(bond, passkey16, flag)` compares against `ctx+0x1a4`.
+
+So ECDH bonding is **not** triggered by `auth()`; it is driven automatically by the bonding
+layer during the pump. The real client and the GDL 39 exchange commitments → pubkeys →
+passkey-confirm.
+
+## The precise fork (root cause, confirmed)
+
+`CXP_bonding_outgoing`'s bonding-phase selector `0x3a2dc`: at `0x3a300` it tests
+`bond[4] & 0x20000` (bit17); **if set it returns 0 → no bonding output** → app pass-through.
+In our emulation bit17 gets set while processing the device's *hello* (first bonding message):
+`cxp_protocol_parse(bond+0x60, …)` returns 0 → branch `0x39444` sets bit17. `bond+0x60` is the
+protocol build/parse working area (`cxp_protocol_build_start` = PLT `0x9f9e0`).
+
+**So the one remaining question is why `cxp_protocol_parse` returns 0 on the device's bonding
+messages in our emulation but succeeds in the real client** (which would route to the ECDH
+dispatch `0x39c9c` and keep bit17 clear). Next experiment: dynamically trace `cxp_protocol_parse`
+during the device-hello feed to see which descriptor/byte check fails — that is the exact fork
+between completing ECDH and falling through to app pass-through. Candidate causes: the bonding
+protocol descriptors aren't registered the way the real init registers them, or the non-volatile
+key store (real file I/O at `nonVolStoragePath`) is needed for the parse/stage to advance.
+
 ## Safety constraints honored throughout
 
 Only transport frames and bonding payloads produced by the real library code
