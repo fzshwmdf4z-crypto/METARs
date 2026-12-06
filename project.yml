@@ -9,11 +9,15 @@ targets:
     platform: iOS
     sources: [Sources, Assets.xcassets]
     scheme: {}
-    # DIAGNOSTIC (build #96): the restricted entitlement
-    # com.apple.developer.networking.carrier-constrained.app-optimized is temporarily removed to test an
-    # immediate launch crash on iPhone 18 Pro (iOS validates restricted entitlements against the signing
-    # profile at launch; an unauthorized one = SIGKILL before any app code runs). Constrained-network UI
-    # still works off NWPathMonitor.isConstrained, which needs no entitlement. Restore if this isn't the cause.
+    # DIAGNOSTIC (build #97): entitlements file is intentionally EMPTY (no properties here, so XcodeGen
+    # references the on-disk METARs.entitlements which contains an empty <dict/>). This drops the restricted
+    # com.apple.developer.networking.carrier-constrained.app-optimized entitlement to test an immediate
+    # launch crash on iPhone 18 Pro — iOS validates restricted entitlements against the signing profile at
+    # launch; an unauthorized one = SIGKILL before any app code runs. The CI Package-IPA step still
+    # codesigns with --entitlements METARs.entitlements, so the file must exist (hence empty, not removed).
+    # Constrained-network UI still works off NWPathMonitor.isConstrained, which needs no entitlement.
+    entitlements:
+      path: METARs.entitlements
     info:
       path: Info.plist
       properties:
