@@ -41,6 +41,37 @@ enum Connext {
         static let fisbUplink: UInt32    = 0x3010
     }
 
+    /// Reference catalog of GDL 39 / Connext cxpIds found in the Garmin Pilot APK (`com.digcy.gdl39.*`
+    /// handlers / `CXP_ID_*` names) but NOT used by this client. **Documentation only.** Do NOT add any
+    /// of these to a stream request or `ingest()` until its numeric id is confirmed (APK decompile or a
+    /// live capture) AND verified on-wire ONE AT A TIME — the GDL 39 rejects the entire request if it
+    /// dislikes a single entry (see the build #105 regression). `nil` = id not yet reverse-engineered
+    /// (the APK's `CXP_ID_*` enum is alphabetical with no id↔value table in strings, and no decompiler
+    /// was available to read the enum initializers).
+    enum CxpIdReference {
+        // Receive streams, GDL 39-applicable (each backed by a com.digcy.gdl39.data.*Dispatcher):
+        static let batteryStatus: UInt32?          = nil  // CXP_ID_BATTERY_STATUS — GDL 39 3D battery level
+        static let grndStationUplinkCount: UInt32? = nil  // CXP_ID_GRND_STATION_UPLINK_CNT_PERIOD_0DOT2HZ — FIS-B uplink counter @0.2 Hz (best in-air FIS-B reception-health signal)
+        static let grndUplinkLogPriority1: UInt32? = nil  // CXP_ID_GRND_UPLINK_LOG_PRIORITY_1 — raw UAT uplink log (high priority)
+        static let grndUplinkLogPriority2: UInt32? = nil  // CXP_ID_GRND_UPLINK_LOG_PRIORITY_2
+        static let grndUplinkLogPriority3: UInt32? = nil  // CXP_ID_GRND_UPLINK_LOG_PRIORITY_3
+        static let uatGrndUplinkLog1Hz: UInt32?    = nil  // CXP_ID_UAT_GRND_UPLINK_LOG_1HZ — raw UAT frames @1 Hz
+        static let systemCurrentDateTime: UInt32?  = nil  // CXP_ID_SYSTEM_CURRENT_DATE_TIME — device clock
+        static let pressureSensorStatus: UInt32?   = nil  // CXP_ID_PRESSURE_SENSOR_STATUS
+        static let connectivityInfo: UInt32?       = nil  // CXP_ID_CONNECTIVITY_INFO
+        static let deviceLog: UInt32?              = nil  // CXP_ID_DEVICE_LOG
+        // Commands (device WRITES) — kept as comments on purpose so they can't be wired to a request.
+        // Observation-only; never send without explicit per-command sign-off + SDK-exact bytes.
+        //   CXP_ID_AHRS_ZERO_ATTITUDE              — "Reset pitch/roll"
+        //   CXP_ID_AHRS_SET_HEADING_CALIBRATION
+        //   CXP_ID_ENABLE_DISABLE_PRESSURE_SENSOR
+        //   CXP_ID_CLEAR_DEVICE_LOG
+        //   CXP_ID_REBOOT_UNIT_CMD                 — reboot (capture candidate: 32-bit ICD id 0x20001103, UNVERIFIED)
+        // FIS-B products are NOT device streams — Garmin Pilot decodes the 0x3010 UAT uplink locally via
+        // libDCI_FISBIG.so: CXP_ID_ENHANCED_FISB_{METAR_SPECI, GRAPHICAL_METAR_SPECI, TAF_AMEND, SIGMET,
+        // AIRMET, PIREP, NOTAM, SUA_STATUS, WINDS_TEMPS_ALOFT, CONUS_NEXRAD, REGIONAL_NEXRAD}.
+    }
+
     /// CxpModeType: how a message is requested.
     enum Mode: UInt32 { case off = 0, periodic = 1, request = 2, continuous = 3 }
 

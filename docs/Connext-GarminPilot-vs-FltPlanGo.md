@@ -217,6 +217,47 @@ toggle **6** (`PVT / product‑meta`) and folds `0x2005` into the GPS toggle.
 
 ---
 
+## 7. cxpId reference — seen in the APK but NOT yet used by us
+
+These are referenced by Garmin Pilot (`com.digcy.gdl39.*` handlers / `CXP_ID_*` names) and apply to a
+GDL 39, but we have **never subscribed to or captured** them. They are catalogued in code as
+`Connext.CxpIdReference` (all `nil` — see below) and must stay unused until their numeric id is confirmed
+**and** verified on‑wire **one at a time** (the device rejects the whole request on one bad entry — build
+#105). We could not recover the numeric ids: the APK's `CXP_ID_*` enum is alphabetical with no id↔value
+table in the strings, and no decompiler (`jadx`/`baksmali`/`dexdump`) was available in this environment.
+
+### Receive streams (GDL 39‑applicable — each has a `com.digcy.gdl39.data.*Dispatcher`)
+
+| CXP_ID name | id | what it is | value |
+|---|---|---|---|
+| `GRND_STATION_UPLINK_CNT_PERIOD_0DOT2HZ` | TBD | FIS‑B **ground‑station uplink counter**, every 5 s | **Best in‑air FIS‑B reception‑health signal** — ticks before any product decodes |
+| `BATTERY_STATUS` | TBD | GDL 39 3D internal battery level | real GDL 39 stream |
+| `GRND_UPLINK_LOG_PRIORITY_1/2/3` | TBD | raw UAT uplink log frames, by priority | likely the raw FIS‑B frame source |
+| `UAT_GRND_UPLINK_LOG_1HZ` (`_LIGHTNING`, `_GAIRMET`) | TBD | raw UAT frames @1 Hz | raw FIS‑B |
+| `SYSTEM_CURRENT_DATE_TIME` | TBD | device clock | diagnostic |
+| `PRESSURE_SENSOR_STATUS` | TBD | baro‑sensor health | diagnostic |
+| `CONNECTIVITY_INFO` | TBD | link info | diagnostic |
+| `DEVICE_LOG` | TBD | device log | diagnostic |
+
+### Commands (device **writes** — observation‑only; never send without per‑command sign‑off)
+
+| CXP_ID name | id | note |
+|---|---|---|
+| `AHRS_ZERO_ATTITUDE` | TBD | "Reset pitch/roll" (observed from Garmin Pilot) |
+| `AHRS_SET_HEADING_CALIBRATION` | TBD | |
+| `ENABLE_DISABLE_PRESSURE_SENSOR` | TBD | |
+| `CLEAR_DEVICE_LOG` | TBD | |
+| `REBOOT_UNIT_CMD` | 0x20001103 *(candidate, UNVERIFIED)* | last TX before reboot; payload = unit name `GDL39` |
+
+### Not device streams — FIS‑B decoded products
+
+`CXP_ID_ENHANCED_FISB_{METAR_SPECI, GRAPHICAL_METAR_SPECI, TAF_AMEND, SIGMET, AIRMET, PIREP, NOTAM,
+SUA_STATUS, WINDS_TEMPS_ALOFT, CONUS_NEXRAD, REGIONAL_NEXRAD}` are produced by **Garmin Pilot decoding the
+`0x3010` UAT uplink locally** via `libDCI_FISBIG.so` — not separate subscriptions. (Our plan to decode
+FIS‑B is to emulate that same lib — see §5.)
+
+---
+
 ## Appendix — method
 
 Decompiled strings only (no code executed from the packages). Native symbols via `strings` on the `.so`
