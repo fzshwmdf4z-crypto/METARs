@@ -299,7 +299,9 @@ class Client:
                 ft = decode_pressure(body)
                 if ft is not None:
                     events.append(("pressure", ft))
-            elif cxp in (0x2000, 0x2002, 0x2004, 0x1000, 0x3000, 0x3010):
+            elif cxp in (0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x1000, 0x1001, 0x3000, 0x3010):
+                # 0x2001/0x2003 are the 5 Hz $GPGGA/$GPRMC variants (same sentences as 0x2000/0x2002);
+                # 0x1001 is the product-status stream from the pre-subscription.
                 events.append(("msg", (cxp, body)))
 
         # Advertise only in response to the device's auth-user-request (a type=0x0c cxp0 message,
@@ -337,17 +339,27 @@ class Client:
 
         if self.stage == "provisioned" and not self.requestsSent:
             self.requestsSent = True
+            # Matches the GDL 39 request verified on-wire against FltPlan Go (2026-12-06). GPS and attitude
+            # use the fast cxp variants (5 Hz / 10 Hz); traffic/FIS-B use the well-formed 7-byte entry shape
+            # `00 00 | cxpId(4 LE) | 01`. Keep this layout exactly — the device rejects the whole request if
+            # the per-entry shape changes (observed: a reformatted request streamed nothing).
             body = [
                 0x01,
-                0x00, 0x10, 0x00, 0x00,
-                0x00, 0x00, 0x20, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x02, 0x20, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x04, 0x20, 0x00, 0x00, 0x01,   # GPGSA 0x2004 (satellites used + DOP)
-                0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,
-                0x00, 0x01, 0x00, 0x30, 0x00, 0x00, 0x01,
-                0x10, 0x30, 0x00, 0x00]
-            self._enqueue([(0x02, 0, body)])
+                0x00, 0x10, 0x00, 0x00,                     # 0x1000 product
+                0x00, 0x01, 0x20, 0x00, 0x00, 0x01,         # 0x2001 GPGGA 5Hz  (was 0x2000 1Hz)
+                0x00, 0x00, 0x03, 0x20, 0x00, 0x00, 0x01,   # 0x2003 GPRMC 5Hz  (was 0x2002 1Hz)
+                0x00, 0x00, 0x04, 0x20, 0x00, 0x00, 0x01,   # 0x2004 GPGSA (satellites used + DOP)
+                0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x01,   # 0x2101 attitude 10Hz (was 0x2100 5Hz)
+                0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,   # 0x2200 pressure
+                0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,   # 0x3000 traffic  (was stray 00 01 flag)
+                0x00, 0x00, 0x10, 0x30, 0x00, 0x00, 0x01]   # 0x3010 FIS-B    (was truncated 10 30 00 00)
+            # 0x1001 product-status pre-subscription, sent FIRST exactly as FltPlan Go does (receive-only
+            # subscribe, body 00 | 01 10 00 00 | 01 0a). Not required for GPS/attitude/pressure/traffic;
+            # mirrors FltPlan Go in case it matters for FIS-B. Both records go in array order (one frame).
+            self._enqueue([
+                (0x02, 0, [0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x0a]),
+                (0x02, 0, body),
+            ])
             events.append(("requests", None))
 
 
