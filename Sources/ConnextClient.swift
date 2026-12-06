@@ -395,7 +395,18 @@ final class ConnextClient {
             0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,  // 0x2200 pressure periodic
             0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,  // 0x3000 traffic  (was 00 01 …, now 00 00 … like sensors)
             0x00, 0x00, 0x10, 0x30, 0x00, 0x00, 0x01]  // 0x3010 FIS-B   (was truncated 10 30 00 00; now a full entry)
-        enqueue([Connext.AppMessage(type: 0x02, cxpId: 0, body: body)])
+
+        // 0x1001 pre-subscription, sent FIRST, exactly as FltPlan Go does (its separate first app record):
+        //   body = 00 | 01 10 00 00 (0x1001 LE) | 01 0a   (receive-only subscribe, product/control family)
+        // Byte-exact replay of a known-good client's message — not a guessed/fuzzed command. NOT required
+        // for GPS/attitude/pressure/traffic (AeroPulse streamed all of those without ever sending it);
+        // included only to mirror FltPlan Go in case it matters for FIS-B (0x3010), which can't be tested
+        // on the bench (no ground-station uplink) — the in-air flight is the decider. ingest() ignores
+        // 0x1001 (no case → default). FltPlan packs 0x1001 + the main list into one frame; enqueue()
+        // concatenates in array order, reproducing that.
+        let productStatus = Connext.AppMessage(type: 0x02, cxpId: 0,
+                                               body: [0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x0a])
+        enqueue([productStatus, Connext.AppMessage(type: 0x02, cxpId: 0, body: body)])
     }
 
     // MARK: helpers
