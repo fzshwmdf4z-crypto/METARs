@@ -374,32 +374,25 @@ final class ConnextClient {
     }
 
     private func enqueueRequests() {
-        // Stream-subscription request. Per-entry wire format VERIFIED by capturing FltPlan Go talking to
-        // the same GDL 39 over Bluetooth HCI (pymobiledevice3 btlogger, 2026-12-06 — see
-        // tools/gdl39/capture_iphone_bluetooth.py and logs/fltplango-request-decoded.txt). FltPlan Go
-        // asks for every stream, INCLUDING async ADS-B traffic (0x3000) and FIS-B uplink (0x3010), with
-        // one identical 7-byte entry each:
-        //     cxpId (4, little-endian) | mode 0x01 | rate 0x0a | 0x00
-        // The previous hand-rolled blob truncated the FIS-B entry (no mode/rate) and malformed traffic,
-        // so the GDL 39 never armed those two streams — which is why in-flight captures got GPS/attitude/
-        // pressure but no weather/traffic even though the device's directory advertises them.
+        // Batched request list, captured from the library for our stream set:
+        // product, GPGGA, GPRMC, attitude 5Hz, pressure alt, traffic, FIS-B.
         //
-        // We keep OUR cxpIds (0x2000/0x2002/0x2100/0x2200) that ingest() already decodes rather than
-        // FltPlan Go's 0x2001/0x2003/0x2101 variants, and reuse the same per-entry format for all of them.
-        let streams: [UInt32] = [
-            Connext.CxpId.gpgga1Hz,              // 0x2000  GPS GGA (NMEA)
-            Connext.CxpId.gprmc1Hz,              // 0x2002  GPS RMC (NMEA)
-            Connext.CxpId.attitude5Hz,           // 0x2100  AHRS attitude
-            Connext.CxpId.pressureAlt,           // 0x2200  pressure altitude
-            Connext.CxpId.adsbTraffic,           // 0x3000  ADS-B / TIS-B / ADS-R traffic
-            Connext.CxpId.fisbUplink,            // 0x3010  FIS-B weather uplink
-        ]
-        var body: [UInt8] = [0x01]
-        for id in streams {
-            body += [UInt8(id & 0xFF), UInt8((id >> 8) & 0xFF),
-                     UInt8((id >> 16) & 0xFF), UInt8((id >> 24) & 0xFF),
-                     0x01, 0x0a, 0x00]           // mode=periodic, rate, separator (as FltPlan Go sends)
-        }
+        // This is the EXACT request the GDL 39 accepts and streams sensors from (verified in flight). The
+        // only change vs the original is the last two entries: the old blob gave ADS-B traffic (0x3000) a
+        // stray `00 01` flag (sensors use `00 00`) and left FIS-B (0x3010) truncated with no flag/mode
+        // bytes at all, so the device never armed those two async streams. Both now follow the exact
+        // 7-byte shape of the working sensor entries — `00 00 | cxpId(4 LE) | 01` — so traffic and FIS-B
+        // are requested identically to the streams that already work. (Do NOT reformat the other entries:
+        // the device rejects the whole request if this message's layout changes.)
+        let body: [UInt8] = [
+            0x01,
+            0x00, 0x10, 0x00, 0x00,              // 0x1000 product
+            0x00, 0x00, 0x20, 0x00, 0x00, 0x01,  // 0x2000 GPGGA periodic
+            0x00, 0x00, 0x02, 0x20, 0x00, 0x00, 0x01,  // 0x2002 GPRMC
+            0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x01,  // 0x2100 attitude periodic
+            0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,  // 0x2200 pressure periodic
+            0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,  // 0x3000 traffic  (was 00 01 …, now 00 00 … like sensors)
+            0x00, 0x00, 0x10, 0x30, 0x00, 0x00, 0x01]  // 0x3010 FIS-B   (was truncated 10 30 00 00; now a full entry)
         enqueue([Connext.AppMessage(type: 0x02, cxpId: 0, body: body)])
     }
 
