@@ -395,12 +395,12 @@ final class ConnextClient {
         let body: [UInt8] = [
             0x01,
             0x00, 0x10, 0x00, 0x00,              // 0x1000 product
-            // NOTE: do NOT add 0x1003/0x2005/0x2010 here. Adding all three (build #105) made the GDL 39
-            // stream NOTHING (same all-or-nothing rejection as the #100 reformat): request framed fine,
-            // auth reached 0x1001, but zero sensor records. Garmin Pilot subscribes to them only in ITS
-            // own encoding, not ours. Re-add one at a time with an on-wire capture if ever wanted.
+            // NOTE: build #105 added 0x1003/0x2005/0x2010 together and the GDL 39 streamed NOTHING
+            // (all-or-nothing rejection, like the #100 reformat). We now re-add ONE at a time, verifying
+            // on-wire. 0x2005 (GPGSA 5Hz) is under test here; 0x1003 and 0x2010 stay OUT until tested.
             0x00, 0x01, 0x20, 0x00, 0x00, 0x01,  // 0x2001 GPGGA 5Hz (was 0x2000 1Hz)
             0x00, 0x00, 0x03, 0x20, 0x00, 0x00, 0x01,  // 0x2003 GPRMC 5Hz (was 0x2002 1Hz)
+            0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x01,  // 0x2005 GPGSA 5Hz (sats-in-use + DOP) — UNDER TEST #107
             0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x01,  // 0x2101 attitude 10Hz (was 0x2100 5Hz; ingest decodes both)
             0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,  // 0x2200 pressure periodic
             0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,  // 0x3000 traffic  (was 00 01 …, now 00 00 … like sensors)

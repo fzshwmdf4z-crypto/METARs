@@ -44,9 +44,9 @@ PRODUCT = 0x1000
 
 # key, label, [cxpIds], default-on
 TOGGLES = [
-    # NOTE: do NOT request 0x1003/0x2005/0x2010 — adding all three made the GDL 39 stream nothing
-    # (AeroPulse build #105, all-or-nothing rejection like #100). Re-add one at a time with a capture.
-    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004], True),
+    # Re-adding Garmin Pilot's extras one at a time (build #105 broke streaming by adding 3 at once).
+    # 0x2005 (GPGSA 5Hz) under test; 0x1003 and 0x2010 stay OUT until verified on-wire.
+    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004, 0x2005], True),
     ("2", "Attitude (AHRS)",   [0x2100, 0x2101],         True),
     ("3", "Pressure altitude", [0x2200],                 True),
     ("4", "Traffic / TIS-B",   [0x3000],                 False),
@@ -446,7 +446,7 @@ def run(secs, view):
             if now - log_last.get(cxp, 0) >= 0.5:
                 log_last[cxp] = now
                 print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), p), flush=True)
-        elif cxp in (0x2000, 0x2002, 0x2004):
+        elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
             txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
             if txt:
                 print("%s  GPS  %s" % (time.strftime("%H:%M:%S"), txt), flush=True)
@@ -476,7 +476,7 @@ def run(secs, view):
                 st.att = dec_attitude(body) or st.att
             elif cxp == 0x2200:
                 st.press = dec_pressure(body)
-            elif cxp in (0x2000, 0x2002, 0x2004):
+            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)
@@ -626,7 +626,7 @@ def run_noemu(secs, view):
                 return
             if cxp == PRODUCT:
                 dec_product(body, st)
-            elif cxp in (0x2000, 0x2002, 0x2004):
+            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)

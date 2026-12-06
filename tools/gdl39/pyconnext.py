@@ -347,11 +347,11 @@ class Client:
             body = [
                 0x01,
                 0x00, 0x10, 0x00, 0x00,                     # 0x1000 product
-                # NOTE: do NOT add 0x1003/0x2005/0x2010 here. Adding all three (AeroPulse build #105) made
-                # the GDL 39 stream NOTHING (all-or-nothing rejection, like the #100 reformat). Re-add one
-                # at a time with an on-wire capture if ever wanted.
+                # Re-adding Garmin Pilot's extras ONE at a time (build #105 broke streaming by adding all
+                # three at once). 0x2005 (GPGSA 5Hz) under test; 0x1003 and 0x2010 stay OUT until verified.
                 0x00, 0x01, 0x20, 0x00, 0x00, 0x01,         # 0x2001 GPGGA 5Hz  (was 0x2000 1Hz)
                 0x00, 0x00, 0x03, 0x20, 0x00, 0x00, 0x01,   # 0x2003 GPRMC 5Hz  (was 0x2002 1Hz)
+                0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x01,   # 0x2005 GPGSA 5Hz (sats-in-use + DOP) — under test
                 0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x01,   # 0x2101 attitude 10Hz (was 0x2100 5Hz)
                 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,   # 0x2200 pressure
                 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,   # 0x3000 traffic  (was stray 00 01 flag)
