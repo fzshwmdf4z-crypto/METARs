@@ -39,6 +39,11 @@ enum Connext {
         static let adsbTraffic: UInt32   = 0x3000
         static let adsbTrafficUnfiltered: UInt32 = 0x3001
         static let fisbUplink: UInt32    = 0x3010
+        // Detailed traffic target (Garmin's modern 32-bit ICD id, one target per record). Carries the
+        // fields the compact 0x3000 report omits: Mode-3/A squawk, N/S & E/W velocity, vertical speed,
+        // geometric altitude. Garmin Pilot subscribes this over iAP; so can we (iOS is iAP too). It is
+        // NOT available on the plain RFCOMM serial channel — that surface only streams the compact 0x3000.
+        static let adsbTrafficDetailed: UInt32 = 0x20000102
     }
 
     /// Reference catalog of GDL 39 / Connext cxpIds found in the Garmin Pilot APK (`com.digcy.gdl39.*`
@@ -240,6 +245,127 @@ enum Connext {
         guard body.count >= 4 else { return nil }
         let bits = UInt32(body[0]) | (UInt32(body[1]) << 8) | (UInt32(body[2]) << 16) | (UInt32(body[3]) << 24)
         return Float(bitPattern: bits)
+    }
+
+    // MARK: - Traffic (0x3000 filtered / 0x3001 unfiltered)
+
+    /// One ADS‑B / TIS‑B / ADS‑R target decoded from a Connext traffic report.
+    /// Fields marked (unverified) are not yet reverse‑engineered — see `decodeTraffic`.
+    struct TrafficTarget: Equatable {
+        var icaoAddress: UInt32      // 24‑bit participant address
+        var latitudeDeg: Double
+        var longitudeDeg: Double
+        var pressureAltFeet: Int     // GDL‑90 style: count·25 − 1000
+        var callsign: String         // flight id / tail (may be empty when not yet received)
+        var status: UInt8            // rel0 flags (alert / airborne — layout unverified)
+        var groundSpeedKt: Int?      // rel13 | (rel14 & 0x0F)<<8 (knots; nil when 0xFFF "no data")
+        var trackDeg: Double         // rel16 · 360/256
+        var emitterCategory: UInt8   // rel17
+    }
+
+    /// Detailed traffic target from cxpId `adsbTrafficDetailed` (0x20000102), available over iAP only.
+    /// Superset of `TrafficTarget`: adds squawk, the N/S & E/W velocity components, vertical speed and
+    /// geometric altitude. Validated byte‑exact against Garmin Pilot (N1989F/A1897C: N/S 157, E/W 517,
+    /// VV −1408 fpm, squawk "0563"; N569FL, EJA252/SWA2467/EJA306 also match).
+    struct DetailedTarget: Equatable {
+        var icaoAddress: UInt32
+        var latitudeDeg: Double
+        var longitudeDeg: Double
+        var pressureAltFeet: Float
+        var geoAltFeet: Float
+        var nsVelocityKt: Float       // +north
+        var ewVelocityKt: Float       // +east
+        var verticalSpeedFPM: Float   // +up
+        var squawk: String            // Mode‑3/A, 4 ASCII digits (e.g. "0563"/"1200")
+        var callsign: String
+        var groundSpeedKt: Double {
+            let ns = Double(nsVelocityKt), ew = Double(ewVelocityKt)
+            return (ns * ns + ew * ew).squareRoot()
+        }
+        var trackDeg: Double {
+            let t = atan2(Double(ewVelocityKt), Double(nsVelocityKt)) * 180.0 / .pi
+            return t < 0 ? t + 360 : t
+        }
+    }
+
+    /// Degrees per count for the 24‑bit signed lat/lon fields.
+    /// Calibrated live against the GDL 39's own ownship field vs. a simultaneous `$GPGGA`
+    /// (35055 counts ↔ N43.0984°, −60048 ↔ W73.8241°) — matches latitude and longitude to
+    /// 5 significant figures. Equivalent to 180/2²³ rad per count (same RADIAN_TO_Sxx family
+    /// as the AHRS scale factors). Cross‑checked kinematically: a decoded FedEx target traced a
+    /// straight FL360 track at 409 kt / 233°.
+    static let trafficDegPerCount = 0.00122913
+
+    /// Connext traffic report = ownship block + `count` byte (offset 31) + `count` × 27‑byte target
+    /// blocks starting at offset 32. Target block (rel offsets): rel0 status/flags, rel1‑3 ICAO
+    /// address (24‑bit LE), rel4‑6 latitude (s24 LE × `trafficDegPerCount`), rel7‑9 longitude (same),
+    /// rel10‑11 pressure altitude (12‑bit: rel10 | (rel11 & 0x0F)<<8, then ·25 − 1000 ft),
+    /// rel18‑25 callsign (8 ASCII). rel12 and rel13‑17 (velocity / vertical speed / geometric
+    /// altitude) and the per‑target source bit (ADS‑B vs TIS‑B vs ADS‑R) are **not yet decoded**.
+    static func decodeTraffic(_ body: [UInt8]) -> [TrafficTarget] {
+        guard body.count >= 32 else { return [] }
+        let count = Int(body[31])
+        var out: [TrafficTarget] = []
+        out.reserveCapacity(count)
+        func s24(_ o: Int) -> Int {
+            var v = Int(body[o]) | (Int(body[o + 1]) << 8) | (Int(body[o + 2]) << 16)
+            if v >= 0x800000 { v -= 0x1000000 }
+            return v
+        }
+        for k in 0..<count {
+            let b = 32 + 27 * k
+            guard b + 27 <= body.count else { break }
+            let addr = UInt32(body[b + 1]) | (UInt32(body[b + 2]) << 8) | (UInt32(body[b + 3]) << 16)
+            let altCount = Int(body[b + 10]) | ((Int(body[b + 11]) & 0x0F) << 8)
+            let csBytes = body[(b + 18)..<(b + 26)].filter { $0 >= 0x20 && $0 < 0x7F }
+            let callsign = String(decoding: csBytes, as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+            // GDL‑90 style velocity packing (validated against the detailed iAP record and Garmin Pilot:
+            // A3370B hvel 383 == detailed GS 383 exactly; track within ~3° on three aircraft).
+            let hvel = Int(body[b + 13]) | ((Int(body[b + 14]) & 0x0F) << 8)
+            out.append(TrafficTarget(
+                icaoAddress: addr,
+                latitudeDeg: Double(s24(b + 4)) * trafficDegPerCount,
+                longitudeDeg: Double(s24(b + 7)) * trafficDegPerCount,
+                pressureAltFeet: altCount * 25 - 1000,
+                callsign: callsign,
+                status: body[b],
+                groundSpeedKt: hvel == 0xFFF ? nil : hvel,
+                trackDeg: Double(body[b + 16]) * 360.0 / 256.0,
+                emitterCategory: body[b + 17]))
+        }
+        return out
+    }
+
+    /// Decode one detailed traffic record (cxpId `adsbTrafficDetailed`, 0x20000102). One target per body.
+    /// Body offsets: [0:4] sub‑header, [4:8] ICAO address u32 LE (type in high byte), [8:16] f64 latitude
+    /// (radians), [16:24] f64 longitude (radians), [24:28] f32 pressure alt (ft), [28:32] f32 geo alt
+    /// (ft), [32:36] f32 N/S velocity (kt), [36:40] f32 E/W velocity (kt), [40:44] f32 vertical speed
+    /// (fpm), [78:86] squawk (8 ASCII), [86:94] callsign (8 ASCII).
+    static func decodeTrafficDetailed(_ body: [UInt8]) -> DetailedTarget? {
+        guard body.count >= 44 else { return nil }
+        func f32(_ o: Int) -> Float {
+            let bits = UInt32(body[o]) | (UInt32(body[o+1]) << 8) | (UInt32(body[o+2]) << 16) | (UInt32(body[o+3]) << 24)
+            return Float(bitPattern: bits)
+        }
+        func f64(_ o: Int) -> Double {
+            var v: UInt64 = 0
+            for i in 0..<8 { v |= UInt64(body[o + i]) << (8 * i) }
+            return Double(bitPattern: v)
+        }
+        func ascii(_ o: Int, _ n: Int) -> String {
+            guard o + n <= body.count else { return "" }
+            let bytes = body[o..<(o + n)].filter { $0 >= 0x20 && $0 < 0x7F }
+            return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        }
+        let addr = (UInt32(body[4]) | (UInt32(body[5]) << 8) | (UInt32(body[6]) << 16) | (UInt32(body[7]) << 24)) & 0xFFFFFF
+        return DetailedTarget(
+            icaoAddress: addr,
+            latitudeDeg: f64(8) * 180.0 / .pi,
+            longitudeDeg: f64(16) * 180.0 / .pi,
+            pressureAltFeet: f32(24), geoAltFeet: f32(28),
+            nsVelocityKt: f32(32), ewVelocityKt: f32(36), verticalSpeedFPM: f32(40),
+            squawk: ascii(78, 8), callsign: ascii(86, 8))
     }
 }
 

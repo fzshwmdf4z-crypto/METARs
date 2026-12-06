@@ -40,6 +40,9 @@ struct RootView: View {
             NavigationStack { MapScreen().toolbar(.hidden, for: .navigationBar) }
                 .tabItem { Label("Map", systemImage: "globe.americas") }
                 .tag(AppState.Tab.map)
+            TrafficView()
+                .tabItem { Label("Traffic", systemImage: "airplane") }
+                .tag(AppState.Tab.traffic)
             TerrainProfileView()
                 .tabItem { Label("Terrain", systemImage: "mountain.2") }
                 .tag(AppState.Tab.terrain)

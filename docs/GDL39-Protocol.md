@@ -825,9 +825,9 @@ Unlike FIS‑B weather, traffic **does** have real Connext ids:
 | `0x3000` | **TRAFFIC (filtered / alerting)** — the normal traffic report | known, requestable |
 | `0x3001` | **TRAFFIC (unfiltered)** — all targets, no range/altitude filter | known, requestable |
 
-There is **no separate Connext id per traffic source.** A single traffic report (same structure as the
-legacy `/RAM/TRAFFIC_STATE`, §9.2) carries **ownship + N targets**, and each target's **source** is a
-field *inside* the record, not its own message. The three sources:
+There is **no separate Connext id per traffic source.** A single traffic report carries **ownship + N
+targets**, and each target's **source** is a field *inside* the record, not its own message. The three
+sources:
 
 | Source | What it is | How it's distinguished |
 |---|---|---|
@@ -835,17 +835,90 @@ field *inside* the record, not its own message. The three sources:
 | **TIS‑B** | Ground rebroadcast of **radar / non‑ADS‑B** traffic, only inside an ADS‑B ground‑station service volume and only when triggered by an ADS‑B‑Out client nearby | same per‑target byte; targets flagged TIS‑B |
 | **ADS‑R** | Ground rebroadcast of ADS‑B traffic from the **opposite** datalink (so a 978 receiver sees 1090ES traffic and vice‑versa) | same per‑target byte |
 
-Decode status: the traffic **record layout is mapped** (§9.2 — lat/lon/alt/track/speed/VS/callsign/ICAO
-address all extracted). The **per‑target source field** (ADS‑B vs TIS‑B vs ADS‑R — the GDL‑90‑style
-address‑type / "link type" byte at §9.2's `(reserved, link type, reserved, airborne) u8 × 4`) is **not yet
-mapped precisely**; AeroPulse currently treats all targets uniformly. **Seen live: ✗** — no targets have
-been received on our unit (indoor testing, no ground infrastructure in range), though `0x3000`/`0x3001`
-subscription is accepted by the device.
+**Seen live: ✓** (2026‑12‑06). The Connext traffic report is **not** the legacy `/RAM/TRAFFIC_STATE`
+f64‑radian file layout of §9.2 — it is a **compact, bit‑packed format** decoded from real captures of four
+overflying airliners (FedEx `FDX6174`/`ABFE45` and `FDX5303`/`ABB6B5`, JAL `84118C`, Cathay `CPA843`, all
+direct 1090ES ADS‑B at FL296–FL360).
 
-> **Practical note:** TIS‑B and ADS‑R only appear when airborne (or on a ramp) within range of an ADS‑B
-> ground station **and** with a nearby ADS‑B‑Out aircraft establishing the service volume. Direct ADS‑B
-> (especially 1090ES airliners) is the first traffic you'll see; TIS‑B/ADS‑R require the ground‑station
-> trigger. This is a reception/geometry constraint, **not** a protocol gap on the GDL 39.
+**Record:** ownship block (32 B) · **target‑count byte at offset 31** · `count` × **27‑byte target blocks**
+from offset 32 (so a 1‑target report is 59 B, 2‑target 86 B). Target‑block layout (byte offsets within the
+27‑byte block):
+
+| rel | field | encoding | status |
+|---|---|---|---|
+| 0 | status / flags | — | layout unverified |
+| 1–3 | **ICAO address** | 24‑bit **little‑endian** | ✓ matches Garmin Pilot (`b5 b6 ab` = `ABB6B5`) |
+| 4–6 | **latitude** | signed 24‑bit LE × `180/2²³` rad/count (≈ 0.00122913°/count) | ✓ |
+| 7–9 | **longitude** | signed 24‑bit LE, same scale | ✓ |
+| 10–11 | **pressure altitude** | 12‑bit `(b10 | (b11 & 0x0F)<<8)`, then `·25 − 1000 ft` (GDL‑90) | ✓ = GP's 34000 ft |
+| 11 hi‑nibble, 12 | flags / NIC | — | unverified |
+| 13, 14 lo‑nibble | **ground speed** (horizontal velocity) | `b13 | (b14 & 0x0F)<<8` knots (`0xFFF` = no data) | ✓ (A3370B 383 kt == iAP detail GS 383; FDX6174 ≈ GP) |
+| 14 hi‑nibble, 15 | — (not vertical speed) | — | VS is **not** in the compact report — see §10.12.4 |
+| 16 | **track / heading** | `·360/256` deg | ✓ within ~3° of the iAP detail track (FDX6174 233°) |
+| 17 | **emitter category** | GDL‑90 category (1 light … 7 rotorcraft …) | likely (not cross‑checked) |
+| 18–25 | **callsign** | 8 ASCII (space/null padded) | ✓ `FDX6174`, `FDX5303` |
+| 26 | — | — | unverified |
+
+The lat/lon scale was **calibrated off the device's own ownship field** (same encoding, at body bytes 4–9)
+against a simultaneous `$GPGGA`: 35055 counts ↔ N43.0984°, −60048 ↔ W73.8241° — latitude and longitude
+agree to 5 significant figures. **Ground speed and track** (rel13/14, rel16) were confirmed against the
+detailed iAP record (§10.12.4): for `A3370B` the compact `hvel` was **383 kt**, exactly the detailed
+record's ground speed; track agreed within ~3° on three aircraft, and `FDX6174` decoded to a dead‑straight
+FL360 track at **≈415 kt / 233°**. **Vertical speed, geometric altitude and the Mode‑3/A squawk are NOT in
+the compact report** — they exist only in the detailed iAP record (§10.12.4). The **per‑target source
+field** (ADS‑B vs TIS‑B vs ADS‑R) is **not yet mapped**; AeroPulse treats all targets uniformly. Reference
+decoder: `Connext.decodeTraffic` (Swift), `decode_traffic` (`pyconnext.py`); selftest vector in
+`tools/selftest/main.swift`.
+
+#### 10.12.4 Detailed traffic (**iAP only**) — cxpId `0x20000102`
+
+The GDL 39 exposes **two different Connext protocol surfaces depending on the Bluetooth channel**, and they
+carry **different traffic messages**:
+
+| Channel | Who uses it | Traffic message | Has squawk / velocity vector / VS / geo‑alt? |
+|---|---|---|---|
+| **RFCOMM Serial Port** (UUID `58e1f790‑…`) | Windows `pyconnext` / `live_view.py` | compact `0x3000` (§10.12.3) | **no** |
+| **iAP** (External Accessory, `com.garmin.connext`) | iPhone: Garmin Pilot, FltPlan Go, **AeroPulse iOS** | detailed `0x20000102` + compact `0x3000` | **yes** |
+
+This is proven by capture: the iAP capture contains the whole 32‑bit‑ICD family (`0x20000102`,
+`0x20000100`, `0x20000000`, …) and **zero** `0x00003000`; a simultaneous RFCOMM capture contains `0x3000`
+and **zero** `0x2000xxxx`. The device never sends `0x20000102` on the serial channel nor `0x3000` on iAP.
+A non‑Apple host **cannot** open the iAP channel (it is gated by Apple MFi / iAP2 auth), so the detailed
+record is unreachable from the Windows tools — but **the iOS app gets it**, because it connects over iAP
+exactly like Garmin Pilot.
+
+**Subscription** (replayed byte‑exact from Garmin Pilot): a type `0x02`, cxpId `0` app message with body
+`00 | 02 01 00 20 | 01 | e1` (mode `01` = subscribe, `00` = cancel). AeroPulse sends this as its own
+message after the sensor request so it can't disturb the verified sensor stream.
+
+**Record** (one target per message). Body offsets:
+
+| off | field | encoding |
+|---|---|---|
+| 0–3 | sub‑header (`02 01 02 00`) | — |
+| 4–7 | **ICAO address** | u32 LE (address‑type in the high byte) |
+| 8–15 | **latitude** | IEEE‑754 **f64 radians** |
+| 16–23 | **longitude** | f64 radians |
+| 24–27 | **pressure altitude** | f32 feet |
+| 28–31 | **geometric altitude** | f32 feet |
+| 32–35 | **N/S velocity** | f32 knots (+north) |
+| 36–39 | **E/W velocity** | f32 knots (+east) |
+| 40–43 | **vertical speed** | f32 fpm (+up) |
+| 78–85 | **Mode‑3/A squawk** | 8‑byte **ASCII** (e.g. `"0563"`, `"1200"`; NUL/space padded) |
+| 86–93 | **callsign** | 8‑byte ASCII |
+
+**Validated byte‑exact against Garmin Pilot** (iphone‑bt‑20261206‑111631.pcapng): `N1989F`/`A1897C` → N/S
+157 kt, E/W 517 kt, VS −1408 fpm, squawk `"0563"`; `N569FL` (UAT, squawk `1200`), `EJA252`/`SWA2467`/`EJA306`
+all match. Note the **squawk is stored as ASCII text**, not a packed integer — a leading‑zero code like
+`0563` is preserved literally. Reference decoder: `Connext.decodeTrafficDetailed` (Swift),
+`decode_traffic_detailed` (`pyconnext.py`); selftest vector (`N1989F`) in `tools/selftest/main.swift`.
+AeroPulse merges it into the compact targets by ICAO address and shows it on the **Traffic** tab.
+
+> **Practical note:** all live targets so far are **direct ADS‑B** (1090ES airliners overflying at cruise).
+> TIS‑B and ADS‑R only appear when airborne (or on a ramp) within range of an ADS‑B ground station **and**
+> with a nearby ADS‑B‑Out aircraft establishing the service volume — a reception/geometry constraint, **not**
+> a protocol gap on the GDL 39. (Earlier notes guessed `ABFE45` was TIS‑B from a big‑endian misread of the
+> address; corrected — it is US‑registered direct ADS‑B.)
 
 ### 10.13 iOS / iAP specifics
 

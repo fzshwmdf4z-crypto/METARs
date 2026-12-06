@@ -105,6 +105,39 @@ if let ft = Connext.decodePressureAltFeet(msgs[1].body) {
     check("pressure alt", abs(ft - 301.24872) < 0.01)
 } else { check("pressure decode", false) }
 
+// Traffic decode (verified live: FedEx 6174 / ICAO ABFE45 at FL360, from flight log gdl39-20261206-031959).
+// Address+callsign match Garmin Pilot; lat/lon scale calibrated off the device ownship field.
+let trafBody = bytes("00000000ef88007015ff29800000008000000000000000000000004800ffff01" +
+                     "0045feabfa88006514ffc89500a10100a605464458363137340000")
+let trgs = Connext.decodeTraffic(trafBody)
+check("traffic count", trgs.count == 1)
+if let t = trgs.first {
+    check("traffic address", t.icaoAddress == 0xABFE45)
+    check("traffic callsign", t.callsign == "FDX6174")
+    check("traffic alt", t.pressureAltFeet == 36000)
+    check("traffic lat", abs(t.latitudeDeg - 43.1007) < 0.01)
+    check("traffic lon", abs(t.longitudeDeg - (-74.1350)) < 0.01)
+    check("traffic gs", t.groundSpeedKt == 417)                 // GDL90 packing, cross-checked vs iAP detail
+    check("traffic track", abs(t.trackDeg - 233.4) < 0.1)
+} else { check("traffic decode", false) }
+
+// Detailed traffic decode (cxpId 0x20000102, iAP record for N1989F / ICAO A1897C). Byte-exact vector
+// from iphone-bt-20261206-111631.pcapng; validated against Garmin Pilot (N/S 157, E/W 517, VV -1408,
+// squawk "0563"). Confirms squawk/velocity/vertical-speed/geo-alt decode.
+let detBody = bytes("020102007c89a1003470d3928708e83f1e6b1fba846ff4bf00b2094700230c4700001d43004001440000b0c40000000001020001000000000000000000000000000000000000000000000000000030353633000000004e3139383946202000020800090202030000b81e4540")
+if let d = Connext.decodeTrafficDetailed(detBody) {
+    check("detail address", d.icaoAddress == 0xA1897C)
+    check("detail callsign", d.callsign == "N1989F")
+    check("detail squawk", d.squawk == "0563")
+    check("detail ns vel", d.nsVelocityKt == 157)
+    check("detail ew vel", d.ewVelocityKt == 517)
+    check("detail vs", d.verticalSpeedFPM == -1408)
+    check("detail palt", d.pressureAltFeet == 35250)
+    check("detail galt", d.geoAltFeet == 35875)
+    check("detail gs", abs(d.groundSpeedKt - 540.3) < 0.5)
+    check("detail track", abs(d.trackDeg - 73.1) < 0.2)
+} else { check("detail decode", false) }
+
 // App message round-trip
 let rt = Connext.encodeApp(Connext.AppMessage(type: 0x0c, cxpId: 0x2200, body: [0xD6, 0x9F, 0x96, 0x43]))
 check("connext app encode", Connext.splitApp(rt) == [Connext.AppMessage(type: 0x0c, cxpId: 0x2200, body: [0xD6, 0x9F, 0x96, 0x43])])

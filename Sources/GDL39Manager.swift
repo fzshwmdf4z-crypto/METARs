@@ -94,6 +94,9 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     private var remoteID: [UInt8] = []
     private var p305: [UInt8] = []
     private var trafficBytes: [UInt8]?
+    // Detailed traffic (0x20000102, iAP only) keyed by ICAO address, with the time last seen. Used to
+    // enrich the compact 0x3000 targets with squawk / velocity vector / vertical speed / geometric alt.
+    private var detailByAddr: [UInt32: (detail: Connext.DetailedTarget, seen: Date)] = [:]
     private var finalizeAcks = 0
     private var transfers: [UInt8: (type: UInt8, size: Int, data: [UInt8], seen: Set<[UInt8]>)] = [:]
     private var completed: [UInt8: Date] = [:]    // handle -> completion time (to drop late retransmits)
@@ -266,6 +269,7 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         if let reason { addLog(reason) }
         status = reason.map { .failed($0) } ?? .idle
         targets = []
+        detailByAddr = [:]
         LocationTracker.shared.setExternal(nil, track: nil)
     }
 
@@ -627,15 +631,46 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             connextMessageCounts["GPS", default: 0] += 1
             ingestNMEA(o.nmea)
         }
-        // ADS-B/TIS-B traffic (cxp 0x3000). The Connext body layout is not yet confirmed against live
-        // traffic, so decode best-effort and keep the raw bytes in the capture log for refinement.
+        // Detailed traffic (cxp 0x20000102, iAP only): Mode-3/A squawk, N/S & E/W velocity, vertical
+        // speed, geometric altitude — one target per record. Stored by ICAO address and used to enrich
+        // the compact 0x3000 targets below. (Not on the RFCOMM serial surface; the iOS iAP link carries
+        // it, as Garmin Pilot demonstrates.)
+        for body in o.detailBodies {
+            connextMessageCounts["TRAFFIC_DETAIL", default: 0] += 1
+            if let d = Connext.decodeTrafficDetailed(body) { detailByAddr[d.icaoAddress] = (d, Date()) }
+        }
+        let detailCutoff = Date().addingTimeInterval(-15)   // drop stale squawk/velocity
+        detailByAddr = detailByAddr.filter { $0.value.seen >= detailCutoff }
+
+        // ADS-B/TIS-B traffic (cxp 0x3000/0x3001). Compact Connext layout, verified live against real
+        // traffic (address+callsign match Garmin Pilot; lat/lon scale calibrated off the device's own
+        // ownship field; ground speed/track cross-checked to the detailed iAP record — see
+        // Connext.decodeTraffic). Each target is enriched with the detailed record (squawk/velocity
+        // vector/vertical speed/geo-alt) when one has arrived for that address over iAP.
         for body in o.trafficBodies {
             connextMessageCounts["TRAFFIC", default: 0] += 1
             AppLog.shared.log("CXTRAFFIC", body.map { String(format: "%02x", $0) }.joined())
-            if let t = GDL39.parseTraffic(body) {
-                let good = t.targets.filter { abs($0.lat) > 0.01 || abs($0.lon) > 0.01 }
-                if !good.isEmpty { targets = good; lastTraffic = Date() }
-            }
+            let decoded = Connext.decodeTraffic(body)
+            let good: [GDL39.Target] = decoded
+                .filter { abs($0.latitudeDeg) > 0.01 || abs($0.longitudeDeg) > 0.01 }
+                .map { t in
+                    let d = detailByAddr[t.icaoAddress]?.detail
+                    let alt = Float(t.pressureAltFeet)
+                    let cs = (d?.callsign.isEmpty == false) ? d!.callsign : t.callsign
+                    return GDL39.Target(
+                        id: t.icaoAddress, address: t.icaoAddress,
+                        lat: t.latitudeDeg, lon: t.longitudeDeg,
+                        pressureAlt: alt, geoAlt: d?.geoAltFeet ?? 0,
+                        relativeAlt: relativeAltFeet(alt),
+                        track: Float(d?.trackDeg ?? t.trackDeg),
+                        groundSpeed: Float(d?.groundSpeedKt ?? Double(t.groundSpeedKt ?? 0)),
+                        verticalSpeed: d?.verticalSpeedFPM ?? 0,
+                        distanceNM: distanceNM(toLat: t.latitudeDeg, lon: t.longitudeDeg),
+                        isTISB: false, airborne: true, alert: t.status,
+                        emitterCategory: t.emitterCategory, callsign: cs, stateAge: 0,
+                        squawk: d?.squawk ?? "", hasDetail: d != nil)
+                }
+            if !good.isEmpty { targets = good; lastTraffic = Date() }
         }
         // FIS-B weather uplink (cxp 0x3010). Likewise best-effort until confirmed against live reception.
         for body in o.fisbBodies {
@@ -652,6 +687,21 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         } else if let s = o.statusText, !connextStreaming {
             status = .handshake(s)
         }
+    }
+
+    /// Great-circle distance (nm) from the current GPS fix to a target; 0 when we have no own position.
+    private func distanceNM(toLat lat: Double, lon: Double) -> Float {
+        guard let la = fix.lat, let lo = fix.lon else { return 0 }
+        let r = Double.pi / 180
+        let dLat = (lat - la) * r, dLon = (lon - lo) * r
+        let a = sin(dLat/2)*sin(dLat/2) + cos(la*r)*cos(lat*r)*sin(dLon/2)*sin(dLon/2)
+        return Float(3440.065 * 2 * atan2(sqrt(a), sqrt(1-a)))   // earth radius in nm
+    }
+
+    /// Target altitude relative to our own pressure altitude (ft); 0 when ownship pressure alt is unknown.
+    private func relativeAltFeet(_ targetPressureAltFeet: Float) -> Float {
+        guard let own = pressureAltFeet else { return 0 }
+        return targetPressureAltFeet - own
     }
 
     /// Start a flight capture, tagging it with the device identity iOS exposes over iAP (firmware/serial

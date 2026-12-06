@@ -220,6 +220,8 @@ enum GDL39 {
         let emitterCategory: UInt8
         let callsign: String
         let stateAge: Float
+        var squawk: String = ""        // Mode-3/A, from the detailed iAP record (0x20000102) when present
+        var hasDetail: Bool = false    // true once enriched by a detailed-traffic record
     }
 
     struct Traffic {

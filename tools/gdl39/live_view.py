@@ -46,15 +46,81 @@ PRODUCT = 0x1000
 TOGGLES = [
     # Re-adding Garmin Pilot's extras one at a time (build #105 broke streaming by adding 3 at once).
     # 0x2005 (GPGSA 5Hz) under test; 0x1003 and 0x2010 stay OUT until verified on-wire.
-    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004, 0x2005], True),
+    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005], True),
     ("2", "Attitude (AHRS)",   [0x2100, 0x2101],         True),
     ("3", "Pressure altitude", [0x2200],                 True),
-    ("4", "Traffic / TIS-B",   [0x3000],                 False),
+    ("4", "Traffic / TIS-B",   [0x3000],                 True),
     ("5", "FIS-B weather",     [0x3010],                 False),
 ]
 FISB_PRODUCTS = ["METAR", "TAF", "SPECI", "NOTAM", "AIRMET", "SIGMET", "PIREP", "WINDS", "NEXRAD"]
 
+# The detailed traffic record (cxpId 0x20000102: squawk, N/S & E/W velocity, vertical speed, geometric
+# altitude) lives on the GDL 39's *iAP* channel (Apple External Accessory, com.garmin.connext -- what
+# Garmin Pilot / the iOS app use). live_view connects to the device's plain RFCOMM Serial Port service,
+# a DIFFERENT protocol surface that only ever streams the compact 0x3000 (no squawk/VS/geo). Proven by
+# capture: the iAP side has 0x2000xxxx and zero 0x3000; the RFCOMM side has 0x3000 and zero 0x2000xxxx.
+# So subscribing to it here does nothing -- it is OFF by default. `--detail` still sends GP's exact
+# subscription (00|cxp32LE|01) over RFCOMM as a one-off experiment; it is not expected to produce data.
+DETAIL_TRAFFIC = False
+
 ESC = "\x1b"
+
+# Where 'c' capture files are written: the repo's logs/ folder (same place as the flight-log zips).
+LOGDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "logs"))
+
+
+class Capture:
+    """Toggled with 'c'. Writes EVERYTHING the session sees, parsed or not, to two files in LOGDIR:
+      *.raw.bin      - every raw byte received from the socket (the exact transport stream; re-feedable
+                       to pyconnext.FrameReader for offline analysis), each chunk framed with a
+                       timestamp+length header so nothing is ambiguous.
+      *.messages.jsonl - one JSON line per decoded app message {t, type, cxp, len, hex}, for every
+                       message split off the stream whether this client handles that cxpId or not."""
+    def __init__(self):
+        self.active = False
+        self.raw = self.msgs = None
+        self.base = None
+        self.nmsg = self.nraw = 0
+
+    def toggle(self):
+        self.stop() if self.active else self.start()
+
+    def start(self):
+        try:
+            os.makedirs(LOGDIR, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            self.base = os.path.join(LOGDIR, "liveview-capture-%s" % ts)
+            self.raw = open(self.base + ".raw.bin", "wb")
+            self.msgs = open(self.base + ".messages.jsonl", "w")
+            self.nmsg = self.nraw = 0
+            self.active = True
+        except Exception as e:
+            self.active = False
+            self.err = str(e)
+
+    def stop(self):
+        for f in (self.raw, self.msgs):
+            try:
+                if f:
+                    f.close()
+            except Exception:
+                pass
+        self.raw = self.msgs = None
+        self.active = False
+
+    def rx(self, data):
+        if self.active and self.raw and data:
+            # [double t | u32 len | bytes] so chunk boundaries and timing are recoverable offline.
+            self.raw.write(struct.pack("<dI", time.time(), len(data)) + bytes(data))
+            self.raw.flush()
+            self.nraw += len(data)
+
+    def message(self, typ, cxp, body):
+        if self.active and self.msgs:
+            self.msgs.write(json.dumps({"t": round(time.time(), 3), "type": typ, "cxp": cxp,
+                                        "len": len(body), "hex": bytes(body).hex()}) + "\n")
+            self.msgs.flush()
+            self.nmsg += 1
 
 
 # ---------------- parsing ----------------
@@ -132,7 +198,7 @@ class State:
         self.device = "GDL 39 3D  (%012X)" % btuuid.ADDR
         self.stage = "connecting"
         self.sync = self.auth = self.stream = False
-        self.fw = None; self.serial = None; self.partno = None
+        self.fw = None; self.serial = None; self.partno = None; self.model = None
         self.att = None; self.press = None
         self.gps = {}
         self.rx = {}                 # cxpId -> (count, last_time)
@@ -141,6 +207,11 @@ class State:
         self.fisb = {n: 0.0 for n in FISB_PRODUCTS}  # name -> last rx time
         self.fisb_any = 0.0
         self.tisb_n = 0; self.tisb_last = 0.0
+        self.targets = []           # most recent decoded compact (0x3000) traffic targets
+        self.detail = {}            # addr -> (detailed dict, last_time) from 0x20000102 (squawk/vel/VS/geo)
+        self.show_traffic_detail = False   # 't' toggles the per-target decode section
+        self.appbuf_len = 0; self.appbuf_cxp = None   # RX reassembly diagnostic
+        self.cap = None                 # 'c' raw-capture writer (set by run_noemu)
 
     def note_rx(self, cxp):
         c, _ = self.rx.get(cxp, (0, 0))
@@ -148,29 +219,20 @@ class State:
 
 
 def dec_product(b, st):
-    """Best-effort: pull ASCII runs; guess firmware (d+.d+), serial (longest digit run), part no (###-#####-##)."""
-    runs, cur = [], bytearray()
-    for by in b:
-        if 32 <= by < 127:
-            cur.append(by)
-        else:
-            if len(cur) >= 3:
-                runs.append(cur.decode('ascii'))
-            cur = bytearray()
-    if len(cur) >= 3:
-        runs.append(cur.decode('ascii'))
-    import re
-    for s in runs:
-        m = re.search(r'\d{3}-\d{4,5}-\d{2}', s)
-        if m and not st.partno:
-            st.partno = m.group(0)
-        m = re.search(r'\b\d+\.\d+\b', s)
-        if m and not st.fw:
-            st.fw = m.group(0)
-    digits = sorted((re.sub(r'\D', '', s) for s in runs), key=len, reverse=True)
-    for d in digits:
-        if len(d) >= 6:
-            st.serial = d; break
+    """0x1000 product message: a 2-byte product-id header followed by NUL-separated ASCII fields in a
+    fixed order — firmware, serial, model, part number
+    (e.g. '4.81' / '3930203707' / 'GDL 39 3D' / '006-B1343-00'). Parsed positionally: the part number
+    contains a letter ('006-B1343-00') so a digits-only regex misses it."""
+    fields = [f.decode('ascii', 'replace') for f in bytes(b[2:]).split(b'\x00')
+              if len(f) >= 2 and all(32 <= x < 127 for x in f)]
+    if len(fields) >= 1 and not st.fw:
+        st.fw = fields[0]
+    if len(fields) >= 2 and not st.serial:
+        st.serial = fields[1]
+    if len(fields) >= 3 and not st.model:
+        st.model = fields[2]
+    if len(fields) >= 4 and not st.partno:
+        st.partno = fields[3]
 
 
 # ---------------- rendering ----------------
@@ -189,6 +251,12 @@ def fmt_age(t):
         return "--"
     dt = time.time() - t
     return "%4.1fs" % dt if dt < 99 else ">99s"
+
+
+def _det(st, addr, max_age=10.0):
+    """Fresh detailed (0x20000102) record for an ICAO address, or None if absent/stale."""
+    d = st.detail.get(addr)
+    return d[0] if d and (time.time() - d[1]) < max_age else None
 
 
 _MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
@@ -240,6 +308,22 @@ def gps_status_lines(g, w):
     return lines
 
 
+def _na_prod(st):
+    """Device-info n/a with a diagnostic for WHY:
+      rx N, unparsed     -> product frames completed but parse failed (a parse bug)
+      reassembling KB    -> a partial record is stuck mid-reassembly (fragmentation/confirm stall)
+      rx 0               -> no product frame has arrived at all (not sent / request issue)."""
+    rx = st.rx.get(0x1000, (0, 0))[0]
+    if rx:
+        return "n/a (0x1000 rx %d, unparsed)" % rx
+    if st.appbuf_len >= 8 and st.appbuf_cxp == 0x1000:
+        return "n/a (0x1000 reassembling %dB)" % st.appbuf_len
+    if st.appbuf_len:
+        return "n/a (rx 0; buf %dB cxp %s)" % (st.appbuf_len,
+                                               hex(st.appbuf_cxp) if st.appbuf_cxp is not None else "?")
+    return "n/a (0x1000 rx 0)"
+
+
 def render(st):
     W = 44
     left = []
@@ -250,9 +334,10 @@ def render(st):
         "  SYNC %s   AUTH %s   STREAM %s" % ("[x]" if st.sync else "[ ]",
                                              "[x]" if st.auth else "[ ]",
                                              "[x]" if st.stream else "[ ]"),
-        "Firmware: %s" % (st.fw or "n/a (not sent over Connext)"),
-        "Serial  : %s" % (st.serial or "n/a (not sent over Connext)"),
-        "Part no : %s" % (st.partno or "n/a  (device info is iAP-only)"),
+        "Model   : %s" % (st.model or _na_prod(st)),
+        "Firmware: %s" % (st.fw or _na_prod(st)),
+        "Serial  : %s" % (st.serial or _na_prod(st)),
+        "Part no : %s" % (st.partno or _na_prod(st)),
     ]
     left += box("CONNECTION", conn_lines, W)
     req = []
@@ -262,7 +347,12 @@ def render(st):
         last = max((st.rx.get(c, (0, 0))[1] for c in cids), default=0)
         req.append("[%s] %s %-18s rx %-5d %s" % ("x" if on else " ", key, label, tot, fmt_age(last)))
     req.append("")
-    req.append("toggle 1-5   view: l=log d=dash   q=quit")
+    if st.cap and st.cap.active:
+        req.append("CAPTURE ON -> %s.*" % os.path.basename(st.cap.base))
+        req.append("  msgs %d   raw %d B   (c to stop)" % (st.cap.nmsg, st.cap.nraw))
+    else:
+        req.append("capture: off  (c to start)")
+    req.append("toggle 1-5  t=detail  c=capture  l=log d=dash  q=quit")
     left += box("REQUESTED STREAMS", req, W)
 
     right = []
@@ -323,8 +413,54 @@ def render(st):
     tl = [
         "Status : %s" % ("receiving" if st.tisb_n else "no messages"),
         "Reports: %-5d   last %s" % (st.tisb_n, fmt_age(st.tisb_last)),
+        "Targets: %-5d   [t] detail %s" % (len(st.targets), "ON" if st.show_traffic_detail else "off"),
     ]
+    if st.targets and not st.show_traffic_detail:
+        tl.append("%-6s %-8s %5s %4s %4s" % ("ICAO", "callsign", "alt", "gs", "trk"))
+        for t in st.targets[:6]:
+            gs = "%4.0f" % t["gs"] if t.get("gs") is not None else "  --"
+            tl.append("%06X %-8s %5d %4s %4.0f"
+                      % (t["addr"], t["callsign"], t["alt"], gs, t.get("track", 0.0)))
+    ndet = sum(1 for a in st.detail if _det(st, a))
+    if ndet:
+        tl.append("+%d w/ iAP detail (sq/VS/geo)" % ndet)
     left += box("TIS-B / TRAFFIC", tl, W)
+
+    if st.show_traffic_detail:
+        dl = []
+        comp = {t["addr"]: t for t in st.targets}
+        addrs = [t["addr"] for t in st.targets[:8]]
+        for a2 in st.detail:                 # include any iAP-detail-only addresses (fresh) not in compact
+            if a2 not in comp and _det(st, a2):
+                addrs.append(a2)
+        if not addrs:
+            dl.append("(no targets decoded yet)")
+        for addr in addrs[:8]:
+            t = comp.get(addr)
+            d = _det(st, addr)
+            cs = (t["callsign"] if t else "") or (d["callsign"] if d else "")
+            dl.append("%06X  %s" % (addr, cs or "(no callsign)"))
+            if t:
+                dl.append("  lat %+9.4f  lon %+9.4f" % (t["lat"], t["lon"]))
+                gs = "%.0f kt" % t["gs"] if t.get("gs") is not None else "--"
+                dl.append("  palt %5d ft  GS %-7s trk %03.0f" % (t["alt"], gs, t.get("track", 0.0)))
+            if d:                            # only over iAP (iOS app); never on the RFCOMM serial channel
+                dl.append("  [iAP] geo %5.0f ft   VS %+5.0f fpm" % (d["geo_alt"], d["vs"]))
+                dl.append("  [iAP] vel N %+4.0f E %+4.0f kt  sq %s"
+                          % (d["ns_vel"], d["ew_vel"], d["squawk"] or "----"))
+            dl.append("")
+        dl.append("GS+track: RFCOMM compact 0x3000 (shown).")
+        dl.append("squawk/VS/geo-alt: iAP only (iOS app).")
+        left += box("TRAFFIC DETAIL  (t to hide)", dl, W)
+
+    # Diagnostic: every cxpId the device has actually sent us (so we can see if 0x1000 ever arrives).
+    rl = []
+    for cxp in sorted(st.rx):
+        cnt, last = st.rx[cxp]
+        rl.append("%#08x  rx %-6d %s" % (cxp, cnt, fmt_age(last)))
+    if not rl:
+        rl.append("(nothing received yet)")
+    left += box("RAW RX cxpIds (diagnostic)", rl, W)
 
     # compose side by side
     n = max(len(left), len(right))
@@ -446,7 +582,7 @@ def run(secs, view):
             if now - log_last.get(cxp, 0) >= 0.5:
                 log_last[cxp] = now
                 print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), p), flush=True)
-        elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+        elif cxp in (0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005):
             txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
             if txt:
                 print("%s  GPS  %s" % (time.strftime("%H:%M:%S"), txt), flush=True)
@@ -476,7 +612,7 @@ def run(secs, view):
                 st.att = dec_attitude(body) or st.att
             elif cxp == 0x2200:
                 st.press = dec_pressure(body)
-            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+            elif cxp in (0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)
@@ -511,6 +647,11 @@ def run(secs, view):
                         switch("log")
                     elif ch == 'd':
                         switch("dash")
+                    elif ch == 't':
+                        st.show_traffic_detail = not st.show_traffic_detail
+                    elif ch == 'c':
+                        if st.cap:
+                            st.cap.toggle()
                     else:
                         for key, _, cids, _ in TOGGLES:
                             if ch == key:
@@ -528,7 +669,7 @@ def run(secs, view):
                 if frames:
                     drain()
                 el = time.time() - t0
-                sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2200, 0x2000, 0x2002))
+                sensors = sum(st.rx.get(c, (0, 0))[0] for c in (0x2100, 0x2101, 0x2200, 0x2000, 0x2001, 0x2002, 0x2003))
                 if not requested and el > 3.0:
                     requested = True; request_all()
                 elif requested and not retried and el > 10.0 and sensors == 0:
@@ -571,6 +712,12 @@ def run_noemu(secs, view):
     st = State()
     a = json.load(open(AUTH_JSON))
     cli = pyconnext.Client(bytes.fromhex(a["token_hex"]), bytes.fromhex(a["e_hex"]))
+    if DETAIL_TRAFFIC:
+        cli.extra_requests = [pyconnext.TRAFFIC_DETAIL_ID]   # experiment only; this id is iAP-only
+        print("[*] --detail: requesting 0x%08X over RFCOMM as an experiment (it is iAP-only; "
+              "expect no data on this serial channel)" % pyconnext.TRAFFIC_DETAIL_ID)
+    st.cap = Capture()
+    cli.tap = st.cap.message             # 'c' capture taps EVERY app message, parsed or not
     cid2key = {c: key for key, _, cids, _ in TOGGLES for c in cids}
     print("[*] EMULATOR-FREE backend: pure-Python pyconnext client (no libDCI_CONNEXT.so)")
     print("[*] connecting to GDL 39 ...")
@@ -618,6 +765,24 @@ def run_noemu(secs, view):
                 st.press = v
             if view == "log":
                 print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), v), flush=True)
+        elif kind == "traffic":
+            if st.want["4"]:
+                st.targets = v
+            if view == "log":
+                for t in v:
+                    print("%s  TRAF %06X %-8s %.4f,%.4f %5d ft"
+                          % (time.strftime("%H:%M:%S"), t["addr"], t["callsign"], t["lat"], t["lon"], t["alt"]),
+                          flush=True)
+        elif kind == "traffic_detail":
+            # Detailed per-target record (squawk, N/S & E/W velocity, vertical speed, geometric altitude)
+            # from cxpId 0x20000102; gated by the Traffic toggle (key 4), keyed by ICAO address.
+            if st.want["4"]:
+                st.detail[v["addr"]] = (v, time.time())
+            if view == "log":
+                print("%s  TRAFd %06X %-8s sq %-5s N%+dkt E%+dkt VS%+dfpm geo %.0fft"
+                      % (time.strftime("%H:%M:%S"), v["addr"], v["callsign"] or "-", v["squawk"] or "-",
+                         int(round(v["ns_vel"])), int(round(v["ew_vel"])), int(round(v["vs"])), v["geo_alt"]),
+                      flush=True)
         elif kind == "msg":
             cxp, body = v
             st.note_rx(cxp)
@@ -626,7 +791,7 @@ def run_noemu(secs, view):
                 return
             if cxp == PRODUCT:
                 dec_product(body, st)
-            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+            elif cxp in (0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)
@@ -652,6 +817,11 @@ def run_noemu(secs, view):
                         switch("log")
                     elif ch == 'd':
                         switch("dash")
+                    elif ch == 't':
+                        st.show_traffic_detail = not st.show_traffic_detail
+                    elif ch == 'c':
+                        if st.cap:
+                            st.cap.toggle()
                     else:
                         for key, _, cids, _ in TOGGLES:
                             if ch == key:
@@ -661,11 +831,16 @@ def run_noemu(secs, view):
             except Exception:
                 data = b""
             if data:
+                st.cap.rx(data)          # raw byte stream (pre-parse), if 'c' capture is on
                 send, evs = cli.receive(data)
                 for kind, vv in evs:
                     apply(kind, vv)
                 if send:
                     s.send(send)
+                # Diagnostic: surface any app-record stuck mid-reassembly (e.g. a fragmented 0x1000).
+                st.appbuf_len = len(cli.appbuf)
+                st.appbuf_cxp = (int.from_bytes(cli.appbuf[4:8], "little")
+                                 if len(cli.appbuf) >= 8 else None)
             now = time.time()
             if now - last_tick > 0.1:
                 last_tick = now
@@ -678,6 +853,10 @@ def run_noemu(secs, view):
         pass
     finally:
         s.close()
+        if st.cap and (st.cap.active or st.cap.base):
+            was = st.cap.base
+            st.cap.stop()
+            sys.stdout.write("[*] capture written: %s.raw.bin / .messages.jsonl\n" % was)
         sys.stdout.write(ESC + "[0m\n[*] stopped.\n")
 
 
@@ -695,6 +874,10 @@ BACKEND (how we talk to the device)
                    pure-Python confirm loop streams. Use if the emulator-free path
                    ever stalls on a given firmware state.
     --noemu        Explicitly select the emulator-free backend (same as default).
+    --detail       Experiment: also request the detailed traffic id 0x20000102
+                   (squawk/velocity/VS/geo-alt) over RFCOMM. That record is iAP-only
+                   (the iOS app's channel), so this serial link won't produce it;
+                   off by default. GS + track DO come from the compact 0x3000.
 
 VIEW (how we display it; switch live with the d / l keys)
     d, dash        ASCII dashboard: status, fw/serial, streams, attitude/air-data,
@@ -707,8 +890,11 @@ OTHER ARGS
 
 KEYS WHILE RUNNING
     1 GPS   2 Attitude   3 Pressure   4 Traffic/TIS-B   5 FIS-B weather
+    t = traffic detail (lat/lon, alt, GS + track from compact 0x3000)
+    c = capture raw log (toggle)
     l = log view    d = dashboard view    q = quit
-    (Traffic and FIS-B are OFF by default; enable with 4 / 5.)
+    (Traffic is ON by default; FIS-B OFF -- enable with 5. 'c' writes
+     liveview-capture-*.raw.bin + .messages.jsonl to the logs/ folder.)
 
 EXAMPLES
     python.exe live_view.py                 # emulator-free, dashboard
@@ -724,6 +910,9 @@ def main():
         print(HELP); return
     # backend: emulator-free (pyconnext) is the DEFAULT; --hybrid opts into the emulator-assisted path.
     hybrid = any(a in ("--hybrid", "-hybrid", "hybrid") for a in args)
+    if any(a in ("--detail", "-detail", "detail") for a in args):
+        global DETAIL_TRAFFIC
+        DETAIL_TRAFFIC = True
     # initial view: l / log = rolling log, d / dash = dashboard (default). Switch live with d / l keys.
     view = "log" if any(a in ("l", "log") for a in args) else "dash"
     secs = next((float(x) for x in args if x.replace('.', '', 1).isdigit()), 1e12)

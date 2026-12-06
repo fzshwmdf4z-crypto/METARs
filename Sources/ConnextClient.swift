@@ -24,6 +24,7 @@ final class ConnextClient {
         var pressureAltFeet: Float?
         var nmea: [String] = []            // GPGGA/GPRMC/GPGSA sentences (cxp 0x2000/0x2002/0x2004)
         var trafficBodies: [[UInt8]] = []  // raw ADS-B/TIS-B bodies (cxp 0x3000)
+        var detailBodies: [[UInt8]] = []   // raw detailed-traffic bodies (cxp 0x20000102, iAP only)
         var fisbBodies: [[UInt8]] = []     // raw FIS-B uplink bodies (cxp 0x3010)
         var allMessages: [Connext.AppMessage] = []  // EVERY app record this batch, raw, for flight capture
         var log: [String] = []
@@ -297,6 +298,8 @@ final class ConnextClient {
                    s.contains("$") { out.nmea.append(s) }
             case Connext.CxpId.adsbTraffic, Connext.CxpId.adsbTrafficUnfiltered:
                 out.trafficBodies.append(m.body)
+            case Connext.CxpId.adsbTrafficDetailed:
+                out.detailBodies.append(m.body)
             case Connext.CxpId.fisbUplink:
                 out.fisbBodies.append(m.body)
             case Connext.CxpId.pvt, Connext.CxpId.productMeta:
@@ -416,7 +419,19 @@ final class ConnextClient {
         // concatenates in array order, reproducing that.
         let productStatus = Connext.AppMessage(type: 0x02, cxpId: 0,
                                                body: [0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x0a])
-        enqueue([productStatus, Connext.AppMessage(type: 0x02, cxpId: 0, body: body)])
+
+        // Detailed traffic (0x20000102): byte-exact replay of Garmin Pilot's own iAP subscribe message
+        // (type 0x02, cxpId 0, body `00 | 02 01 00 20 | 01 | e1` — mode 01 = subscribe; GP uses 00 to
+        // cancel). This is the record carrying squawk / N/S+E/W velocity / vertical speed / geometric
+        // altitude. iAP ONLY — the plain RFCOMM serial surface never streams it. Sent as its OWN message
+        // (not merged into the sensor list above) so it can't disturb the verified sensor request; if a
+        // future firmware ever rejects it, streaming of the main list is unaffected. Flight-verify that
+        // detailBodies populate; remove this one line to revert.
+        let trafficDetailSub = Connext.AppMessage(type: 0x02, cxpId: 0,
+                                                  body: [0x00, 0x02, 0x01, 0x00, 0x20, 0x01, 0xe1])
+        enqueue([productStatus,
+                 Connext.AppMessage(type: 0x02, cxpId: 0, body: body),
+                 trafficDetailSub])
     }
 
     // MARK: helpers
