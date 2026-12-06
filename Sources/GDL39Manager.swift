@@ -63,7 +63,15 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     @AppStorage("gdlUseWeather") var useWeather = true
     /// Connect by itself whenever iOS reports the GDL 39 (app launch, or when it comes in range).
     @AppStorage("gdlAutoConnect") var autoConnect = true
+    /// READ-ONLY capture mode for a Garmin Connext accessory (GNX 375 / any unknown navigator).
+    /// When on, a `com.garmin.connext` session TRANSMITS NOTHING — no hello, no auth, no stream
+    /// requests, no transport nudge — it only opens the stream and records every inbound byte, and
+    /// a capture is auto-started on connect so the opening bonding handshake isn't missed. This is
+    /// the SAFE first-contact posture for a certified panel navigator (see
+    /// docs/GNX375-Connext-Support.md, Phase 0). It does not affect the GDL 39's own protocols.
+    @AppStorage("gdlReadOnlyCapture") var readOnlyCapture = false
     private var userDisconnected = false   // suppress auto-connect after the user taps Disconnect
+    private var autoStartedCapture = false // we started the capture for a read-only session; stop it on disconnect
 
     private var session: EASession?
     private var decoder = GDL39.Decoder()
@@ -217,14 +225,24 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             st.schedule(in: .main, forMode: .default)
             st.open()
         }
-        status = connextMode ? .handshake("Garmin Connext: syncing…") : .handshake("waiting for GDL 39")
+        let readOnly = connextMode && readOnlyCapture
+        status = readOnly ? .handshake("Connext read-only: listening (sending nothing)…")
+                          : (connextMode ? .handshake("Garmin Connext: syncing…") : .handshake("waiting for GDL 39"))
         if connextMode {
             attitude = nil; pressureAltFeet = nil
             connextAuthenticated = false; connextStreaming = false; connextMessageCounts = [:]
             connextRawFrames = 0; dataStream = []
             cxSpaceLogged = false; cxWritesLogged = 0
-            addLog("Connext session: native client — transport SYNC → MD5 auth → requesting attitude, GPS, pressure, traffic.")
-            sendRaw(connext.start())
+            if readOnly {
+                // SAFE first-contact capture (GNX 375 / unknown navigator): transmit NOTHING. Auto-start
+                // a capture now so the opening bonding/hello handshake — which arrives immediately — is
+                // recorded. No hello, no auth, no requests are sent. See docs/GNX375-Connext-Support.md.
+                addLog("Connext session: READ-ONLY capture — listening only, sending nothing. Auto-recording to capture.")
+                if !ConnextCapture.shared.active { startCapture(); autoStartedCapture = true }
+            } else {
+                addLog("Connext session: native client — transport SYNC → MD5 auth → requesting attitude, GPS, pressure, traffic.")
+                sendRaw(connext.start())
+            }
         }
         loopTask = Task { [weak self] in await self?.runLoop() }
     }
@@ -232,6 +250,11 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
     func disconnect(reason: String?) {
         loopTask?.cancel()
         loopTask = nil
+        if autoStartedCapture {
+            // Finalize the read-only capture we auto-started so it's written out and shareable.
+            autoStartedCapture = false
+            if ConnextCapture.shared.active { stopCapture() }
+        }
         if let s = session {
             for st in [s.inputStream, s.outputStream].compactMap({ $0 }) as [Stream] {
                 st.close()
@@ -353,6 +376,15 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
             connextBytes += bytes.count
             logConnextRaw("RX", bytes)
             ConnextCapture.shared.appendRaw(bytes)       // flight capture: byte-perfect inbound stream
+            if readOnlyCapture {
+                // Read-only: record only. Do NOT feed the client (which would emit auth/requests).
+                if !connextStreaming {
+                    connextStreaming = true
+                    status = .connected
+                    addLog("Connext read-only: receiving data (\(bytes.count) B) — recording, not responding.")
+                }
+                return
+            }
             applyConnext(connext.receive(bytes))
             return
         }
@@ -660,6 +692,11 @@ final class GDL39Manager: NSObject, ObservableObject, StreamDelegate {
         var fisbIndex = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 500_000_000)
+            if connextMode && readOnlyCapture {
+                // Read-only capture: never transmit (no tick/retransmit), never time out. Just keep the
+                // stream open and recording for as long as the user leaves it connected.
+                continue
+            }
             if connextMode {
                 applyConnext(connext.tick())        // retransmit unacked frames / nudge the queue
                 // Revert the AI/HSI to phone sensors if the AHRS switch is off or attitude has gone stale.

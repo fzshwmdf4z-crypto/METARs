@@ -182,6 +182,18 @@ struct GDL39View: View {
                 Text("The one log that captures EVERYTHING the GDL 39 sends — raw FIS-B, TIS-B, ADS-R traffic, GPS, AHRS and pressure — byte-for-byte for offline decoding. Start before flying, fly within FIS-B/ground-station coverage, Stop, then share the .zip (Mail, AirDrop, Files). Replaces the old packet/log toggles. Community-documented GDL 39 protocol; not endorsed by Garmin.")
             }
 
+            Section {
+                Toggle("Read-only capture mode", isOn: $gdl.readOnlyCapture)
+                if gdl.readOnlyCapture {
+                    Label("Sends nothing to the device — listens and records only.", systemImage: "ear")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("GNX 375 / panel navigator (experimental)")
+            } footer: {
+                Text("Turn this ON before connecting to a Garmin Connext panel navigator (e.g. GNX 375). The app will open the connection, TRANSMIT NOTHING (no handshake, auth or requests), and auto-record every incoming byte to a capture — so the opening pairing/bonding exchange is captured for offline analysis. This is the safe first-contact mode for certified avionics: it never writes to the device. Pair the navigator in iOS Settings → Bluetooth first. Leave this OFF for the GDL 39.")
+            }
+
             if !sessions.isEmpty {
                 Section {
                     ForEach(sessions, id: \.self) { dir in
