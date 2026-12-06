@@ -91,7 +91,7 @@ enum NOTAMService {
             req.setValue(id, forHTTPHeaderField: "client_id")
             req.setValue(secret, forHTTPHeaderField: "client_secret")
             req.timeoutInterval = 30
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
                 let msg = status == 401 || status == 403

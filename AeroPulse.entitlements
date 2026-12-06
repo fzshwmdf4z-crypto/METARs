@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Carrier-provided satellite ("carrier-constrained" / "ultra-constrained") networking, iOS 26+.
+         appcategory: the app categories carriers read to enable this app for satellite data. This is an
+         aviation weather + charts app, so: weather (METAR/TAF/PIREP/SIGMET/winds/D-ATIS) and maps.
+         Full category list: Apple "carrier-constrained.appcategory" entitlement docs. -->
+    <key>com.apple.developer.networking.carrier-constrained.appcategory</key>
+    <array>
+        <string>weather-8005</string>
+        <string>maps-8002</string>
+    </array>
+    <!-- Certifies the app is optimized for ultra-constrained links (it is: only lightweight text-weather
+         requests opt into satellite via allowsUltraConstrainedNetworkAccess; heavy tile/chart/terrain
+         downloads do not, and ConstrainedNetwork.Policy blocks them in constrained mode). Setting this
+         also suppresses the per-request system permission prompt. -->
+    <key>com.apple.developer.networking.carrier-constrained.app-optimized</key>
+    <true/>
+</dict>
+</plist>

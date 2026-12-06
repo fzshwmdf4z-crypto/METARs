@@ -531,3 +531,23 @@ struct ConstrainedNetworkView: View {
         }
     }
 }
+
+extension URLRequest {
+    /// Opt this request into carrier **satellite** (ultra-constrained) networking, plus constrained and
+    /// expensive interfaces, so lightweight live data still loads when the only link is satellite.
+    ///
+    /// Only the small text-weather pulls (METAR/TAF/PIREP/SIGMET/winds/D-ATIS/NOTAM/TFR) call this; heavy
+    /// downloads (chart tiles, plates, terrain, DOF) deliberately do NOT, so they never run up a satellite
+    /// data bill — matching `DataSource.Policy`. `allowsUltraConstrainedNetworkAccess` is iOS 26.1+; the
+    /// constrained/expensive flags default true but are set explicitly for clarity. Requires the
+    /// carrier-constrained entitlements (see METARs.entitlements) to actually traverse a carrier satellite.
+    func allowingSatellite() -> URLRequest {
+        var r = self
+        r.allowsConstrainedNetworkAccess = true
+        r.allowsExpensiveNetworkAccess = true
+        if #available(iOS 26.1, *) {
+            r.allowsUltraConstrainedNetworkAccess = true
+        }
+        return r
+    }
+}

@@ -45,7 +45,7 @@ final class DATISStore: ObservableObject {
         do {
             var req = URLRequest(url: Self.listURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
             req.setValue("METARs-iOS", forHTTPHeaderField: "User-Agent")
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { status = "D-ATIS list unavailable"; return }
             var l = try JSONDecoder().decode(ListFile.self, from: data)
             l.fetched = Date()
@@ -88,7 +88,7 @@ final class DATISStore: ObservableObject {
         let url = URL(string: "https://atis.info/api/\(icao(for: station))")!
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         req.setValue("METARs-iOS", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             throw NSError(domain: "DATIS", code: (resp as? HTTPURLResponse)?.statusCode ?? 0,
                           userInfo: [NSLocalizedDescriptionKey: "D-ATIS not available right now."])

@@ -114,7 +114,7 @@ enum MetarService {
         // Satellite links are slow; these run in the background, so give them longer.
         req.timeoutInterval = NetGate.slowLink ? 60 : 20
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 204 || data.isEmpty { return [] }
         guard (200..<300).contains(http.statusCode) else {

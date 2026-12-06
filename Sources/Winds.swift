@@ -55,7 +55,7 @@ final class WindsStore: ObservableObject {
         do {
             var req = URLRequest(url: comps.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
             req.setValue("METARs-iOS (personal, non-commercial)", forHTTPHeaderField: "User-Agent")
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                 status = "Winds aloft: HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
                 return

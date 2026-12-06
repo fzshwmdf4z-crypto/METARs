@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          xcodebuild -project METARs.xcodeproj -scheme METARs \
+          xcodebuild -project AeroPulse.xcodeproj -scheme AeroPulse \
             -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
@@ -44,19 +44,19 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/METARs.app Payload/
+          cp -R build/Build/Products/Release-iphoneos/AeroPulse.app Payload/
           # Ad-hoc sign so the entitlements are embedded in the binary; SideStore re-signs on install.
-          codesign --force --sign - --timestamp=none --entitlements METARs.entitlements Payload/METARs.app
-          codesign -d --entitlements - Payload/METARs.app
-          zip -qr METARs.ipa Payload
+          codesign --force --sign - --timestamp=none --entitlements AeroPulse.entitlements Payload/AeroPulse.app
+          codesign -d --entitlements - Payload/AeroPulse.app
+          zip -qr AeroPulse.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: METARs-ipa
-          path: METARs.ipa
+          name: AeroPulse-ipa
+          path: AeroPulse.ipa
       - name: Publish release
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" METARs.ipa --title "AeroPulse $TAG" \
+          gh release create "$TAG" AeroPulse.ipa --title "AeroPulse $TAG" \
             --notes "Unsigned build from ${{ github.sha }}. Install with Sideloadly."
       - name: Report failure as an issue
         if: failure()
