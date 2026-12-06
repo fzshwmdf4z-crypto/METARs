@@ -3,13 +3,16 @@
 <plist version="1.0">
 <dict>
     <!-- Carrier-provided satellite ("carrier-constrained" / "ultra-constrained") networking, iOS 26+.
-         appcategory: the app categories carriers read to enable this app for satellite data. This is an
-         aviation weather + charts app, so: weather (METAR/TAF/PIREP/SIGMET/winds/D-ATIS) and maps.
-         Full category list: Apple "carrier-constrained.appcategory" entitlement docs. -->
+         appcategory: the app categories carriers read to enable this app for satellite data. Only the
+         lightweight WEATHER pulls (METAR/TAF/PIREP/SIGMET/winds/D-ATIS/NOTAM/TFR) go over satellite, so
+         we declare weather only. Full category list: Apple "carrier-constrained.appcategory" docs.
+         NOTE: this is a MANAGED entitlement — iOS only honors it (and lists the app under
+         Settings > Cellular > Satellite) when the signing profile authorizes it, i.e. a PAID Apple
+         Developer account with this capability enabled on the com.synalta.aeropulse App ID. A free
+         Apple ID / anonymous sideload signature cannot carry it, so the app won't appear in that list. -->
     <key>com.apple.developer.networking.carrier-constrained.appcategory</key>
     <array>
         <string>weather-8005</string>
-        <string>maps-8002</string>
     </array>
     <!-- Certifies the app is optimized for ultra-constrained links (it is: only lightweight text-weather
          requests opt into satellite via allowsUltraConstrainedNetworkAccess; heavy tile/chart/terrain

@@ -7,9 +7,15 @@ off the satellite so they don't run up a data bill.
 ## What's declared / implemented
 
 1. **Entitlements** (`AeroPulse.entitlements`):
-   - `com.apple.developer.networking.carrier-constrained.appcategory` = `[weather-8005, maps-8002]` —
-     the categories carriers read to decide which apps may use satellite data. AeroPulse is an aviation
-     **weather** + **charts/maps** app. (Full list: Apple's `carrier-constrained.appcategory` docs.)
+   - `com.apple.developer.networking.carrier-constrained.appcategory` = `[weather-8005]` —
+     the category carriers read to decide which apps may use satellite data. Only the lightweight
+     weather pulls go over satellite, so AeroPulse declares **weather** only. (Full list: Apple's
+     `carrier-constrained.appcategory` docs.)
+   - **Managed-entitlement gate:** iOS only honors the carrier-constrained entitlements — and lists the
+     app under Settings → Cellular → Satellite → Apps — when the *signing profile* authorizes them,
+     i.e. a **paid Apple Developer account** with the capability enabled on the `com.synalta.aeropulse`
+     App ID. A **free Apple ID / anonymous sideload** signature cannot carry it, so the app won't appear
+     in that list and won't be routed over satellite, regardless of this declaration.
    - `com.apple.developer.networking.carrier-constrained.app-optimized` = `true` — certifies the app is
      optimized for ultra-constrained links (it is — see the per-request gating below) and suppresses the
      per-request system permission prompt.
