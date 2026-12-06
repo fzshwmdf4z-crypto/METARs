@@ -25,6 +25,8 @@ enum Connext {
         static let product: UInt32       = 0x1000
         static let gpgga1Hz: UInt32      = 0x2000
         static let gprmc1Hz: UInt32      = 0x2002
+        static let gpgga5Hz: UInt32      = 0x2001   // same $GPGGA as 0x2000, 5 Hz variant
+        static let gprmc5Hz: UInt32      = 0x2003   // same $GPRMC as 0x2002, 5 Hz variant
         static let gpgsa1Hz: UInt32      = 0x2004
         static let pvt: UInt32           = 0x2010
         static let attitude5Hz: UInt32   = 0x2100

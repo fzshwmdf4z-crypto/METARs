@@ -288,8 +288,10 @@ final class ConnextClient {
                     out.pressureAltFeet = ft
                     if requestsSent { out.streaming = true }
                 }
-            case Connext.CxpId.gpgga1Hz, Connext.CxpId.gprmc1Hz, Connext.CxpId.gpgsa1Hz:
+            case Connext.CxpId.gpgga1Hz, Connext.CxpId.gprmc1Hz, Connext.CxpId.gpgsa1Hz,
+                 Connext.CxpId.gpgga5Hz, Connext.CxpId.gprmc5Hz:
                 // Connext GPS is plain NMEA ASCII ("$GPGGA,…"); hand it to the shared NMEA parser.
+                // 0x2001/0x2003 are the 5 Hz variants of 0x2000/0x2002 — identical sentences, same parser.
                 if let s = String(bytes: m.body.filter { $0 >= 32 && $0 < 127 }, encoding: .ascii),
                    s.contains("$") { out.nmea.append(s) }
             case Connext.CxpId.adsbTraffic, Connext.CxpId.adsbTrafficUnfiltered:
@@ -387,8 +389,8 @@ final class ConnextClient {
         let body: [UInt8] = [
             0x01,
             0x00, 0x10, 0x00, 0x00,              // 0x1000 product
-            0x00, 0x00, 0x20, 0x00, 0x00, 0x01,  // 0x2000 GPGGA periodic
-            0x00, 0x00, 0x02, 0x20, 0x00, 0x00, 0x01,  // 0x2002 GPRMC
+            0x00, 0x01, 0x20, 0x00, 0x00, 0x01,  // 0x2001 GPGGA 5Hz (was 0x2000 1Hz)
+            0x00, 0x00, 0x03, 0x20, 0x00, 0x00, 0x01,  // 0x2003 GPRMC 5Hz (was 0x2002 1Hz)
             0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x01,  // 0x2101 attitude 10Hz (was 0x2100 5Hz; ingest decodes both)
             0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,  // 0x2200 pressure periodic
             0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,  // 0x3000 traffic  (was 00 01 …, now 00 00 … like sensors)
