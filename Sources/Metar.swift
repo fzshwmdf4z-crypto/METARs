@@ -106,23 +106,23 @@ enum MetarService {
     }
 
     static func fetch(query: [URLQueryItem]) async throws -> [Metar] {
+        try await fetchResult(query: query).metars
+    }
+
+    /// Fetch + the cache freshness (live / cached / expired), so callers can show when it was last pulled.
+    /// Online: pulls live and refreshes the offline cache. Offline: serves the cached copy if present
+    /// (flagged expired past METAR validity) — see NetCache / CachedFetch.
+    static func fetchResult(query: [URLQueryItem]) async throws -> (metars: [Metar], result: CachedResult) {
         var comps = URLComponents(string: "https://aviationweather.gov/api/data/metar")!
         comps.queryItems = query + [URLQueryItem(name: "format", value: "json")]
-        try NetGate.requireOnline()
         var req = URLRequest(url: comps.url!)
         req.setValue("METARs-iOS/1.0", forHTTPHeaderField: "User-Agent")
         // Satellite links are slow; these run in the background, so give them longer.
         req.timeoutInterval = NetGate.slowLink ? 60 : 20
 
-        let (data, resp) = try await URLSession.shared.data(for: req.allowingSatellite())
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if http.statusCode == 204 || data.isEmpty { return [] }
-        guard (200..<300).contains(http.statusCode) else {
-            throw NSError(domain: "METAR", code: http.statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: "aviationweather.gov returned HTTP \(http.statusCode)"])
-        }
-
-        let all = try JSONDecoder().decode([Metar].self, from: data)
+        let result = try await CachedFetch.data(for: req, product: .metar)
+        if result.data.isEmpty { return ([], result) }
+        let all = (try? JSONDecoder().decode([Metar].self, from: result.data)) ?? []
         // Keep only the newest report per station.
         var latest: [String: Metar] = [:]
         for m in all {
@@ -130,6 +130,6 @@ enum MetarService {
                (existing.obsTime?.number ?? 0) >= (m.obsTime?.number ?? 0) { continue }
             latest[m.icaoId] = m
         }
-        return Array(latest.values)
+        return (Array(latest.values), result)
     }
 }

@@ -22,6 +22,7 @@ struct RouteMetarsSection: View {
     @State private var failed: String?
     @State private var datisStation: StationID?
     @State private var updated: Date?
+    @State private var freshness: String?     // "live" / "cached · HH:mmZ" / "EXPIRED · HH:mmZ"
 
     /// Allowed "off route" distances, NM each side (also the radius around a single station).
     static let corridorChoices: [Double] = [5, 10, 15, 20, 25, 30, 40, 50]
@@ -61,7 +62,14 @@ struct RouteMetarsSection: View {
                     if !rows.isEmpty { Text("\(rows.count)") }
                 }
             } footer: {
-                if let updated {
+                if let freshness {
+                    let expired = freshness.hasPrefix("EXPIRED")
+                    Text(expired ? "⚠︎ \(freshness) (no connection — showing last saved) · Pull down to refresh"
+                                 : (freshness == "live"
+                                    ? "Updated \(updated?.formatted(date: .omitted, time: .shortened) ?? "") · Pull down to refresh"
+                                    : "\(freshness) · Pull down to refresh"))
+                        .foregroundStyle(expired ? Color.orange : Color.secondary)
+                } else if let updated {
                     Text("Updated \(updated.formatted(date: .omitted, time: .shortened)) · Pull down to refresh")
                 }
             }
@@ -109,7 +117,8 @@ struct RouteMetarsSection: View {
         guard NetGate.allows(.metar) else { failed = "Weather is off in constrained network mode."; return }
         let pts = isRoute ? route.compactMap(\.coordinate) : (single?.coordinate).map { [$0] } ?? []
         guard !pts.isEmpty else { rows = []; notes = []; return }
-        guard net.connected else { waiting = true; failed = nil; return }
+        // Try the fetch even offline: CachedFetch serves the last saved METARs (flagged expired). Only if
+        // there is no cached copy does it throw Offline, which we surface as "waiting".
         loading = true
         defer { loading = false }
         let latPad = radiusNM / 60 + 0.05
@@ -119,13 +128,14 @@ struct RouteMetarsSection: View {
                          pts.map(\.latitude).min()! - latPad, pts.map(\.longitude).min()! - lonPad,
                          pts.map(\.latitude).max()! + latPad, pts.map(\.longitude).max()! + lonPad)
         do {
-            let ms = try await MetarService.fetch(query: [URLQueryItem(name: "bbox", value: box)])
+            let (ms, result) = try await MetarService.fetchResult(query: [URLQueryItem(name: "bbox", value: box)])
             failed = nil
             waiting = false
-            updated = Date()
+            updated = result.asOf
+            freshness = result.freshness
             if isRoute { buildRoute(ms, pts) } else if let c = pts.first { buildSingle(ms, c) }
         } catch is NetGate.Offline {
-            waiting = true
+            waiting = true          // offline and nothing cached yet
         } catch let err as URLError where [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
                                            .cannotConnectToHost, .dataNotAllowed, .internationalRoamingOff].contains(err.code) {
             waiting = true

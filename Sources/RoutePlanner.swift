@@ -279,6 +279,9 @@ struct RoutePlanSection: View {
             NavigationLink {
                 RouteEditorView()
             } label: { Label("Edit route", systemImage: "list.bullet.indent") }
+            NavigationLink {
+                RouteDownloadView()
+            } label: { Label("Download route", systemImage: "arrow.down.circle") }
             HStack {
                 Button { app.showRouteOnMap() } label: { Label("Map", systemImage: "map") }
                 Spacer()
