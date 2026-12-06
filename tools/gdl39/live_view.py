@@ -19,7 +19,7 @@ Runs under Windows Python (needs ws2_32 Bluetooth sockets via btuuid; keys via m
     python.exe live_view.py --hybrid l 120   # rolling log, hybrid, stop after 120 s
     python.exe live_view.py --help     # full option menu  (also: ?  -h)
 
-Keys (either view):  1 GPS  2 Attitude  3 Pressure  4 Traffic/TIS-B  5 FIS-B  6 PVT/meta
+Keys (either view):  1 GPS  2 Attitude  3 Pressure  4 Traffic/TIS-B  5 FIS-B weather
                      l = log view   d = dashboard view   q = quit
 (Traffic and FIS-B are OFF by default: they arrive as large frames the emulator decodes slowly.)
 
@@ -44,12 +44,13 @@ PRODUCT = 0x1000
 
 # key, label, [cxpIds], default-on
 TOGGLES = [
-    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004, 0x2005], True),  # +0x2005 = $GPGSA 5Hz
+    # NOTE: do NOT request 0x1003/0x2005/0x2010 — adding all three made the GDL 39 stream nothing
+    # (AeroPulse build #105, all-or-nothing rejection like #100). Re-add one at a time with a capture.
+    ("1", "GPS (GGA/RMC/GSA)", [0x2000, 0x2002, 0x2004], True),
     ("2", "Attitude (AHRS)",   [0x2100, 0x2101],         True),
     ("3", "Pressure altitude", [0x2200],                 True),
     ("4", "Traffic / TIS-B",   [0x3000],                 False),
     ("5", "FIS-B weather",     [0x3010],                 False),
-    ("6", "PVT / product-meta",[0x2010, 0x1003],         False),  # mirrors Garmin Pilot (PVT binary, 0x1003 control)
 ]
 FISB_PRODUCTS = ["METAR", "TAF", "SPECI", "NOTAM", "AIRMET", "SIGMET", "PIREP", "WINDS", "NEXRAD"]
 
@@ -261,7 +262,7 @@ def render(st):
         last = max((st.rx.get(c, (0, 0))[1] for c in cids), default=0)
         req.append("[%s] %s %-18s rx %-5d %s" % ("x" if on else " ", key, label, tot, fmt_age(last)))
     req.append("")
-    req.append("toggle 1-6   view: l=log d=dash   q=quit")
+    req.append("toggle 1-5   view: l=log d=dash   q=quit")
     left += box("REQUESTED STREAMS", req, W)
 
     right = []
@@ -401,7 +402,7 @@ def run(secs, view):
       loop. We parse frames + decode ourselves and send our own ACK (C0 01 08 00 02 flags seq ck),
       with NO emulator in the hot path, so it keeps up with the full 5 Hz streams in real time.
 
-    `view` ('dash'/'log') switches live with d/l; stream keys 1-6 subscribe/unsubscribe in phase A
+    `view` ('dash'/'log') switches live with d/l; stream keys 1-5 subscribe/unsubscribe in phase A
     and filter the display in phase B (the device keeps streaming; pure-Python handles the volume)."""
     from live_data import FrameReader                 # lazy: only the --hybrid path needs it
     st = State()
@@ -445,7 +446,7 @@ def run(secs, view):
             if now - log_last.get(cxp, 0) >= 0.5:
                 log_last[cxp] = now
                 print("%s  ALT  %.0f ft" % (time.strftime("%H:%M:%S"), p), flush=True)
-        elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+        elif cxp in (0x2000, 0x2002, 0x2004):
             txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
             if txt:
                 print("%s  GPS  %s" % (time.strftime("%H:%M:%S"), txt), flush=True)
@@ -475,7 +476,7 @@ def run(secs, view):
                 st.att = dec_attitude(body) or st.att
             elif cxp == 0x2200:
                 st.press = dec_pressure(body)
-            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+            elif cxp in (0x2000, 0x2002, 0x2004):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)
@@ -493,7 +494,7 @@ def run(secs, view):
             view = new
             sys.stdout.write(ESC + "[2J" + ESC + "[H")
             if view == "log":
-                print("[*] LOG view  (d = dashboard, 1-6 toggle streams, q quit)\n", flush=True)
+                print("[*] LOG view  (d = dashboard, 1-5 toggle streams, q quit)\n", flush=True)
 
     drain(); t0 = time.time(); last_draw = 0
     requested = False; retried = False
@@ -564,7 +565,7 @@ def run_noemu(secs, view):
     stop-and-wait receive-confirm -- NO libDCI_CONNEXT.so anywhere. Decoded into the same dashboard/log.
 
     This is the reference for the iOS client: everything here except the C0/ARQ transport wrapper (iAP is
-    transportless) is the exact app-layer handshake iOS must perform. Stream keys 1-6 filter the display
+    transportless) is the exact app-layer handshake iOS must perform. Stream keys 1-5 filter the display
     (pyconnext subscribes a fixed set up front)."""
     import pyconnext
     st = State()
@@ -590,7 +591,7 @@ def run_noemu(secs, view):
             view = new
             sys.stdout.write(ESC + "[2J" + ESC + "[H")
             if view == "log":
-                print("[*] LOG view (noemu)  (d = dashboard, 1-6 filter, q quit)\n", flush=True)
+                print("[*] LOG view (noemu)  (d = dashboard, 1-5 filter, q quit)\n", flush=True)
 
     def apply(kind, v):
         if kind == "sync":
@@ -625,7 +626,7 @@ def run_noemu(secs, view):
                 return
             if cxp == PRODUCT:
                 dec_product(body, st)
-            elif cxp in (0x2000, 0x2002, 0x2004, 0x2005):
+            elif cxp in (0x2000, 0x2002, 0x2004):
                 txt = body.split(b'\x00', 1)[0].decode('ascii', 'replace').strip()
                 if txt.startswith('$'):
                     parse_nmea(txt, st.gps)
