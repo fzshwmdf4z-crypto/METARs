@@ -28,7 +28,9 @@ enum Connext {
         static let gpgga5Hz: UInt32      = 0x2001   // same $GPGGA as 0x2000, 5 Hz variant
         static let gprmc5Hz: UInt32      = 0x2003   // same $GPRMC as 0x2002, 5 Hz variant
         static let gpgsa1Hz: UInt32      = 0x2004
-        static let pvt: UInt32           = 0x2010
+        static let gpgsa5Hz: UInt32      = 0x2005   // $GPGSA 5 Hz variant (sats-in-use, 2D/3D fix, DOP)
+        static let pvt: UInt32           = 0x2010   // position/velocity/time (binary; Garmin Pilot subscribes)
+        static let productMeta: UInt32   = 0x1003   // product/control metadata (supported-msgs descriptor + ack)
         static let attitude5Hz: UInt32   = 0x2100
         static let attitude10Hz: UInt32  = 0x2101
         static let attitudeSource: UInt32 = 0x2110

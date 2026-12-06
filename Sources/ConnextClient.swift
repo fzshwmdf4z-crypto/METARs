@@ -289,15 +289,21 @@ final class ConnextClient {
                     if requestsSent { out.streaming = true }
                 }
             case Connext.CxpId.gpgga1Hz, Connext.CxpId.gprmc1Hz, Connext.CxpId.gpgsa1Hz,
-                 Connext.CxpId.gpgga5Hz, Connext.CxpId.gprmc5Hz:
+                 Connext.CxpId.gpgga5Hz, Connext.CxpId.gprmc5Hz, Connext.CxpId.gpgsa5Hz:
                 // Connext GPS is plain NMEA ASCII ("$GPGGA,…"); hand it to the shared NMEA parser.
-                // 0x2001/0x2003 are the 5 Hz variants of 0x2000/0x2002 — identical sentences, same parser.
+                // 0x2001/0x2003/0x2005 are the 5 Hz variants of 0x2000/0x2002/0x2004 — identical sentences,
+                // same parser. 0x2005 ($GPGSA) carries sats-in-use, 2D/3D fix and PDOP/HDOP/VDOP.
                 if let s = String(bytes: m.body.filter { $0 >= 32 && $0 < 127 }, encoding: .ascii),
                    s.contains("$") { out.nmea.append(s) }
             case Connext.CxpId.adsbTraffic, Connext.CxpId.adsbTrafficUnfiltered:
                 out.trafficBodies.append(m.body)
             case Connext.CxpId.fisbUplink:
                 out.fisbBodies.append(m.body)
+            case Connext.CxpId.pvt, Connext.CxpId.productMeta:
+                // Subscribed to mirror Garmin Pilot, but not decoded: 0x2010 (PVT binary) only ever sent a
+                // 2-byte control frame on the bench, and 0x1003 is a product/control metadata descriptor,
+                // not aviation data. Kept explicit (rather than falling to default) to document intent.
+                break
             default:
                 break
             }
@@ -389,8 +395,11 @@ final class ConnextClient {
         let body: [UInt8] = [
             0x01,
             0x00, 0x10, 0x00, 0x00,              // 0x1000 product
+            0x00, 0x00, 0x03, 0x10, 0x00, 0x00, 0x01,  // 0x1003 product/control metadata (mirrors Garmin Pilot)
             0x00, 0x01, 0x20, 0x00, 0x00, 0x01,  // 0x2001 GPGGA 5Hz (was 0x2000 1Hz)
             0x00, 0x00, 0x03, 0x20, 0x00, 0x00, 0x01,  // 0x2003 GPRMC 5Hz (was 0x2002 1Hz)
+            0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x01,  // 0x2005 GPGSA 5Hz (sats-in-use + DOP; Garmin Pilot)
+            0x00, 0x00, 0x10, 0x20, 0x00, 0x00, 0x01,  // 0x2010 PVT binary (subscribed to mirror Garmin Pilot)
             0x00, 0x00, 0x01, 0x21, 0x00, 0x00, 0x01,  // 0x2101 attitude 10Hz (was 0x2100 5Hz; ingest decodes both)
             0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01,  // 0x2200 pressure periodic
             0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x01,  // 0x3000 traffic  (was 00 01 …, now 00 00 … like sensors)

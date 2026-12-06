@@ -147,6 +147,76 @@ advertises no Connext flight‑plan capability. It's a receiver.
 
 ---
 
+## 6. On‑wire stream requests — the three clients compared (Bluetooth HCI, 2026‑12‑06)
+
+We captured each client's live Bluetooth (`tools/gdl39/capture_iphone_bluetooth.py`, iPhone 18 Pro via
+`pymobiledevice3 btlogger`) and de‑wrapped the iAP2 → Connext records. All three authenticate identically
+(MD5) and stream in clear; they differ only in **which streams they subscribe to and the request encoding**.
+
+### cxpId rate pairs (measured from the NMEA `HHMMSS.ss` timestamps)
+
+The directory pairs ids as **even = base rate, odd = fast rate**, same payload:
+
+| Sentence / data | base (≈1 Hz) | fast | fast rate (measured) |
+|---|---|---|---|
+| `$GPGGA` | `0x2000` | `0x2001` | **5.0 Hz** (0.20 s gaps) |
+| `$GPRMC` | `0x2002` | `0x2003` | **5.0 Hz** |
+| `$GPGSA` | `0x2004` | `0x2005` | **5 Hz** |
+| AHRS attitude | `0x2100` (5 Hz) | `0x2101` | **10 Hz** |
+
+GPS tops out at the receiver's ~5 Hz fix rate; the AHRS genuinely produces 10 Hz on `0x2101`.
+
+### What each client subscribes to
+
+| cxpId | meaning | FltPlan Go | Garmin Pilot | **AeroPulse (now)** |
+|---|---|---|---|---|
+| 0x1000 | product data | ✅ | ✅ | ✅ |
+| 0x1001 | product‑status (replies `00 00`) | ✅ | ✅ | ✅ |
+| 0x1003 | product/control metadata (descriptor + ack) | — | ✅ | ✅ |
+| 0x2001 | `$GPGGA` 5 Hz | ✅ | ✅ | ✅ |
+| 0x2003 | `$GPRMC` 5 Hz | ✅ | ✅ | ✅ |
+| 0x2005 | `$GPGSA` 5 Hz (sats‑in‑use, 2D/3D fix, PDOP/HDOP/VDOP) | — | ✅ | ✅ |
+| 0x2010 | PVT binary (only a 2‑byte `3f 05` ctrl frame seen on bench) | — | ✅ | ✅ |
+| 0x2100 | attitude 5 Hz | — | ✅ (used 5 Hz) | — |
+| 0x2101 | attitude 10 Hz | ✅ | — | ✅ (we take 10 Hz) |
+| 0x2200 | pressure altitude | — | — | ✅ (AeroPulse adds it) |
+| 0x3000 | ADS‑B / TIS‑B traffic | ✅ | (none in range) | ✅ |
+| 0x3010 | FIS‑B uplink | ✅ | (no uplink on bench) | ✅ |
+
+Notes:
+- **Attitude rate is not universal:** FltPlan Go asked for 10 Hz (`0x2101`), Garmin Pilot for 5 Hz
+  (`0x2100`). AeroPulse takes the higher **10 Hz**.
+- **Of Garmin Pilot's extras, only `0x2005` (GPGSA 5 Hz) carries usable data** — satellite count, fix
+  type, and DOP/accuracy. `0x2010` and `0x1003` are control/metadata with no aviation payload on the bench;
+  we subscribe to them anyway to mirror Garmin Pilot exactly (device‑accepted, receive‑only).
+- Weather/traffic are **not** in the `0x100x` family — Garmin's dex has separate
+  `Metar/Taf/Pirep/Notam/Tfr/RadarConus/RadarRegional/WindsAloft/Traffic/GroundStationUplinkCount`
+  dispatchers, all derived from the `0x3010` FIS‑B uplink.
+
+### Three request encodings (all accepted by the device)
+
+Each client frames the subscription list differently — there is **no single canonical format**:
+
+- **AeroPulse:** per‑entry `00 00 | cxpId(4 LE) | 01`. This is the layout the GDL 39 proved‑accepts;
+  **reformatting it (e.g. to FltPlan Go's shape) makes the device reject the whole request and stream
+  nothing** (build #100 regression). Change only the cxpId bytes, never the layout.
+- **FltPlan Go:** per‑entry `cxpId(4 LE) | 01 0a 00` (mode/param/sep), with a separate first app record
+  subscribing to `0x1001`, then the main list — both in one iAP2 frame.
+- **Garmin Pilot:** full 32‑bit ICD ids (`group<<16 | sub`) with its own mode/rate bytes, one app record
+  per stream.
+
+AeroPulse now sends `0x1001` as a separate first record (like FltPlan Go), then its main list including
+`0x1003/0x2005/0x2010`. The same changes are mirrored in the pure‑Python reference client
+(`tools/gdl39/pyconnext.py`, driven by `live_view.py -noemu`); the live view exposes the new streams on
+toggle **6** (`PVT / product‑meta`) and folds `0x2005` into the GPS toggle.
+
+> ICD id encoding (from the Garmin Pilot APK dex, `icd_msg_0x<32bit>`): the on‑wire 16‑bit id is the ICD
+> **group** (top 16 bits). `0x1000`=Product Data (36+ sub‑messages); `0x1001` has exactly two
+> (`0x10010000/0x10010001`, a request/response pair). The exact human label for `0x1001`/`0x1003` is not
+> recoverable from strings (the `CXP_ID_*` enum is alphabetical, no id↔name table) — would need `jadx`.
+
+---
+
 ## Appendix — method
 
 Decompiled strings only (no code executed from the packages). Native symbols via `strings` on the `.so`
