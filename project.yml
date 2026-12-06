@@ -9,10 +9,11 @@ targets:
     platform: iOS
     sources: [Sources, Assets.xcassets]
     scheme: {}
-    entitlements:
-      path: METARs.entitlements
-      properties:
-        com.apple.developer.networking.carrier-constrained.app-optimized: true
+    # DIAGNOSTIC (build #96): the restricted entitlement
+    # com.apple.developer.networking.carrier-constrained.app-optimized is temporarily removed to test an
+    # immediate launch crash on iPhone 18 Pro (iOS validates restricted entitlements against the signing
+    # profile at launch; an unauthorized one = SIGKILL before any app code runs). Constrained-network UI
+    # still works off NWPathMonitor.isConstrained, which needs no entitlement. Restore if this isn't the cause.
     info:
       path: Info.plist
       properties:
